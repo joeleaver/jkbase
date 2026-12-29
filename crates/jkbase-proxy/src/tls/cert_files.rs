@@ -4,8 +4,10 @@ use anyhow::{Context, Result};
 use jkbase_common::routing::WILDCARD_PREFIX;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use tokio_rustls::rustls::client::verify_server_name;
 use tokio_rustls::rustls::crypto::CryptoProvider;
-use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use tokio_rustls::rustls::server::ParsedCertificate;
 use tokio_rustls::rustls::sign::CertifiedKey;
 
 /// Renew a cert once it's within this window of (assumed 90-day) expiry. We track
@@ -66,6 +68,13 @@ pub(super) fn certified_key_from_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<
     let provider = CryptoProvider::get_default()
         .ok_or_else(|| anyhow::anyhow!("no rustls crypto provider installed"))?;
     CertifiedKey::from_der(certs, key, provider).context("invalid cert/key pair")
+}
+
+/// Whether `ck` is good for the names one label below `zone`.
+pub(super) fn covers_names_below(ck: &CertifiedKey, zone: &str) -> bool {
+    let name = ServerName::try_from(format!("any.{zone}"));
+    let cert = ck.end_entity_cert().and_then(ParsedCertificate::try_from);
+    matches!((cert, name), (Ok(cert), Ok(name)) if verify_server_name(&cert, &name).is_ok())
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 //! `*.db.{domain}` here and `*.mail.{domain}` in `mail` (all DNS-01, platform-owned names, never metered), and the
 //! reconcile loop that renews them and drives tenant issuance.
 
-use super::cert_files::{is_expired, needs_renewal, read_certified_key};
+use super::cert_files::{covers_names_below, is_expired, needs_renewal, read_certified_key};
 use super::{CertManager, unix_now};
 use anyhow::{Context, Result};
 use instant_acme::Identifier;
@@ -28,12 +28,17 @@ const ALLOWED_TIMEOUT: Duration = Duration::from_secs(60);
 impl CertManager {
     /// Provision/renew the wildcard cert if missing or near expiry, and load it
     /// into the resolver. A cached cert serves at once, also one due for renewal: the order may
-    /// take minutes, or fail. An error only if there is none.
+    /// take minutes, or fail. An error only if there is none for this domain.
     pub(super) async fn ensure_wildcard(&self) -> Result<()> {
         let (cert_path, key_path) = self.wildcard_paths();
         let cached = self.load_wildcard();
         if cached.is_ok() && !needs_renewal(&cert_path) {
             return Ok(());
+        }
+        if let Err(e) = &cached
+            && cert_path.exists()
+        {
+            warn!(error = %e, "the cached wildcard certificate can't be used");
         }
         info!("provisioning wildcard certificate via ACME DNS-01");
         // Apex order: `{domain}` + `*.{domain}` both validate at the SAME challenge
@@ -53,15 +58,19 @@ impl CertManager {
                 warn!(error = %e, "wildcard provisioning failed; using existing cert, will retry");
                 return Ok(());
             }
-            return Err(e).context("wildcard provisioning failed and no cached cert exists");
+            return Err(e).context("wildcard provisioning failed and no usable cert is cached");
         }
         self.load_wildcard()
     }
 
-    /// Serve the cached wildcard cert, whatever its age.
+    /// Serve the cached wildcard cert, whatever its age, unless it is another domain's: the
+    /// server's may have changed since it was issued.
     fn load_wildcard(&self) -> Result<()> {
         let (cert_path, key_path) = self.wildcard_paths();
         let ck = read_certified_key(&cert_path, &key_path)?;
+        if !covers_names_below(&ck, &self.cfg.domain) {
+            anyhow::bail!("{} is not for {}", cert_path.display(), self.cfg.domain);
+        }
         *self.resolver.wildcard.write().unwrap() = Some(Arc::new(ck));
         Ok(())
     }
@@ -222,5 +231,33 @@ impl CertManager {
                 mgr.flush_health().await;
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::tls::mail::tests::{Zone, cert, manager, silent_ca};
+    use std::sync::Arc;
+
+    /// The server's domain changed: what was issued for the old one doesn't serve the new one.
+    #[tokio::test]
+    async fn a_cached_wildcard_for_another_domain_is_not_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ca, _) = silent_ca().await;
+        let m = manager(dir.path(), Arc::new(Zone::default()), &ca).await;
+        for (name, ours) in [
+            ("*.example.test", true),
+            ("*.other.test", false),
+            ("*.test", false),
+            ("*.old.example.test", false),
+        ] {
+            *m.resolver.wildcard.write().unwrap() = None;
+            let (chain, key, _) = cert(name);
+            std::fs::write(dir.path().join("fullchain.pem"), chain).unwrap();
+            std::fs::write(dir.path().join("privkey.pem"), key).unwrap();
+            assert_eq!(m.starts_with_cached_wildcard(), ours, "{name}");
+            let served = m.resolver.wildcard.read().unwrap().is_some();
+            assert_eq!(served, ours, "{name}");
+        }
     }
 }
