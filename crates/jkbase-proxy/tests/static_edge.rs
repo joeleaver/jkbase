@@ -1,6 +1,6 @@
 //! The static edge end to end, through the real proxy and a stand-in VM: compare mode never
 //! changes what the visitor gets and counts every difference; serve mode answers from the
-//! host's tree without touching the VM and meters what it sends; neither wakes a VM.
+//! host's tree without touching the VM, asleep or not, and meters what it sends.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use jkbase_common::served_deployment::{ServedDeployment, ServedDeployments};
 use jkbase_proxy::edge::{EdgeConfig, EdgeMode, EdgeStatsSnapshot, ReadLimitsConfig, StaticEdge};
-use jkbase_proxy::{DomainTarget, ProxyConfig, new_domain_map, new_routing_table, serve};
+use jkbase_proxy::{
+    DomainTarget, ProxyConfig, WakeCallback, new_domain_map, new_routing_table, serve,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
@@ -82,6 +84,8 @@ struct Setup {
     served: ServedDeployments,
     edge: StaticEdge,
     vm: Vm,
+    /// How often the wake seam was asked.
+    wakes: Arc<AtomicUsize>,
     proxy_port: u16,
 }
 
@@ -112,7 +116,7 @@ fn serve_entry(served: &ServedDeployments, version: u64) {
         .unwrap();
 }
 
-/// A proxy with `PROJECT`'s VM running (routed), the edge in `mode`, sampling every request.
+/// A proxy with `PROJECT`'s VM `running` (routed) or asleep (a wake routes it), the edge in `mode`, sampling every request.
 async fn setup(tag: &str, mode: EdgeMode, serve_projects: &[&str], running: bool) -> Setup {
     setup_limited(
         tag,
@@ -171,6 +175,18 @@ async fn setup_limited(
             .await
             .insert(HOST.to_string(), "127.0.0.1".to_string());
     }
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let (woken, routes_too) = (wakes.clone(), routes.clone());
+    let wake: WakeCallback = Arc::new(move |project: String| {
+        assert_eq!(project, PROJECT);
+        woken.fetch_add(1, Ordering::SeqCst);
+        let routes = routes_too.clone();
+        Box::pin(async move {
+            let ip = "127.0.0.1".to_string();
+            routes.write().await.insert(HOST.to_string(), ip.clone());
+            Ok(ip)
+        })
+    });
     let cfg = ProxyConfig {
         http_port: proxy_port,
         https_port: None,
@@ -182,7 +198,7 @@ async fn setup_limited(
         mail_addr: None,
         domains: Some(domains),
         activity_tracker: None,
-        wake_callback: None,
+        wake_callback: Some(wake),
         db_wake_callback: None,
         backend_port,
         relay_idle_timeout: Duration::from_secs(600),
@@ -207,6 +223,7 @@ async fn setup_limited(
         served,
         edge,
         vm,
+        wakes,
         proxy_port,
     }
 }
@@ -452,7 +469,7 @@ async fn a_lookup_that_waits_too_long_goes_to_the_vm() {
 }
 
 #[tokio::test]
-async fn off_does_nothing_and_a_hibernated_project_is_never_compared() {
+async fn off_does_nothing_and_a_sleeping_project_is_never_compared() {
     let s = setup("off", EdgeMode::Off, &[PROJECT], true).await;
     std::fs::write(tree(&s.hosting, 1).join("index.html"), "edge").unwrap();
     serve_entry(&s.served, 1);
@@ -461,12 +478,12 @@ async fn off_does_nothing_and_a_hibernated_project_is_never_compared() {
     assert_eq!(body, "vm", "off overrides the serve list");
     assert!(s.edge.stats().snapshot().is_zero());
 
-    // Not running and no wake seam: today's 404, nothing sampled, nothing served.
-    let s = setup("asleep", EdgeMode::Serve, &[], false).await;
+    let s = setup("asleep", EdgeMode::Compare, &[], false).await;
     std::fs::write(tree(&s.hosting, 1).join("index.html"), "edge").unwrap();
     serve_entry(&s.served, 1);
-    let (status, _, _) = send(s.proxy_port, "GET", "/").await;
-    assert!(status.contains("404"), "{status}");
+    s.vm.answer("/", "text/html; charset=utf-8", "vm");
+    assert_eq!(send(s.proxy_port, "GET", "/").await.2, "vm");
+    assert_eq!(s.wakes.load(Ordering::SeqCst), 1);
     assert!(s.edge.stats().snapshot().is_zero());
 }
 
@@ -599,4 +616,77 @@ async fn a_project_over_its_bandwidth_gets_nothing_more_from_the_edge() {
 
     s.edge.set_over_quota(PROJECT, false);
     assert_eq!(send(s.proxy_port, "GET", "/").await.2, "edge");
+}
+
+#[tokio::test]
+async fn a_sleeping_static_site_is_served_without_a_wake() {
+    let s = setup("still", EdgeMode::Compare, &[PROJECT], false).await;
+    std::fs::write(tree(&s.hosting, 1).join("index.html"), "edge").unwrap();
+    serve_entry(&s.served, 1);
+    s.vm.answer("/", "text/html; charset=utf-8", "vm");
+
+    assert_eq!(send(s.proxy_port, "GET", "/").await.2, "edge");
+    assert!(send(s.proxy_port, "GET", "/none").await.0.contains("404"));
+    assert!(s.edge.meter().drain()[PROJECT].1 > 4, "counted");
+    assert_eq!(s.wakes.load(Ordering::SeqCst), 0);
+
+    // Over its bandwidth cap the wake gate answers, which refuses it.
+    s.edge.set_over_quota(PROJECT, true);
+    assert_eq!(send(s.proxy_port, "GET", "/").await.2, "vm");
+    assert_eq!(s.wakes.load(Ordering::SeqCst), 1);
+}
+
+/// Deleted, waiting for a redeploy, or between two versions: no entry in the version table.
+#[tokio::test]
+async fn a_sleeping_project_that_serves_no_version_goes_to_the_wake_gate() {
+    let s = setup("gone", EdgeMode::Serve, &[], false).await;
+    std::fs::write(tree(&s.hosting, 1).join("index.html"), "edge").unwrap();
+    serve_entry(&s.served, 1);
+    s.served.sync::<()>(PROJECT, || Ok(None)).unwrap();
+    s.vm.answer("/", "text/html; charset=utf-8", "vm");
+    assert_eq!(send(s.proxy_port, "GET", "/").await.2, "vm");
+    assert_eq!(s.wakes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_sleeping_site_at_its_limit_is_woken() {
+    let limits = ReadLimitsConfig {
+        bodies_per_project: 0,
+        ..ReadLimitsConfig::default()
+    };
+    let s = setup_limited("full", EdgeMode::Serve, &[], false, limits).await;
+    std::fs::write(tree(&s.hosting, 1).join("index.html"), "edge").unwrap();
+    serve_entry(&s.served, 1);
+    s.vm.answer("/", "text/html; charset=utf-8", "vm");
+    assert_eq!(send(s.proxy_port, "GET", "/").await.2, "vm");
+    assert_eq!(s.wakes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_page_wakes_the_app_behind_it_and_a_file_does_not() {
+    let s = setup("app", EdgeMode::Serve, &[], false).await;
+    let t = tree(&s.hosting, 1);
+    std::fs::write(t.join("index.html"), "edge").unwrap();
+    std::fs::write(t.join("a.css"), "css").unwrap();
+    std::fs::write(
+        t.join("_routes.json"),
+        r#"{"/api":{"service":"server","name":"web"}}"#,
+    )
+    .unwrap();
+    serve_entry(&s.served, 1);
+
+    assert_eq!(send(s.proxy_port, "GET", "/a.css").await.2, "css");
+    assert!(send(s.proxy_port, "GET", "/none").await.0.contains("404"));
+    send(s.proxy_port, "HEAD", "/").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(s.wakes.load(Ordering::SeqCst), 0);
+
+    assert_eq!(send(s.proxy_port, "GET", "/").await.2, "edge");
+    let woken = async {
+        while s.wakes.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(Duration::from_secs(5), woken).await.expect("woken");
+    assert_eq!(s.vm.hits.load(Ordering::SeqCst), 0);
 }

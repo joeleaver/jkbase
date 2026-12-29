@@ -1,7 +1,8 @@
 # Serving static files and large files without the VM
 
-> Status: **proposal, nothing built**. Written 2026-12-17 from `main` at `0074de6`. Production runs
-> `a01cca6`, which serves static files the same way. Decisions still open are in "Decisions for Joe".
+> Status: Part A is built, except compression and content-hash `ETag`s, and production runs it in compare
+> mode: it serves nobody yet. Part B is a proposal. Written 2026-12-17 from `main` at `0074de6`.
+> Decisions still open are in "Decisions for Joe".
 
 ## Goals
 
@@ -130,8 +131,7 @@ process with far more access opens it. A raw `POST /deploy` upload can contain s
 - Limit concurrent file reads, in total and per project. Use a separate thread pool, so a slow disk cannot
   hold up API or proxy work. **Built (card 1d):** `jkbase-proxy/src/edge/{limits,pool,read}.rs`.
   - A permit per response body, server-wide and per project, held until the body is dropped. Past a
-    limit, the VM answers while it runs (a correct answer); once the edge serves hibernated projects,
-    those get a 503.
+    limit, the VM answers (a correct answer), after a wake if it sleeps.
   - The edge's own pool takes projects in turn, and each project has at most a few opens and reads
     queued on it, so one tenant's backlog never queues ahead of another's.
   - Host reads are under no VM's `io.max`, so what the disk reads for a project is charged to a
@@ -201,8 +201,9 @@ On the Overboard card's figures, Playweft's engine drops from 37.8 MB to 9.1 MB 
   without warning.
 - A static-only project no longer needs waking at all. Later, it may not need a VM.
 - For a project that also has servers, an HTML page starts the wake in the background while the proxy
-  answers at once, so the page's first API call finds the VM up or nearly up. Images and scripts don't. The
-  existing wake limits apply.
+  answers at once, so the page's first API call finds the VM up or nearly up. Images and scripts don't, nor
+  do error pages. The existing wake limits apply, and one such wake runs per project at a time. **Built:**
+  `jkbase-proxy/src/edge/sleeping.rs`. "Also has servers" means a route to a server or a function.
 - A request the proxy serves keeps a **running** VM awake, as it does today, so a VM doesn't go to sleep under
   someone using the site.
 
