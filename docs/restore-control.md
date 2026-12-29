@@ -348,15 +348,42 @@ only this project's VM is ended for it. The machine isn't restarted:
    was stopped, and it runs again only once the server does. What the app hadn't written to its disk by then is lost, also to the kept disk.
 3. Start the server: `sudo systemctl start jkbase`. That starts its sockets too, the mailbox ports' as well.
 
-**If it says "the disk is in use":** something but the project's own VM has the disk, or that couldn't be told, so nothing was stopped. It says what:
+**If it says "the disk's VM is stopped, but the disk is still in use"** (or "is in use"): the project's VM is gone, all else runs on, and its disk
+is the one it had. Run the command again: the end of a VM can take long on a slow disk. If it says so again, restart the machine as below.
+If it says **"the disk's VM couldn't be stopped"**, do the same.
 
-- **A backup of it was cut short** (the server was killed during one): start the server once, which clears that away, stop it, and run the
-  command again.
+**If it says "the disk is in use" and "Nothing was stopped", or that there is no disk under its name:** something but the project's own VM has
+the disk, or that couldn't be told. It says what:
+
+- **A disk that was deleted or replaced** ("there is none under its name any more", or a device "is on another file"): a VM may still run on it,
+  and what is on it is nowhere else. **Neither start the server nor restart the machine before it is saved: both end that VM, and the disk is
+  gone with it.** If anybody may need it, copy the device that the command names, `/dev/loop<n>`, to a file. It is a tenant's file system:
+  never mount it. The file needs the disk's full size free, on another path than the disks.
+
+  ```bash
+  pgrep -af '/<id>/firecracker\.sock'                         # the app's VM; the mail server's: /sys/fs/cgroup/jkbase-mail/<id>/cgroup.procs
+  sudo kill -STOP <pid>                                       # hold it, if there is one
+  sudo blockdev --getsize64 /dev/loop<n>
+  sudo dd if=/dev/loop<n> of=<another path>/<id>.img bs=4M conv=sparse,fsync status=progress
+  sudo cmp /dev/loop<n> <another path>/<id>.img && echo same
+  ```
+
+  Held, the VM leaves a copy as after a power cut. Of one that runs on, the copy is of no one moment, may be unusable, and `cmp` finds
+  differences. Only when it says "same": the restart below.
+- **A backup of it was cut short** (the server was killed during one): the server clears that away in the background once it runs, and tries
+  again if it can't at first. So start it, wait until neither of these shows anything of the project, stop it, and run the command again:
+
+  ```bash
+  ls -d <data-dir>/disk-areas/<id>                            # the mail disk's: <data-dir>/mail/disk-areas/<id>.mail
+  sudo dmsetup ls | grep -E ':<id>(\.mail)?[[:space:]]'
+  ```
+
+  The log says `removed what was left of a disk copy` for the project, unless a start of its VM did it first. While it says
+  `what is left of a disk copy stays for now`, it isn't done.
 - **A process by its number, or a mount:** somebody works on the disk by hand. End that, and run it again.
-- **There is no disk under its name any more:** a VM still runs on a disk that was deleted, and what is on that is nowhere else. Save it first if
-  anybody needs it (from inside the app, with the server running); then the restart below.
 - **Anything else, or it says so again: restart the machine.** That stops the VMs of every project. Keep the server from starting meanwhile by
-  taking its unit away:
+  taking its unit away. First see that no other project's VM runs on a deleted disk, which would be lost too: `losetup -a | grep deleted`
+  lists those.
 
   ```bash
   sudo mv /etc/systemd/system/jkbase.service /etc/systemd/system/jkbase.service.off

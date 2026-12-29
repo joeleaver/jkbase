@@ -18,6 +18,7 @@ use super::place::{Done, Placer, Step};
 use anyhow::{Context, Result, anyhow, ensure};
 use async_trait::async_trait;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 /// Who has disks on this machine, and the end of it.
 #[async_trait(?Send)]
@@ -30,6 +31,24 @@ pub(super) trait Holders {
     /// Unbind the loops on that very file. `Ok` only once there are none.
     async fn release(&self, image: &Path) -> Result<()>;
 }
+
+/// The disk is open in a process that isn't its VM: perhaps only for a moment, as udev looks into one.
+#[derive(Debug)]
+pub(super) struct OpenElsewhere(pub(super) String);
+
+impl std::fmt::Display for OpenElsewhere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OpenElsewhere {}
+
+/// How long one that only looks in gets to be done, once the copy is there: hours went into that.
+const PASSING: Duration = match cfg!(test) {
+    true => Duration::from_millis(500),
+    false => Duration::from_secs(5),
+};
 
 /// The way that is always there.
 const RESTART: &str = "keep the server from starting, restart the machine, then run this again";
@@ -51,13 +70,19 @@ impl Placer<'_> {
             replace,
             "the disk is in use ({on}), though there is none under its name any more: stopping \
              jkbase-server leaves the VMs running, and one may run on a disk that was deleted. What is on \
-             that one goes with the VM. To go on, {RESTART}"
+             that one is nowhere else, and is lost when the server starts or the machine restarts: if anybody \
+             may need it, copy the device to a file first (docs/restore-control.md says how). Then, to go \
+             on, {RESTART}"
         );
         let runs = self.holders.look(vm, image).map_err(|e| {
-            anyhow!(
+            let said = format!(
                 "the disk is in use ({on}), and this can't free it: {e:#}. Nothing was stopped. Once that \
                  is put right, run this again. Or, which stops the VMs of every project, {RESTART}"
-            )
+            );
+            match e.is::<OpenElsewhere>() {
+                true => OpenElsewhere(said).into(),
+                false => anyhow!(said),
+            }
         })?;
         Ok(Some(runs))
     }
@@ -72,7 +97,15 @@ impl Placer<'_> {
         halfway: &'static str,
         done: &mut Done,
     ) -> Result<()> {
-        let used = self.look(vm, image, replace)?;
+        let until = Instant::now() + PASSING;
+        let used = loop {
+            match self.look(vm, image, replace) {
+                Err(e) if e.is::<OpenElsewhere>() && Instant::now() < until => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                r => break r?,
+            }
+        };
         self.interrupt.placing(halfway);
         let Some(runs) = used else {
             return Ok(());

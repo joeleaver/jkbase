@@ -137,7 +137,7 @@ pub(crate) async fn reap_firecracker(project_id: &str) -> Result<(), String> {
 /// Whether process `pid` has exited: it is gone, or a zombie with no other thread left. (A zombie
 /// main thread alone doesn't say so: the others may still have the process's files open.) `proc` is
 /// `/proc`, except in tests.
-fn exited(proc: &Path, pid: u32) -> bool {
+pub(crate) fn exited(proc: &Path, pid: u32) -> bool {
     let dir = proc.join(pid.to_string());
     let Ok(stat) = std::fs::read_to_string(dir.join("stat")) else {
         return true;

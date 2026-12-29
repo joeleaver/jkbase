@@ -25,11 +25,13 @@ pub fn loops_on_only(img: &Path) -> Result<Vec<String>> {
     OnlyImage::new(Loops::new(), img)?.look()
 }
 
-/// Unbind every loop that is on `img`, and wait until there is none. An error, and that loop left as it
+/// Unbind every loop that is on `img`, and wait at most `wait` until there is none. An error, and that loop left as it
 /// is, if one is on any other file, whatever number or name it has. No look comes first: a loop that goes
 /// with its last user may be going just then, which would fail that.
-pub async fn release_only(img: &Path) -> Result<()> {
-    OnlyImage::new(Loops::new(), img)?.release().await
+pub async fn release_only(img: &Path, wait: Duration) -> Result<()> {
+    let mut loops = Loops::new();
+    loops.wait = wait;
+    OnlyImage::new(loops, img)?.release().await
 }
 
 /// What became of a loop that was to be unbound.
@@ -109,7 +111,8 @@ fn unbind(loops: &Loops, dev: &str, img: &Path, is: (u64, u64)) -> Result<Asked>
 
 fn another(dev: &str, img: &Path) -> SubstrateError {
     SubstrateError::Backend(format!(
-        "{dev} is on another file than the one that is {} now",
+        "{dev} is on another file than the one that is {} now: on one that was deleted or replaced, and what \
+         is on that goes with the device",
         img.display()
     ))
 }

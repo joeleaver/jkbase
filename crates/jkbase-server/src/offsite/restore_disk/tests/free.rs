@@ -16,6 +16,8 @@ const ON: &str = "/dev/loop7";
 pub(super) struct Host {
     /// Somebody but its VM does, or that can't be told.
     stranger: bool,
+    /// Somebody else has it open for so many looks more.
+    passing: usize,
     runs: bool,
     wont_die: bool,
     /// Its loops can't be released.
@@ -33,6 +35,7 @@ impl Host {
     const fn new(stranger: bool, runs: bool) -> Self {
         Self {
             stranger,
+            passing: 0,
             runs,
             wont_die: false,
             wont_let_go: false,
@@ -55,8 +58,12 @@ fn ask(what: &str, of: &str, image: Option<&Path>) {
 impl Holders for Fake {
     fn look(&self, vm: &str, image: &Path) -> Result<bool> {
         ask("look ", vm, Some(image));
-        HOST.with_borrow(|h| {
+        HOST.with_borrow_mut(|h| {
             ensure!(!h.stranger, "somebody else has it");
+            if h.passing > 0 {
+                h.passing -= 1;
+                return Err(OpenElsewhere("open in process 5".into()).into());
+            }
             Ok(h.runs)
         })
     }
@@ -234,6 +241,38 @@ async fn whatever_can_refuse_does_so_while_the_vm_runs() {
     assert_eq!(asked(), ["look shop shop.img"], "before the fetch");
 }
 
+/// Who only looks in while the copy is there already costs nothing; who stays does, and so does one at
+/// the start, when nothing was fetched.
+#[tokio::test]
+async fn a_passing_opener_is_waited_for() {
+    let comes = |looks: usize| -> Box<dyn Fn(Step) -> Result<()>> {
+        Box::new(move |s| {
+            if s == Step::Fetched {
+                HOST.with_borrow_mut(|h| h.passing = looks);
+            }
+            Ok(())
+        })
+    };
+    let (l, _) = running().await;
+    let r = l
+        .run_after(&REPLACE, &Interrupt::default(), comes(usize::MAX))
+        .await;
+    assert!(r.code == 1 && r.err.contains("process 5"), "{}", r.err);
+    assert!(r.err.contains("Nothing was stopped"), "{}", r.err);
+    unharmed("it stays");
+    let e = l.refused(&REPLACE).await;
+    assert!(e.contains("process 5"), "{e}");
+    assert_eq!(asked(), ["look shop shop.img"], "at the start");
+
+    let (l, p) = running().await;
+    let r = l.run_after(&REPLACE, &Interrupt::default(), comes(2)).await;
+    assert_eq!(r.code, 0, "{}", r.err);
+    let look = "look shop shop.img";
+    let want = [look, look, look, look, "end shop", "release shop.img"];
+    assert_eq!(asked(), want);
+    l.assert_placed(P, &p, &l.copies(P)[0]);
+}
+
 /// `--all` puts back lost disks only: what is in use then is a disk that was deleted, and stays so.
 #[tokio::test]
 async fn all_ends_nothing() {
@@ -247,7 +286,14 @@ async fn all_ends_nothing() {
     );
     assert!(asked().is_empty());
     let e = l.refused(&REPLACE).await;
-    assert!(e.contains("disk that was deleted"), "{e}");
+    // The device is the last way to what is on it.
+    for says in [
+        "in use (/dev/loop7)",
+        "disk that was deleted",
+        "copy the device",
+    ] {
+        assert!(e.contains(says), "{e}");
+    }
     assert!(asked().is_empty());
 }
 

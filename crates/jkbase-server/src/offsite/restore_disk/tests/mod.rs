@@ -24,7 +24,7 @@ use super::super::restore::tests::command::{Logs, private};
 use super::super::restore_db;
 use super::choose::Kind;
 use super::cli::run_with;
-use super::free::Holders;
+use super::free::{Holders, OpenElsewhere};
 use super::holders::Machine;
 use super::mark::{self, FileIs, Mark};
 use super::place::{Places, Step};

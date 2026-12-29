@@ -5,12 +5,13 @@
 //! have a made-up `/proc` and no loops: only a real kernel says whether a VM's end lets go of its loop,
 //! whether the image then has all the guest confirmed, and by what a jailed VM is known.
 
-use super::super::free::Holders;
+use super::super::free::{Holders, OpenElsewhere};
 use super::onbox::{Attached, restored};
 use super::*;
 use crate::disk_copier::onbox::jailed::world::Jailed;
 use crate::disk_copier::onbox::no_harm_done;
-use crate::disk_moves::onbox::real_vm::{boot, check, check_found, confirmed, start, wait_for};
+use crate::disk_moves::onbox::prefix;
+use crate::disk_moves::onbox::real_vm::{boot, check, check_found, confirmed, sh, start, wait_for};
 use jkbase_substrate::loops_using;
 use std::time::Instant;
 
@@ -72,8 +73,87 @@ fn a_running_vms_disk_is_replaced_and_its_neighbour_runs_on() {
         "it has the disk from before: {newest} of {ended}"
     );
     no_harm_done(&log);
+
+    // Its disk is deleted under it: the command names the device, and a copy of that is whole, as the
+    // runbook has it made, with the VM held.
+    std::fs::remove_file(&disk).unwrap();
+    let r = real.rt.block_on(l.run(&replace));
+    let names = format!("in use ({})", on.0.display());
+    assert!(r.code == 1 && r.err.contains(&names), "{}", r.err);
+    let fc = vm.process().unwrap().pid;
+    let copy = l.data().join("saved.img");
+    sh(&format!("kill -STOP {fc}"));
+    std::thread::sleep(Duration::from_millis(200));
+    let held = confirmed(&log);
+    sh(&format!(
+        "dd if={} of={} bs=4M conv=sparse,fsync 2>&1",
+        on.0.display(),
+        copy.display()
+    ));
+    assert_eq!(confirmed(&log), held, "it ran on");
+    sh(&format!("kill -CONT {fc}"));
+    check(&copy, held);
     real.rt.block_on(vm.stop()).unwrap();
     next.rt.block_on(next.vm.stop()).unwrap();
+}
+
+/// Whoever has the disk and is no VM: a mount and another device claim it and are no process's, so only
+/// the claim shows them. No VM here.
+#[test]
+#[ignore = "on-box: needs root, loops and device-mapper"]
+fn a_disk_somebody_works_on_is_refused() {
+    let dir = tempfile::Builder::new()
+        .prefix(prefix())
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let (id, img) = ("claimed", dir.path().join("claimed.img"));
+    let at = dir.path().join("mnt");
+    std::fs::create_dir(&at).unwrap();
+    std::fs::File::create(&img)
+        .unwrap()
+        .set_len(16 << 20)
+        .unwrap();
+    sh(&format!("mkfs.ext4 -q {}", img.display()));
+    let on = Attached::to(&img);
+    let dev = on.0.display();
+    let m = Machine::new(dir.path());
+    // udev looks into a new loop.
+    let free = |what: &str| {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            match m.look(id, &img) {
+                Err(e) if e.is::<OpenElsewhere>() && Instant::now() < until => {}
+                r => break assert!(!r.unwrap(), "{what}"),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let refused = |what: &str| {
+        let e = m.look(id, &img).unwrap_err();
+        assert!(!e.is::<OpenElsewhere>(), "{what}: {e:#}");
+        assert!(e.to_string().contains("is mounted, or under"), "{e:#}");
+    };
+    free("nobody has it");
+    sh(&format!("mount -o ro {dev} {}", at.display()));
+    refused("mounted");
+    sh(&format!("umount {}", at.display()));
+    free("unmounted");
+    let over = format!("{}claimed-{}", prefix(), std::process::id());
+    sh(&format!(
+        "dmsetup create {over} --table '0 32768 linear {dev} 0'"
+    ));
+    let seen = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| refused("mapped")));
+    sh(&format!("dmsetup remove --retry {over}"));
+    seen.unwrap();
+    free("unmapped");
+
+    let open = std::fs::File::open(&on.0).unwrap();
+    let e = m.look(id, &img).unwrap_err();
+    assert!(e.is::<OpenElsewhere>(), "{e:#}");
+    let me = format!("process {}", std::process::id());
+    assert!(e.to_string().contains(&me), "{e:#}");
+    drop(open);
+    free("closed");
 }
 
 /// A jailed one is known by its cgroup and its root, has its loop open by a node of its own, and leaves

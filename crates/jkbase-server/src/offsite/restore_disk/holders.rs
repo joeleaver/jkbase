@@ -1,8 +1,9 @@
 //! Who has a disk on the machine this runs on ([`Holders`]). All of it is read from the kernel: no
 //! record of a server that is gone is believed. What can't be read is an error, not "nobody".
 
-use super::free::Holders;
+use super::free::{Holders, OpenElsewhere};
 use crate::vm_launch::Launcher;
+use crate::vm_runtime::exited;
 use anyhow::{Context, Result, anyhow, ensure};
 use async_trait::async_trait;
 use jkbase_common::vm_paths;
@@ -14,7 +15,11 @@ use std::fs::File;
 use std::io::ErrorKind;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
+/// How long the VM's end may take, and then its loops' release. Both wait for the guest's pages to be
+/// written, on a slow disk for long; and nobody waits for us, while giving up leaves the app down.
+const LET_GO: Duration = Duration::from_secs(120);
 const SOCKET: &str = "firecracker.sock";
 
 pub(super) struct Machine {
@@ -130,8 +135,8 @@ impl Holders for Machine {
             vm_paths::data_disks(&self.data, split_vm_id(vm).1).with_file_name("disk-areas");
         ensure!(
             !Place::new(areas).has(vm)?,
-            "a backup of it was cut short, and its devices are left. The server clears them away when it \
-             starts: start it once, and stop it again"
+            "a backup of it was cut short, and its devices are left. The server clears them away once it \
+             runs: start it, see that they are gone (docs/restore-control.md says how), and stop it again"
         );
         let own = self.processes(vm)?;
         for dev in &on {
@@ -142,17 +147,31 @@ impl Holders for Machine {
                 .difference(&own)
                 .map(u32::to_string)
                 .collect();
-            ensure!(
-                others.is_empty(),
-                "{dev} is open in process {}, which is not its VM",
-                others.join(", ")
-            );
+            if !others.is_empty() {
+                let others = others.join(", ");
+                let said = format!("{dev} is open in process {others}, which is not its VM");
+                return Err(OpenElsewhere(said).into());
+            }
         }
         Ok(!own.is_empty())
     }
 
     async fn end(&self, vm: &str) -> Result<()> {
-        self.launcher.reap(vm).await.map_err(|e| anyhow!(e))?;
+        // A reap that is tried again no longer sees one that is exiting, as it has lost its command line.
+        let own = self.processes(vm)?;
+        let until = Instant::now() + LET_GO;
+        loop {
+            let reaped = self.launcher.reap(vm).await.map_err(|e| anyhow!(e));
+            let gone = own.iter().all(|pid| exited(&self.proc, *pid));
+            match reaped {
+                Ok(()) if gone => break,
+                r if Instant::now() > until => {
+                    r?;
+                    return Err(anyhow!("it is still exiting: {own:?}"));
+                }
+                _ => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
         if Launcher::is_jailed(vm) {
             self.launcher.jail_is_clear(vm)?;
         }
@@ -162,7 +181,7 @@ impl Holders for Machine {
     }
 
     async fn release(&self, image: &Path) -> Result<()> {
-        Ok(release_only(image).await?)
+        Ok(release_only(image, LET_GO).await?)
     }
 }
 
