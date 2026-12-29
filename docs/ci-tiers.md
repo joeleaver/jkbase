@@ -32,7 +32,7 @@ says why and how the pieces fit.
 | Tier | When | What runs | Required where |
 |---|---|---|---|
 | **Per PR** | every `pull_request` | `build-test-lint`: workspace clippy (`-D warnings`), `cargo check -p jkbase-server` without test-support, the I-2/I-3 invariant gates, and the fast tests of the crates the PR changes, **not of the crates depending on them** (feature-gated substrate backends only when `jkbase-substrate` is selected). `js-sdk`: SigV4 cross-validation. `tools`: rhypedb cover guard, scope-selection tests, bridge egress netns test, the backup watcher under real systemd (`backup-watch-systemd-255`, not required: the same on Ubuntu 24.04); the netns, systemd and udev steps only if a path outside the crates changed. Last, those of their tests that are not quick yet. **A draft** gets only `lint`, reported as `draft-lint`: `build-test-lint` is missing until the PR is marked ready and has run in full, so no draft's green can let it be merged. | `develop`: `build-test-lint`, `js-sdk`, `tools` |
-| **Per landing** | every push to `develop` | All of the above for the whole workspace, every substrate backend included, but not the slow tests; then `landing-gate` (needs all four green, `build-test-lint` standing for its parts) posts the `landing` status. Superseded runs are cancelled (`concurrency`), so one run covers a burst of merges. | `main`: Promote requires the run's `landing-gate` success; the ruleset requires the `landing` status |
+| **Per landing** | every push to `develop` | All of the above for the whole workspace, every substrate backend included, and every crate's slow tests in a job of their own (`slow-tests`); then `landing-gate` (needs all five green, `build-test-lint` standing for its parts) posts the `landing` status. Superseded runs are cancelled (`concurrency`), so one run covers a burst of merges. | `main`: Promote requires the run's `landing-gate` success; the ruleset requires the `landing` status |
 | **Per release** | by hand, before a CLI release | `Release CLI` (`.github/workflows/release.yml`) on `main` via `workflow_dispatch`: all five targets including macOS, plus the installer tests. PRs changing the CLI crate or its installer run its Linux/Windows subset (path-filtered, so it is never a required check). | before tagging `cli-v*` |
 | **Per prod release** | by hand, before a deploy | one short run on the KVM test host, about 10 minutes: `tools/dev test` builds a real app in a microVM and fetches a page from it. | not in CI |
 | **Once per design** | by hand, when a design is made or really changes | simulations, load, long series of failures. Kept out of the suite; the result goes in the PR. | nowhere |
@@ -65,7 +65,7 @@ none of them is required by name, so they may be split or renamed without touchi
   gate.py's `JOBS`; the gate refuses a list that differs.
 
 **The kept build.** `lint` and `tests` each start from the `target` directory of the last landing run
-(`.github/actions/rust`), workspace crates included, so only the changed crates and their dependents
+(`.github/actions/rust`; `slow-tests` takes that of `tests`), workspace crates included, so only the changed crates and their dependents
 compile. Cargo goes by file times and a checkout makes every file new, so `tools/ci/mtimes.py` gives
 the files whose content is the same an old time. Only landing runs save it. After a change to
 `Cargo.lock`, a `Cargo.toml`, the toolchain or `ci.yml`, the next landing run builds from nothing: a build
@@ -77,8 +77,9 @@ alone; a landing run never fails for it, because a slow machine must not hold up
 test quick: a paused clock for a real wait, a smaller amount, a store in memory.
 
 `tools/ci/slow-tests.txt` lists the tests that took over a second when it was made and are not quick
-yet, each with its crate. They run on PRs that change that crate, at the end of `tests`, and in no landing
-run. The list should only get shorter. A test that is renamed or moved to another crate takes its line
+yet, each with its crate. They run on PRs that change that crate, at the end of `tests`, and all of them in every
+landing run (`slow-tests`), where only a failure counts, never the time: some guard restores and logins
+against a change in a crate underneath. The list should only get shorter. A test that is renamed or moved to another crate takes its line
 along, or it runs as a quick one.
 
 Rules for tests that follow from this: each test is a process of its own, up to four at a time on one
@@ -105,8 +106,8 @@ only another crate's tests notice turns `develop` red, and is reverted (below).
 - An empty diff runs everything, and one that can't be computed fails the check.
 
 **A PR run should take 2 to 3 minutes** (Joe, 2026-12-29). `build-test-lint` prints each run's duration
-and its ten slowest tests on the run's page, with a warning over 3 minutes (10 for a landing run); it
-never fails for it. The `test-times` artifact has every test's time and cargo's build timings.
+and its ten slowest tests on the run's page, with a warning over 3 minutes (10 for a landing run,
+where it doesn't count `slow-tests`); it never fails for it. The `test-times` artifact has every test's time and cargo's build timings.
 
 Retargeting a PR (`gh pr edit --base`) does not rerun its checks; close and reopen it so they run
 against the new base.

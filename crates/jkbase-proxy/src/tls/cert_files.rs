@@ -76,7 +76,11 @@ pub(super) fn covers_names_below(ck: &CertifiedKey, zone: &str) -> bool {
     if !zone.contains('.') {
         return true;
     }
-    let name = ServerName::try_from(format!("any.{zone}"));
+    covers(ck, &format!("any.{zone}"))
+}
+
+pub(super) fn covers(ck: &CertifiedKey, name: &str) -> bool {
+    let name = ServerName::try_from(name.to_string());
     let cert = ck.end_entity_cert().and_then(ParsedCertificate::try_from);
     matches!((cert, name), (Ok(cert), Ok(name)) if verify_server_name(&cert, &name).is_ok())
 }

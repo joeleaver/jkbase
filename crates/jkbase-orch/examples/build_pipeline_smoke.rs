@@ -1,5 +1,5 @@
 //! On-box validation of the per-target build path the server orchestrator drives
-//! (`build_orchestrator::build_one_target_inner`): build the RO source drive from
+//! (`jkbase_build::build_one_target_inner`): build the RO source drive from
 //! a directory, boot a jailed build VM on a real toolchain image, let the
 //! build-runner run the source's `build.sh` under the CoW overlay, then read the
 //! artifact back from the output drive via debugfs (no mount; threat-model P0-3).

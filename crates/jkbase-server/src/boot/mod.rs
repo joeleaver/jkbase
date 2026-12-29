@@ -10,6 +10,7 @@ use tokio::sync::Mutex;
 
 pub(crate) mod base_rootfs;
 pub(crate) mod builds;
+pub(crate) mod cdn;
 pub(crate) mod control;
 pub(crate) mod data_plane;
 pub(crate) mod db_wiring;

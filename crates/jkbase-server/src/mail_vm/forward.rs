@@ -7,20 +7,20 @@
 //! so that a removal comes after its last write.
 
 use super::keeper::{Keeper, blocked};
-use super::places;
+use super::places::{self, sync_parent};
 use super::room::Reserved;
 use super::stop;
-use super::upgrade::{self, Kept, inode, sync_parent};
+use super::upgrade::{self, Kept, inode};
 use super::versions::Reached;
 use crate::data_disk::end_copy_for_good;
 use crate::layer_plan::{self, LayerPlan};
 use crate::platform::unix_now;
-use crate::sparse;
 use crate::vm_identity::{VmRole, vm_id};
 use crate::vm_lock::VmGuard;
 use anyhow::{Context, Result, ensure};
 use jkbase_common::storage;
 use jkbase_control::store::{MailboxPlane, Store, UpgradeMove};
+use jkbase_substrate::sparse;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex as SyncMutex;
@@ -187,7 +187,7 @@ impl Driver<'_> {
         vm.reached(Reached::CopyWhole).await;
         self.step(UpgradeMove::Try { copy_ino })?;
         vm.reached(Reached::TryOnRecord).await;
-        let facts = k.about.facts(&self.store, &self.plane())?;
+        let facts = k.about.facts(&self.store, &self.plane(), &new, None)?;
         let files = kept.clone();
         spawn_blocking(move || {
             std::fs::hard_link(&files.image, &files.old_image).context("keep the mail image")?;
@@ -219,7 +219,13 @@ impl Driver<'_> {
     async fn new_layers(&self, kept: &Arc<Kept>) -> Result<LayerPlan> {
         let (layers, kept) = (self.dir.join("baselayers"), kept.clone());
         let new = spawn_blocking(move || layer_plan::newer_mail_layers(&layers, &kept.image));
-        new.await??.context("it has the newest version already")
+        let new = new.await??.context("it has the newest version already")?;
+        // Asked while the old one still serves.
+        self.k
+            .about
+            .source
+            .address(&new, &self.plane().project_id)?;
+        Ok(new)
     }
 
     /// Delete the copy an earlier upgrade kept, which the operator gave up: no record names it any

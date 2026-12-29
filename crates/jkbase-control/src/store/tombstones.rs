@@ -8,6 +8,7 @@
 //! tombstone in ONE transaction, [`Store::create_project`] refuses a tombstoned id in the
 //! same transaction that inserts, and the tombstone is cleared only after cleanup succeeds.
 
+use super::cdn_mark::CdnWrite;
 use super::*;
 
 /// A deleted project whose cleanup has not (yet) fully succeeded.
@@ -42,15 +43,13 @@ impl Store {
     /// delete's cleanup still pending) is kept as is. Asks nothing about mail: a customer's request
     /// goes by [`Store::tombstone_project_with`].
     pub fn tombstone_project(&self, id: &str) -> Result<Option<Project>> {
-        let txn = self.db.begin_write()?;
-        let Some(project) = Self::tombstone_in(&txn, id)? else {
-            return Ok(None);
-        };
-        txn.commit()?;
-        Ok(Some(project))
+        Self::tombstone_in(self.cdn_write()?, id)
     }
 
-    pub(super) fn tombstone_in(txn: &redb::WriteTransaction, id: &str) -> Result<Option<Project>> {
+    /// Does what [`Self::tombstone_project`] says, and commits. For a caller with something to ask
+    /// first, in the same transaction; it takes that whole, so that none can leave out the CDN zone
+    /// or that this counts as a write to the CDN's records.
+    pub(super) fn tombstone_in(txn: CdnWrite<'_>, id: &str) -> Result<Option<Project>> {
         let project = {
             let mut projects = txn.open_table(PROJECTS)?;
             let removed = projects.remove(id)?;
@@ -61,8 +60,8 @@ impl Store {
         };
         // In the transaction that removes the row, so no backup item outlives it un-retired
         // and none can be made for it after (P0-CAT-1).
-        backup_catalogue::retire_in(txn, id, Which::All(project.generation.as_deref()))?;
-        let retired = backup_ledger::retire_named_in(txn, &project)?;
+        backup_catalogue::retire_in(&txn, id, Which::All(project.generation.as_deref()))?;
+        let retired = backup_ledger::retire_named_in(&txn, &project)?;
         {
             let mut tombs = txn.open_table(PROJECT_TOMBSTONES)?;
             if tombs.get(id)?.is_none() {
@@ -78,12 +77,18 @@ impl Store {
                 tombs.insert(id, serde_json::to_vec(&tomb)?.as_slice())?;
             }
         }
-        project_owners::remove_in(txn, &project)?;
-        db_incarnation::forget_in(txn, id)?;
-        db_restores::forget_in(txn, id)?;
+        // From here the project's CDN zone is on its way out, and nobody else ever gets it.
+        let had_cdn = cdn_zones::retire_in(&txn, id, auth::timestamp())?;
+        project_owners::remove_in(&txn, &project)?;
+        db_incarnation::forget_in(&txn, id)?;
+        db_restores::forget_in(&txn, id)?;
         // The served deployment goes with the row: the deleted incarnation serves nothing from
         // here on, and nothing of it is left for whoever registers the id next.
         txn.open_table(SERVED_DEPLOYMENTS)?.remove(id)?;
+        match had_cdn {
+            true => txn.commit()?,
+            false => txn.commit_uncounted()?,
+        }
         Ok(Some(project))
     }
 

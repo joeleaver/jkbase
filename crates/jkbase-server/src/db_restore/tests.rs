@@ -476,7 +476,7 @@ fn a_larger_backup_is_given_the_time_to_check_it() {
     store.create_db_backup("p", "t", "b", "p/b.tar").unwrap();
     let minutes = || limit(&store, "p", "b").as_secs() / 60;
     assert_eq!(minutes(), 120);
-    let largest = crate::db_ops::MAX_DB_BACKUP_BYTES;
+    let largest = crate::db_backup_store::MAX_DB_BACKUP_BYTES;
     store
         .complete_db_backup("p", "b", largest, "aa", "")
         .unwrap();

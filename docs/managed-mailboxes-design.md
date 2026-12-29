@@ -814,7 +814,7 @@ first check of each four weeks and in any after a bad one.
 **Restoring.**
 
 - *Whole project:* the exchange of files in that design, then boot with the gate closed.
-- **What is built:** the hold on the plane's row (`store/mailbox_restore.rs`), the mark on the disk (`mail_vm/restore_mark.rs`), placing a copy
+- **What is built:** the hold on the plane's row (`store/mailbox_restore.rs`), the mark on the disk (`jkbase-mail-disk/src/restore_mark.rs`), placing a copy
   (`restore-disk --mail`, which with `--replace` ends the mail VM that still runs on the disk), and the driver of the steps below (`mail_vm/after_restore.rs`). Runbook: [restore-control.md](restore-control.md),
   "Mail disks" and "After a mail disk was put back".
 - **The driver** is the keeper's: it starts by itself once the server runs. Held start; the mailboxes whose accounts the copy lacks are listed;
@@ -1116,11 +1116,13 @@ Everyone who uses the service over the network is offered the source of the runn
 - **HTTP:** a `Link: <…>; rel="source"` header on DAV answers.
 - The setup page, the automatic-setup answers' documentation link, and the console's Mail pages.
 
-The URL serves an archive by fork commit, which the layer names: our source with every dependency's, and the build
+The URL leads to the running version's release in a public repository (Joe, 2026-12-29;
+[mail-layer.md](mail-layer.md), "Publish the source"). Each has an archive by fork commit, which the layer names: our source with every dependency's, and the build
 instructions. rhypedb is MIT or Apache-2.0, so linking it is fine. **Files under Stalwart's enterprise licence alone (77
 [M]), and the parts of other files marked so, are left out**, and the bake builds *from the archive*, which proves it is complete without them. An old archive stays
-as long as a VM runs its layer. The fork isn't published today and needn't be for the test mailbox, whose only user is the
-operator. It must be before the first other user.
+as long as a VM runs its layer. The licence needs it published before the first user other than the operator. Until a
+layer's source is, the server starts it for the operator's own project alone ([mail-vm.md](mail-vm.md#the-address-of-the-source)). The fork's own history is never published: upstream's
+has files under the enterprise licence alone.
 
 ### 8.5 Export
 
@@ -1434,7 +1436,7 @@ All as recommended.
 2. **Up to a day of mail can be lost if the server's disk dies**, since copies are nightly. Accepted for the start; customers
    are told up front.
 3. **Publishing our Stalwart changes.** The licence requires offering them to every user, Joe aside. A downloadable archive per
-   version, no public repository, ready before the first customer.
+   version, ready before the first customer. Since 2026-12-29 in a public repository of its own (§8.4).
 4. **No forwarding to outside addresses, and holiday replies only after the first release.** Forwarding would send other people's
    spam under our name.
 5. **Passwords are generated, one per device; nobody picks their own.** Safer, and slightly less familiar.

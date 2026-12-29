@@ -271,6 +271,22 @@ pub(crate) struct Args {
     #[arg(long, env = "JKBASE_MAIL_DNS_TOKEN_FILE")]
     pub(crate) mail_dns_token_file: Option<PathBuf>,
 
+    /// File holding the CDN provider's key, limited to the pool's zones (docs/cdn-operations.md).
+    /// Root-only. Unset = no CDN.
+    #[arg(long, env = "JKBASE_CDN_KEY_FILE")]
+    pub(crate) cdn_key_file: Option<PathBuf>,
+
+    /// The name CDN zones fetch files from: `cdn-origin.<domain>`. It must lead straight to this
+    /// server. Set together with the key file; needs the files address, TLS and Cloudflare DNS too.
+    #[arg(long, env = "JKBASE_CDN_ORIGIN_HOST")]
+    pub(crate) cdn_origin_host: Option<String>,
+
+    /// How often each CDN zone's usage is read and held against its budget. Shorter bounds what is
+    /// sent past a budget better, and costs a few provider calls a zone each time.
+    #[arg(long, env = "JKBASE_CDN_POLL_SECS", default_value_t = 60,
+          value_parser = clap::value_parser!(u64).range(15..=900))]
+    pub(crate) cdn_poll_secs: u64,
+
     /// jkbase's inbound MX host (M4). Set, marketing mail names the mailto unsubscribe address
     /// `u-…@unsub.{suffix}` and its MX record points here; unset (until the listener runs), the
     /// one-click HTTPS link is the only unsubscribe, so no address goes unread.
@@ -292,7 +308,7 @@ pub(crate) struct Args {
     #[arg(long, env = "JKBASE_MAIL_SES_EVENTS_TOPIC_ARN")]
     pub(crate) mail_ses_events_topic_arn: Option<String>,
 
-    /// Off-host backups: a TOML file owned by this server's user (see `offsite/config.rs`)
+    /// Off-host backups: a TOML file owned by this server's user (see `jkbase-offsite`'s `config.rs`)
     /// naming the bucket, its key-pair file, the host key, the keeper's and recovery keys and
     /// a work dir. Checked at boot; any fault stops the server. Unset = no off-host backups.
     #[arg(long, env = "JKBASE_BACKUP_CONFIG")]
@@ -336,10 +352,23 @@ pub(crate) struct Args {
     #[arg(long, env = "JKBASE_MAIL_VM_BUDGET_MIB", default_value_t = 0)]
     pub(crate) mail_vm_budget_mib: u64,
 
-    /// Where the source of the mail server that runs is offered to its users (AGPL section 13), a
-    /// plain https URL. Without it no mail VM is started.
+    /// Where a server from before `--mail-source-template` offers the source of the mail server, a plain
+    /// https URL. This one offers no user that address: it keeps it for going back to such a server,
+    /// which boots no mail VM without it.
     #[arg(long, env = "JKBASE_MAIL_SOURCE_URL")]
     pub(crate) mail_source_url: Option<String>,
+
+    /// Where the source of the mail server that runs is offered to its users (AGPL section 13): a
+    /// plain https URL with `{tag}` in it, which becomes the version of the layer each mail VM has.
+    /// Without it no mail VM is started on a published layer.
+    #[arg(long, env = "JKBASE_MAIL_SOURCE_TEMPLATE")]
+    pub(crate) mail_source_template: Option<String>,
+
+    /// `<project>=<https URL>`: the operator's own project, whose mail VM alone may run a layer whose
+    /// source isn't published, and the page that says so, offered in place of the source. For every
+    /// other project such a layer isn't started.
+    #[arg(long, env = "JKBASE_MAIL_UNPUBLISHED_SOURCE")]
+    pub(crate) mail_unpublished_source: Option<String>,
 
     /// The platform's own public/uplink IP(s) (comma-separated) — where the proxy /
     /// control API / object-store terminate. Stamped into each VM's `_platform.json` as the

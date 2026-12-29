@@ -53,6 +53,12 @@ class Gate(unittest.TestCase):
         self.assertIn("if: always()", job)
         self.assertIn("name: ${{ github.event.pull_request.draft && 'draft-lint' || 'build-test-lint' }}", job)
 
+    def test_a_landing_needs_the_slow_tests(self):
+        with open(os.path.join(HERE, "../../.github/workflows/ci.yml"), encoding="utf-8") as fh:
+            job = re.search(r"\n  landing-gate:\n(.*?)\n    steps:", fh.read(), re.S).group(1)
+        listed = re.search(r"needs: \[(.*)\]", job).group(1).split(", ")
+        self.assertEqual(set(listed), {"build-test-lint", "slow-tests", "js-sdk", "tools", "backup-watch-systemd-255"})
+
 
 if __name__ == "__main__":
     unittest.main()

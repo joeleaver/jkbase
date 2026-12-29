@@ -192,12 +192,15 @@ export function createProject(name) {
 // the page asks again, about them.
 export function deleteProject(id, mailToo) {
   state.error = null;
+  state.success = null;
   state.deleteConfirm = false;
   state.deleteMail = null;
   state.loading = true;
   render();
-  api("DELETE", "/projects/" + id + (mailToo ? "?delete_mailboxes=true" : "")).then(function() {
+  api("DELETE", "/projects/" + id + (mailToo ? "?delete_mailboxes=true" : "")).then(function(later) {
     state.loading = false;
+    // Deleted, and something of it takes longer: what, the server says.
+    state.success = later ? later.error : null;
     state.currentProject = null;
     state.projectTab = "overview";
     render();
