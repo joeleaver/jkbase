@@ -9,8 +9,9 @@
 
 use super::*;
 
-/// A row of [`API_TOKENS`]: the token, and which one it is waiting to replace. The key is absent on
-/// a token that replaces none; a server from before it ignores it.
+/// A row of [`API_TOKENS`]: the token, and what later servers added to it. Those keys are absent
+/// when there is nothing to say; a server from before them ignores them, and drops them from a row it
+/// writes again.
 #[derive(Serialize, Deserialize)]
 pub(super) struct TokenRow {
     #[serde(flatten)]
@@ -18,6 +19,9 @@ pub(super) struct TokenRow {
     /// The id of the token that ends when this one is first used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) replaces: Option<String>,
+    /// [`auth::token_fingerprint`]; none on an old token ([`api_tokens`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) fingerprint: Option<String>,
 }
 
 impl TokenRow {
@@ -25,6 +29,7 @@ impl TokenRow {
         Self {
             token: new.token.clone(),
             replaces: None,
+            fingerprint: Some(new.fingerprint()),
         }
     }
 }
@@ -35,10 +40,12 @@ impl Store {
     /// old one has ended.
     pub fn replace_api_token(&self, old_id: &str, raw_token: &str) -> Result<bool> {
         let token_hash = auth::hash_token(raw_token)?;
+        let fingerprint = auth::token_fingerprint(raw_token);
+        let id = auth::generate_id();
         let txn = self.db.begin_write()?;
         let mut waiting = Vec::new();
         {
-            let table = txn.open_table(API_TOKENS)?;
+            let mut table = txn.open_table(API_TOKENS)?;
             let Some(old) = table
                 .get(old_id)?
                 .map(|row| serde_json::from_slice::<ApiToken>(row.value()))
@@ -52,28 +59,29 @@ impl Store {
                     waiting.push(row.token.id);
                 }
             }
-            drop(table);
             for id in &waiting {
-                api_tokens::remove_in(&txn, id)?;
+                table.remove(id.as_str())?;
             }
+            drop(table);
             let new = TokenRow {
                 token: ApiToken {
-                    id: auth::generate_id(),
+                    id: id.clone(),
                     token_hash,
                     created_at: auth::timestamp(),
                     ..old
                 },
                 replaces: Some(old_id.to_string()),
+                fingerprint: Some(fingerprint.clone()),
             };
-            api_tokens::insert_in(&txn, &new, &auth::token_fingerprint(raw_token))?;
+            api_tokens::put_in(&txn, &new)?;
         }
         txn.commit()?;
-        self.old_tokens.forget(waiting.iter().map(String::as_str));
+        self.tokens.changed(Some((&id, &fingerprint)), &waiting);
         Ok(true)
     }
 
     /// The first use of the token `id`, which a request came with: end the one it replaces, and
-    /// index it under `fingerprint` if it is an old token. Its tenant, or `None` if the token has
+    /// give it `fingerprint` if it is an old token. Its tenant, or `None` if the token has
     /// ended since it was read (its replacement was asked for again, or used) or has no tenant.
     pub(super) fn first_use(&self, id: &str, fingerprint: Option<&str>) -> Result<Option<Tenant>> {
         let txn = self.db.begin_write()?;
@@ -91,17 +99,17 @@ impl Store {
         // `None`: it replaces none, or another request with this token came first.
         let ended = row.replaces.take();
         if let Some(old) = &ended {
-            api_tokens::remove_in(&txn, old)?;
-            txn.open_table(API_TOKENS)?
-                .insert(id, serde_json::to_vec(&row)?.as_slice())?;
+            txn.open_table(API_TOKENS)?.remove(old.as_str())?;
         }
         if let Some(fingerprint) = fingerprint {
-            api_tokens::index_in(&txn, id, fingerprint)?;
+            row.fingerprint = Some(fingerprint.to_string());
+        }
+        if ended.is_some() || fingerprint.is_some() {
+            api_tokens::put_in(&txn, &row)?;
         }
         txn.commit()?;
-        let indexed = fingerprint.map(|_| id);
-        self.old_tokens
-            .forget(indexed.into_iter().chain(ended.as_deref()));
+        self.tokens
+            .changed(fingerprint.map(|f| (id, f)), ended.as_slice());
         Ok(Some(tenant))
     }
 }

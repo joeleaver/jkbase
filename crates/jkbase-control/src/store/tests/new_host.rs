@@ -215,7 +215,6 @@ const FATES: &[(&str, Fate)] = {
         // The tenants' own, the platform's, or about what a provider holds.
         ("tenants", Kept),
         ("api_tokens", Kept),
-        ("api_tokens_by_fingerprint", Kept),
         ("secrets", Kept),
         ("domains", Kept),
         ("wildcard_domains", Kept),

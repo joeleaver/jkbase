@@ -52,14 +52,7 @@ fn pair(tenant: &str, id: &str) -> Option<(String, String)> {
 
 /// Fingerprint → id.
 fn index(s: &Store) -> Vec<(String, String)> {
-    let txn = s.db.begin_read().unwrap();
-    let table = txn.open_table(API_TOKENS_BY_FINGERPRINT).unwrap();
-    let entry = |e: std::result::Result<(redb::AccessGuard<&str>, redb::AccessGuard<&[u8]>), _>| {
-        let (k, v) = e.unwrap();
-        let id = String::from_utf8(v.value().to_vec()).unwrap();
-        (k.value().to_string(), id)
-    };
-    table.iter().unwrap().map(entry).collect()
+    s.tokens.by_fingerprint()
 }
 
 /// The sign-in of the server before fingerprints, word for word but for its error type.
@@ -132,23 +125,23 @@ fn an_old_token_is_found_by_fingerprint_after_its_next_use() {
     }
     drop(s);
     let s = open(dir.path());
-    assert_eq!(s.old_tokens.count(), 2);
+    assert_eq!(s.tokens.count_old(), 2);
     assert_eq!(whose(s.find_api_token("b")), None);
     assert_eq!(whose(s.authenticate_old_token("made-up")), None);
-    assert_eq!(s.old_tokens.count(), 2);
+    assert_eq!(s.tokens.count_old(), 2);
 
     assert_eq!(whose(s.authenticate_old_token("b")), pair("u", "b"));
     assert_eq!(whose(s.find_api_token("b")), pair("u", "b"));
-    assert_eq!(s.old_tokens.count(), 1, "only the other is still checked");
+    assert_eq!(s.tokens.count_old(), 1, "only the other is still checked");
     drop(s);
     let s = open(dir.path());
-    assert_eq!(s.old_tokens.count(), 1);
+    assert_eq!(s.tokens.count_old(), 1);
     assert_eq!(whose(s.find_api_token("b")), pair("u", "b"));
     assert_eq!(whose(s.authenticate_old_token("a")), pair("t", "a"));
     assert!(!s.has_old_tokens());
 }
 
-/// The server before fingerprints takes every token this one made or indexed.
+/// The server before fingerprints takes every token this one made or used.
 #[test]
 fn going_back_keeps_every_token_working() {
     let (s, _dir) = store();
@@ -170,6 +163,7 @@ fn going_back_keeps_every_token_working() {
 fn coming_forward_again_goes_by_the_rows() {
     let (s, dir) = store();
     let (ended, kept) = (add_new(&s, "t"), add_new(&s, "t"));
+    let written_again = add_new(&s, "u");
     let txn = s.db.begin_write().unwrap();
     {
         let mut rows = txn.open_table(API_TOKENS).unwrap();
@@ -178,12 +172,17 @@ fn coming_forward_again_goes_by_the_rows() {
         let row = TokenRow {
             token: old_row("made-there", "t"),
             replaces: Some(kept.token.id.clone()),
+            fingerprint: None,
         };
         let row = serde_json::to_vec(&row).unwrap();
         rows.insert("made-there", row.as_slice()).unwrap();
+        // As its first use there writes a replacement: without the key that server doesn't know.
+        let row = serde_json::to_vec(&written_again.token).unwrap();
+        rows.insert(written_again.token.id.as_str(), row.as_slice())
+            .unwrap();
     }
     txn.commit().unwrap();
-    // Even before the open: the entry leads to no row.
+    // Even before the open: the fingerprint leads to no row.
     assert_eq!(whose(s.find_api_token(&ended.raw)), None);
     drop(s);
 
@@ -193,6 +192,9 @@ fn coming_forward_again_goes_by_the_rows() {
         whose(s.find_api_token(&kept.raw)),
         pair("t", &kept.token.id)
     );
+    let again = pair("u", &written_again.token.id);
+    assert_eq!(whose(s.authenticate_old_token(&written_again.raw)), again);
+    assert_eq!(whose(s.find_api_token(&written_again.raw)), again);
     let made = whose(s.authenticate_old_token("made-there"));
     assert_eq!(made, pair("t", "made-there"));
     assert_eq!(whose(s.find_api_token(&kept.raw)), None, "replaced");
@@ -201,7 +203,7 @@ fn coming_forward_again_goes_by_the_rows() {
         pair("t", "made-there")
     );
     assert!(!s.has_old_tokens());
-    assert_eq!(index(&s).len(), 1);
+    assert_eq!(index(&s).len(), 2);
 }
 
 #[test]
@@ -214,7 +216,7 @@ fn an_ended_token_leaves_nothing_behind() {
     assert_eq!(
         index(&s).len(),
         1,
-        "the dropped replacement's entry is gone"
+        "the dropped replacement's is gone"
     );
     assert!(whose(s.find_api_token("new")).is_some());
     // Never used since fingerprints, and ended.

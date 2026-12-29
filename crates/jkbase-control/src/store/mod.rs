@@ -193,7 +193,7 @@ use txn::{Db, ReadTxn, WriteTxn};
 pub struct Store {
     db: Arc<Db>,
     /// See [`api_tokens`].
-    old_tokens: api_tokens::OldTokens,
+    tokens: api_tokens::Tokens,
     /// See [`crate::sign_in`].
     pub(crate) gate: Arc<crate::sign_in::Gate>,
     /// See [`Store::claim_retired`].
@@ -237,7 +237,7 @@ impl Store {
         let copies_indexed = backup_catalogue::backfill_copies_by_record(&txn)?;
         let mail_disks_retired = mail_disk_copy::retire_orphans(&txn)?;
         let (owners_added, owners_dropped) = project_owners::reconcile(&txn)?;
-        let old_tokens = api_tokens::reconcile(&txn)?;
+        let tokens = api_tokens::index(&txn)?;
         txn.commit()?;
         if backfilled > 0 {
             tracing::info!(count = backfilled, "minted generations for legacy project rows");
@@ -264,7 +264,7 @@ impl Store {
                 "reconciled the projects-by-owner index"
             );
         }
-        let old = old_tokens.count();
+        let old = tokens.count_old();
         if old > 0 {
             tracing::info!(count = old, "API tokens without a fingerprint: each gets one when next used");
         }
@@ -277,7 +277,7 @@ impl Store {
 
         Ok(Store {
             db: Arc::new(db),
-            old_tokens,
+            tokens,
             gate: Default::default(),
             claimed_slot: Default::default(),
             #[cfg(any(test, feature = "test-support"))]

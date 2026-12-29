@@ -10,10 +10,6 @@ pub(super) const RETIRED_SLOTS: TableDefinition<&str, &[u8]> =
     TableDefinition::new("retired_slots");
 pub(super) const TENANTS: TableDefinition<&str, &[u8]> = TableDefinition::new("tenants");
 pub(super) const API_TOKENS: TableDefinition<&str, &[u8]> = TableDefinition::new("api_tokens");
-/// A token's SHA-256 fingerprint → the id of its [`API_TOKENS`] row, which is what counts
-/// ([`super::api_tokens`]). A separate table, so that a server from before it reads the rows as ever.
-pub(super) const API_TOKENS_BY_FINGERPRINT: TableDefinition<&str, &[u8]> =
-    TableDefinition::new("api_tokens_by_fingerprint");
 pub(super) const SECRETS: TableDefinition<&str, &[u8]> = TableDefinition::new("secrets");
 pub(super) const SNAPSHOTS: TableDefinition<&str, &[u8]> = TableDefinition::new("snapshots");
 pub(super) const DEPLOYMENTS: TableDefinition<&str, &[u8]> = TableDefinition::new("deployments");
@@ -413,7 +409,6 @@ pub(super) const BYTES_TABLES: &[TableDefinition<&str, &[u8]>] = &[
     RETIRED_SLOTS,
     TENANTS,
     API_TOKENS,
-    API_TOKENS_BY_FINGERPRINT,
     SECRETS,
     SNAPSHOTS,
     DEPLOYMENTS,

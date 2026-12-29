@@ -58,9 +58,12 @@ impl Store {
                 return Err(SignupRefused::TooMany { wait_secs }.into());
             }
             tenants.insert(tenant.id.as_str(), serde_json::to_vec(tenant)?.as_slice())?;
-            api_tokens::insert_in(&txn, &TokenRow::of(token), &token.fingerprint())?;
+            api_tokens::put_in(&txn, &TokenRow::of(token))?;
         }
-        txn.commit()
+        txn.commit()?;
+        self.tokens
+            .changed(Some((&token.token.id, &token.fingerprint())), &[]);
+        Ok(())
     }
 }
 
