@@ -60,7 +60,14 @@ builds those at `opt-level = 3` in dev and test builds. When a run gets slow, lo
 `test-times-<k>` artifacts (JUnit, one per part) first. Dependency caches are saved by develop runs only,
 and PRs read them.
 
-@@TIMES@@
+Measured 2026-12-29 on the same code, whole workspace (5,471 tests):
+
+| | before | after |
+|---|---|---|
+| Whole run | 37 min (35 to 55 over that week) | 11 min; 13.5 with no dependency cache |
+| Compiling the tests | 4.4 min | 3.4 min; 7 to 8 with no cache |
+| Running the tests | 27 min, on one machine | 4 to 5.5 min, on five |
+| All tests' own durations added up | 119 min | 50 to 54 min, from the optimised crates |
 
 **Test selection** (`tools/ci/scope.py`, tests in `tools/ci/scope.test.py`) maps the PR's changed
 files to workspace crates and adds their reverse dependencies. It fails closed: any changed path no
@@ -115,7 +122,7 @@ never starts stays pending and the PR cannot merge.
 - **Red landing run stops the line.** Revert the breaking merge (`git revert -m 1 <merge>`) in a PR
   that merges on per-PR green, then send the failure to its author for a new PR. No direct push, no
   fixing forward while others merge on top.
-- **Urgent prod fix:** a PR to `develop`, then promote once its landing run is green (about @@M@@ minutes). There is deliberately no side door into `main`: it takes only
+- **Urgent prod fix:** a PR to `develop`, then promote once its landing run is green (11 to 14 minutes). There is deliberately no side door into `main`: it takes only
   commits with a green landing run, which only `develop` pushes produce. If `develop` holds work that must not ship yet,
   revert that work on `develop` (by PR) rather than going around it.
 
