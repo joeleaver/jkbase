@@ -97,6 +97,51 @@ fn a_held_send_is_not_cut_down() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// How long a refusal is taken for a passing one: only soon after a change, counted from the first
+/// one, and anew after another change.
+#[test]
+fn a_refusal_may_pass_only_for_minutes_after_a_change() {
+    let (store, path) = tmp_db();
+    let a = sender(&store, "a", "t1", "a.example.com");
+    let send = || {
+        let r = req(&a, "hi@sub.a.example.com", &["x@d.example"]);
+        ok(authorize(&store, &r)).send_id
+    };
+    let id = send();
+    let waits = |id: &str, t: u64| {
+        let v = store.check_refused_mail_send(id, SUFFIX, t).unwrap();
+        matches!(v, CheckResponse::Hold { .. })
+    };
+    let goes = |t: u64| {
+        let v = store.check_mail_send(&id, SUFFIX, t).unwrap();
+        matches!(v, CheckResponse::Proceed { .. })
+    };
+    let mail_id = store.get_mail_outbound("a").unwrap().unwrap().mail_id;
+    let lifted = |t: u64| {
+        let mut p = store.get_mail_provisioned(&mail_id).unwrap().unwrap();
+        p.pause_confirmed(Stream::Transactional, false, t);
+        store.put_mail_provisioned(&p).unwrap();
+    };
+    assert!(!waits(&id, NOW), "no change on record: final");
+    lifted(NOW);
+    let first = NOW + 1000;
+    assert!(waits(&id, first) && goes(first + 60));
+    assert!(waits(&id, first + 60) && waits(&id, first + REFUSED_RETRY_SECS - 101));
+    assert!(!waits(&send(), NOW + SETTLING_SECS), "too long after it");
+    let end = first + REFUSED_RETRY_SECS;
+    assert!(!waits(&id, end) && !waits(&id, end + 1));
+    // Paused and lifted again, and seen as held in between or not: a count of its own.
+    lifted(end + 10);
+    assert!(waits(&id, end + 20) && waits(&id, end + REFUSED_RETRY_SECS));
+    assert!(!waits(&id, end + 20 + REFUSED_RETRY_SECS));
+    // A pause wins, and the count starts again after it.
+    store.pause_mail_outbound("a", None, "", NOW).unwrap();
+    assert!(waits(&id, end + 20 + REFUSED_RETRY_SECS));
+    let rec = store.get_mail_send(&id).unwrap().unwrap();
+    assert!(!rec.waiting.unwrap().refused);
+    let _ = std::fs::remove_file(&path);
+}
+
 /// A marketing send has one recipient: suppressed while queued, the whole send is dropped, and
 /// stays dropped however often the edge asks.
 #[test]

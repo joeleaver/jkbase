@@ -104,12 +104,14 @@ pub fn mail_sender(store: &Store, p: &str, t: &str, host: &str, approve: bool, n
         prov.mail_id = o.mail_id.clone();
         prov.project_id = p.into();
         prov.streams = vec![Stream::Transactional];
+        prov.provider_paused.insert(Stream::Transactional, false);
         prov.identities.insert(
             host.into(),
             ProvisionedIdentity {
                 dom_id: md.dom_id.clone(),
                 selector: Selector::Jk1,
                 public_spki_b64: "pub".into(),
+                changed_unix: None,
             },
         );
         store.put_mail_provisioned(&prov).unwrap();
@@ -357,6 +359,7 @@ pub fn mailbox(store: &Store, p: &str, t: &str, address: &str, now: u64) {
     let id = store.get_mail_outbound(p).unwrap().unwrap().mail_id;
     let mut prov = store.get_mail_provisioned(&id).unwrap().unwrap();
     prov.streams = Stream::ALL.to_vec();
+    prov.provider_paused = Stream::ALL.map(|s| (s, false)).into();
     for domain in prov.identities.keys().cloned().collect::<Vec<_>>() {
         prov.set_personal_ready(&domain, now);
     }

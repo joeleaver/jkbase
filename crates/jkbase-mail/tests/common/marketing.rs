@@ -15,6 +15,7 @@ pub fn marketing_ready(h: &Harness) {
     let o = h.store.get_mail_outbound(PROJECT).unwrap().unwrap();
     let mut prov = h.store.get_mail_provisioned(&o.mail_id).unwrap().unwrap();
     prov.streams.push(Stream::Marketing);
+    prov.provider_paused.insert(Stream::Marketing, false);
     prov.confirm_identity = Some(CONFIRM_DOMAIN.into());
     h.store.put_mail_provisioned(&prov).unwrap();
 }
