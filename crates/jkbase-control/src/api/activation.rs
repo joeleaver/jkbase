@@ -147,7 +147,7 @@ pub(super) async fn activate_deployment(
     // (`store::access_map`). One that can't be staged refuses the deploy, nothing swapped.
     let staged = match &access {
         Some(map) => state.store.stage_access(project, version, map),
-        None => state.store.settle_access(project),
+        None => state.store.stage_same_access(project, version),
     };
     if let Err(e) = staged {
         before.reinstate_served(state, project);

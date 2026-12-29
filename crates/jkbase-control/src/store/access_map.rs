@@ -11,8 +11,10 @@
 //!   narrower of the two.
 //! - A rollback stages only what the map in force already allows ([`Store::stage_rollback_access`]).
 //! - An activation that brings no map of its own (a schema push) still moves the version, so it
-//!   first makes the map in force the current one ([`Store::settle_access`]). Otherwise it would
-//!   leave behind, and so undo, a narrowing whose commit never got written.
+//!   stages the map in force for the new one ([`Store::stage_same_access`]).
+//! - Each map names the version it is for, and **a version the row doesn't name is all private**. So
+//!   an older server, which moves versions without touching the row, can't leave a map in force over
+//!   a deploy that may have closed some of it. Its next deploy by this server says the map again.
 //!
 //! The row is bound to the project's generation, so a recreated slug starts private. No row: every
 //! key is private.
@@ -25,6 +27,8 @@ use jkbase_common::config::AccessMap;
 #[serde(deny_unknown_fields)]
 struct AccessRow {
     generation: String,
+    /// The version `current` is for: committed at it, or in force at it when `next` was staged.
+    version: Option<u64>,
     current: AccessMap,
     /// Staged by an activation, in force only together with `current`.
     next: Option<Staged>,
@@ -49,7 +53,8 @@ impl AccessRow {
         }
         match self.next {
             Some(n) if project.current_version == Some(n.version) => self.current.narrow(&n.map),
-            _ => self.current,
+            _ if project.current_version == self.version => self.current,
+            _ => AccessMap::default(),
         }
     }
 }
@@ -147,6 +152,7 @@ impl Store {
         let map = next(&current);
         let row = AccessRow {
             generation,
+            version: stored.current_version,
             current,
             next: Some(Staged { version, map }),
         };
@@ -154,28 +160,10 @@ impl Store {
         txn.commit()
     }
 
-    /// Before an activation without a map of its own moves the version: make the map in force the
-    /// current one, whatever version the project is on. An error must refuse the activation.
-    pub fn settle_access(&self, project: &Project) -> Result<()> {
-        let txn = self.db.begin_write()?;
-        let (stored, generation) = same_project(&txn, project)?;
-        let Some(bytes) = stored_row(&txn, &project.id)? else {
-            return Ok(());
-        };
-        // Undecodable serves nothing at any version: left for the next deploy to replace.
-        let Ok(row) = AccessRow::decode(&bytes, &project.id) else {
-            return Ok(());
-        };
-        if row.next.is_none() {
-            return Ok(());
-        }
-        let row = AccessRow {
-            generation,
-            current: row.in_force(&stored),
-            next: None,
-        };
-        put(&txn, &project.id, &row)?;
-        txn.commit()
+    /// Before an activation without a map of its own moves the project to `version`: carry the map
+    /// in force over to it. An error must refuse the activation.
+    pub fn stage_same_access(&self, project: &Project, version: u64) -> Result<()> {
+        self.stage(project, version, AccessMap::clone)
     }
 
     /// The activation of `version` is past its commit point: its staged map alone is in force.
@@ -188,7 +176,9 @@ impl Store {
         {
             anyhow::bail!("injected access-map commit failure");
         }
-        self.end_stage(project, version, |_, staged| staged)
+        self.end_stage(project, version, |_, staged| {
+            (Some(staged.version), staged.map)
+        })
     }
 
     /// The activation of `version` was refused and the project is back on its old version: drop
@@ -201,7 +191,7 @@ impl Store {
         &self,
         project: &Project,
         version: u64,
-        keep: impl FnOnce(AccessMap, AccessMap) -> AccessMap,
+        keep: impl FnOnce((Option<u64>, AccessMap), Staged) -> (Option<u64>, AccessMap),
     ) -> Result<()> {
         let txn = self.db.begin_write()?;
         let (_, generation) = same_project(&txn, project)?;
@@ -215,9 +205,11 @@ impl Store {
         let Some(next) = row.next.filter(|n| n.version == version) else {
             return Ok(());
         };
+        let (version, current) = keep((row.version, row.current), next);
         let row = AccessRow {
             generation,
-            current: keep(row.current, next.map),
+            version,
+            current,
             next: None,
         };
         put(&txn, &project.id, &row)?;

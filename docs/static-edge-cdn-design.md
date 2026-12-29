@@ -344,7 +344,9 @@ project moves to the new version, up to about 80 seconds before the commit point
   deploy. Once the project is on the new version, no failure leaves a key open that this version closes.
 - A refused deploy leaves the map as it was. One refused after the switch-over may have been narrower for that
   moment, never wider.
-- A schema push brings no map of its own and leaves the one in force, the narrower of the two included.
+- A schema push brings no map of its own and carries over the one in force, the narrower of the two included.
+- Each stored map names the version it is for. On any other version every key is private, so a deploy made while
+  an older server was running can't bring back a map it may have narrowed: the project deploys again.
 
 The map in force is stored on its own, not read from the live version. It is bound to the project, so a project
 that takes a deleted one's name starts with everything private. **It is cleared when the control store is restored

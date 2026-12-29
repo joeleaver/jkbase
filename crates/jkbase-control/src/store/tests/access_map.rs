@@ -56,7 +56,7 @@ fn an_uncommitted_narrowing_outlives_the_versions_after_it() {
     let narrowed = || public(&store, "a/k") && !public(&store, "b/k") && !public(&store, "c/k");
     assert!(narrowed());
 
-    store.settle_access(&p).unwrap();
+    store.stage_same_access(&p, 3).unwrap();
     on(&store, &mut p, 3);
     store.commit_access(&p, 3).unwrap();
     assert!(narrowed(), "a schema push");
@@ -70,22 +70,49 @@ fn an_uncommitted_narrowing_outlives_the_versions_after_it() {
     assert!(narrowed());
 }
 
+/// An older server moves versions and leaves the row alone: what it deployed may have closed keys, so
+/// a version the row doesn't name opens nothing, and nor does what is carried over from it.
+#[test]
+fn a_version_the_row_does_not_name_is_private() {
+    let (store, _p) = tmp_db();
+    let mut p = project(&store);
+    store.stage_access(&p, 1, &map(&["a/"])).unwrap();
+    on(&store, &mut p, 1);
+    store.commit_access(&p, 1).unwrap();
+    assert!(public(&store, "a/k"));
+
+    on(&store, &mut p, 2);
+    assert!(!public(&store, "a/k"), "moved by an older server");
+    store.stage_same_access(&p, 3).unwrap();
+    on(&store, &mut p, 3);
+    store.commit_access(&p, 3).unwrap();
+    assert!(!public(&store, "a/k"), "a schema push on top of it");
+    store.stage_access(&p, 4, &map(&["a/"])).unwrap();
+    on(&store, &mut p, 4);
+    assert!(!public(&store, "a/k"), "not committed");
+    store.commit_access(&p, 4).unwrap();
+    assert!(public(&store, "a/k"), "a deploy says it again");
+}
+
 /// A row a delete left behind says nothing about the slug's next owner.
 #[test]
 fn another_generations_row_is_private() {
     let (store, _p) = tmp_db();
-    let old = project(&store);
+    let mut old = project(&store);
     store.stage_access(&old, 1, &map(&[""])).unwrap();
+    on(&store, &mut old, 1);
     store.commit_access(&old, 1).unwrap();
     assert!(public(&store, "k"));
     let left = store.access_map_row("p").unwrap().unwrap();
     store.delete_project("p").unwrap();
     store.plant_access_map_row("p", &left).unwrap();
     assert!(!public(&store, "k"), "no project");
-    let new = project(&store);
-    assert!(!public(&store, "k"), "the next one");
+    let mut new = project(&store);
+    on(&store, &mut new, 1);
+    assert!(!public(&store, "k"), "the next one, on the same version");
     assert!(store.stage_access(&old, 2, &map(&[""])).is_err());
-    store.stage_access(&new, 1, &map(&["a/"])).unwrap();
-    store.commit_access(&new, 1).unwrap();
+    store.stage_access(&new, 2, &map(&["a/"])).unwrap();
+    on(&store, &mut new, 2);
+    store.commit_access(&new, 2).unwrap();
     assert!(public(&store, "a/k") && !public(&store, "k"));
 }

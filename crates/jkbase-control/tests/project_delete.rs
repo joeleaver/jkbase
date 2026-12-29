@@ -207,8 +207,10 @@ async fn successful_delete_frees_the_id_with_nothing_inherited() {
 
     let map = br#"{"entries":[{"bucket":"assets","prefix":"","class":"public"}]}"#;
     let map = jkbase_common::config::AccessMap::from_sidecar(map).unwrap();
-    let project = h.store.get_project("app").unwrap().unwrap();
+    let mut project = h.store.get_project("app").unwrap().unwrap();
     h.store.stage_access(&project, 1, &map).unwrap();
+    project.current_version = Some(1);
+    h.store.update_project(&project).unwrap();
     h.store.commit_access(&project, 1).unwrap();
     assert_eq!(h.store.project_access_map("app").unwrap(), map);
 
