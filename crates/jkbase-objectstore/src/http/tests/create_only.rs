@@ -10,7 +10,7 @@ fn sha(bytes: &[u8]) -> Option<String> {
     Some(format!("{:x}", Sha256::digest(bytes)))
 }
 
-async fn send(
+pub(super) async fn send(
     app: &Router,
     method: &str,
     uri: &str,

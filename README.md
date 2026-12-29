@@ -676,7 +676,7 @@ jkbase access-key rm JKBA...            # revoke
 - **Buckets** — create, delete (empty), head, list. Names are 3–63 chars, lowercase `[a-z0-9-]`.
 - **Objects** — `PUT` / `GET` / `HEAD` / `DELETE`, with MD5 ETags, content-type, last-modified, and
   cache-control.
-- **Multipart uploads** — initiate / upload part / complete / abort / list, for large objects.
+- **Multipart uploads** — initiate / upload part / complete / abort / list uploads (not their parts), for large objects.
 - **Upload forms** — a plain body, or the `aws-chunked` framing that current AWS SDKs and the AWS CLI use by
   default. Of that, all three S3 forms work: unsigned with a trailing checksum, and signed chunks with or
   without one. The checksum (CRC32, CRC32C, CRC64NVME, SHA-1 or SHA-256) and every chunk's signature are
@@ -691,6 +691,9 @@ jkbase access-key rm JKBA...            # revoke
   A presigned URL can't enforce create-only: whoever has it chooses whether to send the header.
 - **Not supported: server-side copy.** A `PUT` with `x-amz-copy-source` is refused with
   `501 NotImplemented`; download the object and upload it under the new name.
+- **Not supported: tags, ACLs, versions and other S3 sub-resources.** `?tagging`, `?acl`, `?versionId=` and
+  the like get `501 NotImplemented`. A write or a delete is refused for any query parameter we don't know,
+  also one of your own in a presigned URL.
 - **Presigned URLs** — time-limited GET/PUT links, no SDK on the client.
 - **Listing** — `ListObjects` v1 + v2 with prefix, **delimiter** (folder-style common-prefix
   folding), and pagination (continuation tokens / markers); `max_keys` clamps to 1000.

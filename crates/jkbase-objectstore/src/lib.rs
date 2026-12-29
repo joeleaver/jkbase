@@ -32,7 +32,10 @@ mod legacy;
 pub mod segments;
 mod store;
 pub use cors::{CorsConfig, cors_config_to_xml, parse_cors_config_xml};
-pub use http::{SlowAllowance, conditional_header, is_framed, router, unsupported_write_header};
+pub use http::{
+    SlowAllowance, conditional_header, is_framed, router, unsupported_param,
+    unsupported_write_header,
+};
 pub use index::{
     BackupCopyReader, CheckedCopy, CopyFault, PartListRow, PartsByFile, ReleaseCandidate, SegRef,
     check_backup_copy, judge_backup_copy,
