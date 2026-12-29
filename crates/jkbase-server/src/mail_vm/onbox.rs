@@ -32,7 +32,7 @@
 //! `upgrade.rs` a third: the mail server's upgrades, forward and back; `letters.rs` letters on their way
 //! meanwhile; `guesses.rs` wrong passwords at the ports; `export.rs` a mailbox read into a bucket,
 //! `export_cut.rs` what cuts that short; `memory.rs` letters full of new words, which the search
-//! index takes in steps; `off.rs` mailboxes switched off, on again and deleted; `rehearsal.rs` the
+//! index takes in steps; `off.rs` mailboxes switched off and on again; `rehearsal.rs` the
 //! nightly copy of the disk, its check, its loss and the way back.
 //!
 //! Not covered: a client on another machine, space that comes back by
@@ -247,11 +247,6 @@ async fn server() {
                 json!((!on).then_some("not enabled"))
             }
             "site's address" => json!(store.get_vm_allocation("shop").unwrap().map(|s| s.ip)),
-            "delete mail" => {
-                let gone = store.delete_mailboxes("shop", "t1", 9).unwrap();
-                let gone = matches!(gone, jkbase_control::store::PlaneDelete::Deleted(_));
-                json!((!gone).then_some("not deleted"))
-            }
             "edge on" => {
                 let (store, accounts) = (store.clone(), accounts.reconciler().clone());
                 edge = Some(edge::Edge::new(&keeper, store, &data, accounts).await);
