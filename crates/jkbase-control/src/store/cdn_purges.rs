@@ -10,8 +10,7 @@
 //!
 //! **Each goes out a second time, a minute later.** An answer read before the change can still be on
 //! its way to the CDN when the first purge gets there, and would be cached after it. However much a
-//! tenant goes on writing, that second one comes: one of everything that waits is never put off
-//! ([`CdnPurges::add_again`]), and the two rounds take turns by when they were asked for.
+//! tenant goes on writing, that second one comes: one that waits is never put off ([`Second`]), and the two rounds take turns by when they were asked for.
 //!
 //! The second is on record already before the change ([`Store::cdn_file_changing`]), so that one
 //! which is stored, but whose first purge is lost with the server, is purged all the same.
@@ -37,12 +36,42 @@ pub struct CdnPurges {
     files: BTreeMap<String, u64>,
     /// The second round.
     #[serde(default)]
-    all_again: Option<Again>,
-    /// What came too late for that one.
+    all_again: Option<Second>,
     #[serde(default)]
-    all_later: Option<Again>,
+    files_again: BTreeMap<String, Second>,
+}
+
+/// A second purge that waits, and one more for whatever was asked after it. The first keeps its
+/// time: a tenant who never stops writing, or trying to, could otherwise put off for ever the purge
+/// of a file closed or deleted long ago.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Second {
+    next: Again,
     #[serde(default)]
-    files_again: BTreeMap<String, Again>,
+    later: Option<Again>,
+}
+
+impl Second {
+    fn after(waits: Option<Self>, asked: Again) -> Self {
+        match waits {
+            Some(s) => Self {
+                next: s.next,
+                later: Some(asked),
+            },
+            None => Self {
+                next: asked,
+                later: None,
+            },
+        }
+    }
+
+    /// What is left once `n` has gone out.
+    fn without(self, n: u64) -> Option<Self> {
+        match self.next.n == n {
+            true => self.later.map(|a| Self::after(None, a)),
+            false => Some(self),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,9 +111,7 @@ struct Ask {
 }
 
 impl CdnPurges {
-    /// The second round of `what`, a minute from now, or up to two if one of everything waits: that
-    /// one keeps its time, and what is asked for after it goes with one more. A tenant who never
-    /// stops writing could otherwise put off the purge of a file closed long ago.
+    /// The second round of `what`: at least a minute from now.
     fn add_again(&mut self, what: &CdnPurge, now: u64) {
         self.next += 1;
         let again = Again {
@@ -93,13 +120,12 @@ impl CdnPurges {
         };
         match what {
             CdnPurge::File(p) if p.len() <= LONGEST_PATH && self.files_again.len() < FILES_KEPT => {
-                self.files_again.insert(p.clone(), again);
+                let waits = self.files_again.get(p).copied();
+                self.files_again
+                    .insert(p.clone(), Second::after(waits, again));
             }
             _ => {
-                match self.all_again {
-                    Some(_) => self.all_later = Some(again),
-                    None => self.all_again = Some(again),
-                }
+                self.all_again = Some(Second::after(self.all_again, again));
                 self.files_again.clear();
             }
         }
@@ -149,8 +175,8 @@ impl CdnPurges {
 
     /// The next of the second round, if it is time.
     fn again(&self, now: u64) -> Option<(CdnPurge, u64)> {
-        let all = self.all_again.map(|a| (CdnPurge::Everything, a));
-        let files = (self.files_again.iter()).map(|(p, a)| (CdnPurge::File(p.clone()), *a));
+        let all = self.all_again.map(|s| (CdnPurge::Everything, s.next));
+        let files = (self.files_again.iter()).map(|(p, s)| (CdnPurge::File(p.clone()), s.next));
         all.into_iter()
             .chain(files)
             .filter(|(_, a)| a.due <= now)
@@ -161,10 +187,14 @@ impl CdnPurges {
     fn done(&mut self, n: u64) {
         self.all.take_if(|of| *of == n);
         self.files.retain(|_, of| *of != n);
-        if self.all_again.take_if(|a| a.n == n).is_some() {
-            self.all_again = self.all_later.take();
-        }
-        self.files_again.retain(|_, a| a.n != n);
+        self.all_again = self.all_again.and_then(|s| s.without(n));
+        self.files_again.retain(|_, s| match s.without(n) {
+            Some(left) => {
+                *s = left;
+                true
+            }
+            None => false,
+        });
     }
 }
 
@@ -394,5 +424,16 @@ mod tests {
         // The first round's, then the second's.
         assert_eq!(whole[..2], [1000, 1060]);
         assert!(whole.windows(2).all(|w| w[1] - w[0] <= 120), "{whole:?}");
+
+        // Nor do changes to the deleted file that are asked for and then fail.
+        let (mut row, file) = (CdnPurges::default(), CdnPurge::File("/x".into()));
+        row.add(file.clone(), 1000);
+        let (_, n) = row.next_up(1000).unwrap();
+        row.done(n);
+        for now in 1001..=1060 {
+            assert_eq!(row.next_up(now - 1), None);
+            row.add_again(&file, now);
+        }
+        assert_eq!(row.next_up(1060).unwrap().0, file);
     }
 }
