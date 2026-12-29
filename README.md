@@ -1084,7 +1084,7 @@ guest_port   = 9987              # REQUIRED — the loopback port your service b
 | `jkbase project create <name>` | Create a project |
 | `jkbase project list` | List your projects |
 | `jkbase project info <name>` | Show a project's details |
-| `jkbase project delete <name>` | Delete a project (and purge its data + secrets) |
+| `jkbase project delete <name> [--delete-mailboxes]` | Delete a project (and purge its data + secrets). One that has mailboxes asks for its name first, or takes the flag |
 | `jkbase deploy [--json]` | Build + deploy the current project |
 | `jkbase restart [--force] [--json]` | Restart the server, re-injecting secrets, **without** a rebuild |
 | `jkbase rollback [--version N] [--force]` | Roll back to a previous deployment |
