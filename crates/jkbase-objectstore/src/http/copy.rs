@@ -79,7 +79,8 @@ impl CopyRequest {
             }
         };
         // The tags of a source are none, but new ones would be lost.
-        if headers.get("x-amz-tagging").is_some_and(|v| !v.is_empty()) {
+        let mut tags = headers.get_all("x-amz-tagging").iter();
+        if tags.any(|v| !v.is_empty()) {
             return Err(ObjectError::NotImplemented("x-amz-tagging".into()));
         }
         let mut to = match (query.get("uploadId"), query.get("partNumber")) {
