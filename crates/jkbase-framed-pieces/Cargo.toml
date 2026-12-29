@@ -1,0 +1,26 @@
+[package]
+name = "jkbase-framed-pieces"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+# A read-only tool an operator builds and runs by hand on the host. Nothing ships or starts it:
+#   cargo build --release -p jkbase-framed-pieces
+# A crate of its own, so that neither the object store nor the server gets what it depends on.
+[[bin]]
+name = "find-framed-pieces"
+path = "src/main.rs"
+
+[dependencies]
+jkbase-objectstore = { workspace = true }
+jkbase-pace = { workspace = true }
+clap = { workspace = true }
+libc = "0.2"
+rustix = { version = "1", features = ["fs", "param", "process"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true }

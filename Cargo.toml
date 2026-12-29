@@ -34,6 +34,7 @@ members = [
     "crates/jkbase-test-log",
     "crates/jkbase-supervise",
     "crates/jkbase-secret-file",
+    "crates/jkbase-framed-pieces",
 ]
 
 # Shared package metadata; crates opt in with `license.workspace = true`.
