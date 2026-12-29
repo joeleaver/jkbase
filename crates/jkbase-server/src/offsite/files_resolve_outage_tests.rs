@@ -8,7 +8,7 @@ use super::super::files_send::tests::{PROJECT, Rig, TENANT, rig};
 use super::super::files_send::{FilesCtx, SendLimits, SendReport, send_project};
 use super::unclear_tests::{in_doubt, pass, pending, unclear};
 use super::*;
-use crate::slow_remote::tests::fake_s3::Unclear;
+use crate::slow_remote::fake_s3::Unclear;
 use jkbase_control::store::{BackupUsage, DEFAULT_QUOTA, LimitLevel, QuotaLimits, Usage};
 use jkbase_objectstore::StorageClass::Standard;
 use std::collections::BTreeSet;

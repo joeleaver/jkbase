@@ -3,7 +3,7 @@
 `https://<project>.files.<platform>/<bucket>/<key>`: the host serves the objects a project declares public
 (`[storage.public]` in its `jkbase.toml`) straight from the object store. The design is in
 `static-edge-cdn-design.md`, "Public files"; the code is in `jkbase-proxy/src/files/` and
-`jkbase-server/src/objectstore_service/public_files.rs`. Every step on production needs Joe's yes.
+`jkbase-storage/src/objectstore_service/public_files.rs`. Every step on production needs Joe's yes.
 
 It is **off by default**. Off, `<project>.files.<platform>` is a name nobody has (404) and no certificate is
 ordered.
