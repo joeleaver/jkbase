@@ -73,9 +73,10 @@ struct Inner {
 impl Readiness {
     /// Start tracking a process just spawned to serve `port`: spawns its single probe task.
     /// `pid` is the child's pid while it is still unreaped. Invariant: nothing may reap the child
-    /// between its spawn and this call — the agent has no `waitpid(-1)` reaper and only the
-    /// supervisor's own `try_wait` reaps it, after it is listed — so the pidfd can't name a
-    /// recycled pid. Must be called inside the tokio runtime.
+    /// between its spawn and this call, so that the pidfd can't name a recycled pid. The agent has
+    /// no `waitpid(-1)` reaper: whoever holds a [`Child`](tokio::process::Child) reaps it, and one
+    /// that is tracked is the supervisor's, which looks only once it is listed. (The mail server's
+    /// first-boot runs are reaped by who started them, and never tracked.) Must be called inside the tokio runtime.
     pub(crate) fn track(name: &str, port: u16, pid: Option<u32>, window: Duration) -> Self {
         Self::start(name, port, pid, window).0
     }

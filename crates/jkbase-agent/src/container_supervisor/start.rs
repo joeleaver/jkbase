@@ -55,7 +55,7 @@ pub(crate) async fn off_runtime<T: Send + 'static>(
 }
 
 /// A thread for one start, inside the runtime, which the process and its log readers need. Not of
-/// the runtime's pool: that has a limit, and `sync` calls that hang could fill it.
+/// the runtime's pool: that has a limit, which work that hangs could fill.
 fn on_a_thread(work: impl FnOnce() + Send + 'static) -> Result<()> {
     let runtime = tokio::runtime::Handle::current();
     std::thread::Builder::new()
@@ -89,8 +89,12 @@ impl ContainerSupervisor {
         };
         let (spawn, servers) = (self.spawn.clone(), Arc::downgrade(&self.servers));
         let begun = on_a_thread(move || {
-            let started = spawn(&spec);
-            hand_over(&servers, &spec.name, started);
+            let mut start = Start {
+                servers,
+                name: spec.name.clone(),
+                ended: None,
+            };
+            start.ended = Some(spawn(&spec));
         });
         if let Err(e) = begun {
             server.started(Err(e));
@@ -108,6 +112,22 @@ impl ContainerSupervisor {
             }
         })?;
         told.await.context("the start ended early")?
+    }
+}
+
+/// A start under way. Dropped, it tells the server how it `ended`, a panic included: else the server
+/// would be `starting` for good.
+struct Start {
+    servers: Weak<Servers>,
+    name: String,
+    ended: Option<Result<Child>>,
+}
+
+impl Drop for Start {
+    fn drop(&mut self) {
+        let ended = self.ended.take();
+        let ended = ended.unwrap_or_else(|| Err(anyhow::anyhow!("the start panicked")));
+        hand_over(&self.servers, &self.name, ended);
     }
 }
 

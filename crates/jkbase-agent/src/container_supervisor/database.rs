@@ -255,7 +255,8 @@ impl ContainerSupervisor {
     /// - **The `servers` lock is not held while it dies or starts.** Every routed request reads it,
     ///   and either takes as long as the disk does.
     /// - **The health loop may see it gone first**, and then starts the next one itself. So
-    ///   `manifest` is in place before the kill: nothing starts the DB without it.
+    ///   `manifest` is in place before the kill: nothing starts the DB without it. If that start
+    ///   fails, this begins one more, whose error is then the restore's.
     /// - **Not gone or not started within its time**: an error. The health loop starts it whenever
     ///   it is gone, and a start that was begun goes on.
     async fn replace_database(
@@ -280,6 +281,7 @@ impl ContainerSupervisor {
         }
         let gone_by = Instant::now() + killed_within;
         let mut started_by = None;
+        let mut begun_here = false;
         loop {
             {
                 let mut servers = self.servers();
@@ -294,12 +296,20 @@ impl ContainerSupervisor {
                     if gone {
                         srv.process = None;
                         self.begin_start(srv);
+                        begun_here = true;
                     }
                 }
                 // By this or by the health loop.
                 if !srv.replacing {
                     if !srv.starting {
-                        return srv.start_error.take().map_or(Ok(()), Err);
+                        match srv.start_error.take() {
+                            None => return Ok(()),
+                            Some(e) if begun_here => return Err(e),
+                            Some(_) => {
+                                self.begin_start(srv);
+                                begun_here = true;
+                            }
+                        }
                     }
                     started_by.get_or_insert_with(|| Instant::now() + started_within);
                 }
@@ -497,6 +507,30 @@ mod tests {
         assert_eq!(disk.begun(), 1);
         let mut servers = containers.servers();
         assert_eq!(supervised(&mut servers).unwrap().manifest.port, RESTORING);
+    }
+
+    #[tokio::test]
+    async fn a_start_of_the_health_loop_that_fails_is_tried_again_by_the_restore() {
+        let (containers, old, manifest) = with_database();
+        let (containers, started) = counted(containers, old);
+        let starts = containers.spawn.clone();
+        let count = started.clone();
+        let containers = containers.starting_by(move |spec| {
+            let started = starts(spec)?;
+            anyhow::ensure!(count.load(Ordering::SeqCst) > 1, "not this time");
+            Ok(started)
+        });
+        let restore =
+            containers.replace_database(manifest, KILLED_WITHIN, STARTED_WITHIN, no_signal);
+        let health_loop = async {
+            // Without a pause in which the restore could look.
+            containers.end(DB_SERVER_NAME);
+            containers.run_health_checks().await;
+        };
+        let (restored, ()) = tokio::join!(restore, health_loop);
+        restored.unwrap();
+        assert_eq!(started.load(Ordering::SeqCst), 2);
+        assert!(containers.pid(DB_SERVER_NAME).is_some());
     }
 
     #[tokio::test]

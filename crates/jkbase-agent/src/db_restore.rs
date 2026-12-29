@@ -227,15 +227,18 @@ impl<E: Engine> Restore<E> {
         let incoming = self.staging.join(".incoming");
         let tar_path = self.staging.join(".incoming.tar");
         let (staging, old, old_tar) = (self.staging.clone(), incoming.clone(), tar_path.clone());
-        off_runtime(move || {
+        let tar = off_runtime(move || {
             std::fs::create_dir_all(staging).context("create restore volume dir")?;
             let _ = std::fs::remove_dir_all(old);
-            let _ = std::fs::remove_file(old_tar);
-            anyhow::Ok(())
+            let _ = std::fs::remove_file(&old_tar);
+            std::fs::File::create(old_tar).context("create restore tar")
         })
         .await??;
-        let received = self.receive(io, &tar_path).await;
+        let mut tar = tokio::fs::File::from_std(tar);
+        let received = self.receive(io, &mut tar).await;
+        let tar = tar.into_std().await;
         off_runtime(move || {
+            drop(tar); // closing it may wait for the disk too
             let unpacked = received.and_then(|bytes| {
                 untar(&tar_path, &incoming)?;
                 Ok(bytes)
@@ -258,11 +261,12 @@ impl<E: Engine> Restore<E> {
         .await?
     }
 
-    /// `io` to its end (the host half-closes after the archive), into `tar_path`. Its length.
-    async fn receive(&self, io: &mut (impl AsyncRead + Unpin), tar_path: &Path) -> Result<u64> {
-        let mut f = tokio::fs::File::create(tar_path)
-            .await
-            .context("create restore tar")?;
+    /// `io` to its end (the host half-closes after the archive), into `f`. Its length.
+    async fn receive(
+        &self,
+        io: &mut (impl AsyncRead + Unpin),
+        f: &mut tokio::fs::File,
+    ) -> Result<u64> {
         let mut buf = vec![0u8; 64 * 1024];
         let mut total: u64 = 0;
         loop {
