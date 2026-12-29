@@ -4,6 +4,7 @@ import { closeBucket, createBucket, deleteBucket, deleteObject, downloadObject, 
 import { createAccessKey, revokeAccessKey } from "../project.js";
 import { render } from "../render.js";
 import { state } from "../state.js";
+import { renderCdnPanel } from "./cdn.js";
 import { renderSlowTierPanel } from "./slow-tier.js";
 import { renderDiskBackupPanel } from "./disk-backup.js";
 
@@ -391,6 +392,7 @@ export function renderStorageView(project) {
       )
     ),
 
+    renderCdnPanel(project),
     renderSlowTierPanel(project),
     renderDiskBackupPanel(project),
 

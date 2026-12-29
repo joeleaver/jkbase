@@ -2,6 +2,7 @@
 //! headers rebuilt so every client-identity header is the proxy's, never the wire's.
 
 use crate::SITE_HEADER;
+use jkbase_common::cdn::ORIGIN_SECRET_HEADER;
 
 /// The verified facts about a client connection that a backend cannot otherwise learn: who
 /// connected, and over what scheme. Sourced from the accepted socket and the listener that
@@ -99,6 +100,17 @@ pub(crate) fn forwarded_node(ip: std::net::IpAddr) -> String {
     match ip {
         std::net::IpAddr::V4(v4) => format!("for={v4}"),
         std::net::IpAddr::V6(v6) => format!("for=\"[{v6}]\""),
+    }
+}
+
+/// Take what a zone of ours proves itself with to origin ([`ORIGIN_SECRET_HEADER`]) off a request.
+/// Only the files address may look at it, before this; past here it is a tenant's app that would
+/// read it, and could then pass for the CDN, or somebody who tries values.
+pub(crate) fn strip_origin_secret(headers: &mut hyper::HeaderMap) {
+    let its = |k: &&hyper::header::HeaderName| fold_underscores(k.as_str()) == ORIGIN_SECRET_HEADER;
+    let found: Vec<_> = headers.keys().filter(its).cloned().collect();
+    for name in found {
+        headers.remove(name);
     }
 }
 

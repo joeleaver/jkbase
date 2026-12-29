@@ -43,6 +43,7 @@ mod auth_keys;
 mod backup;
 mod backup_status;
 mod builds;
+mod cdn;
 mod deploy;
 mod disk_backup;
 mod dns;
@@ -229,7 +230,7 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
             "/projects/{id}/rollback",
             post(rollback).layer(to_the_end.clone()),
         )
-        .route("/projects/{id}/restart", post(restart).layer(to_the_end))
+        .route("/projects/{id}/restart", post(restart).layer(to_the_end.clone()))
         .route("/projects/{id}/status", get(get_project_status))
         .route("/projects/{id}/usage", get(get_project_usage))
         .route(
@@ -333,6 +334,7 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
         )
         .merge(mailboxes::routes())
         .merge(mail_platform_domain::routes())
+        .merge(cdn::routes().layer(to_the_end))
         .route("/mail/approvals", get(admin_list_mail_approvals))
         .route("/mail/outbound", get(admin_list_mail_outbound))
         .route("/mail/pause", post(admin_global_mail_pause))
@@ -391,6 +393,8 @@ async fn finish_without_client(req: Request, next: Next) -> Response {
     done.unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+#[cfg(test)]
+mod cdn_tests;
 #[cfg(test)]
 mod delete_race_tests;
 #[cfg(test)]
