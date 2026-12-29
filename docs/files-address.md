@@ -116,8 +116,8 @@ one doesn't end anything: downloads under way finish with the version they start
 
 | Limit | Value | Past it |
 |---|---|---|
-| Requests, per project | 500 a second, 5000 at once after a quiet spell; 404s count | 429 |
-| Downloads at once | 1024 per project, fewer as the 8192 in all fill | a slow one ends, or 503 |
+| Requests, per project | 500 a second, ten times that at once after a quiet spell; 404s count. Operator-set | 429 |
+| Downloads at once | 1024 per project (operator-set), fewer as the 8192 in all fill | a slow one ends, or 503 |
 | Lookups at once | 4 in all, projects in turn; one project has 4 lookups and reads waiting or running | they wait |
 | Stores being opened for visitors | 2 at once per owner, over all its projects; in all 8, and 32 more that take over 2 s | they wait |
 | Memory for the lists of parts of the files being sent | 32 MiB per project, less as the 256 MiB in all fill | 503 |
@@ -125,10 +125,21 @@ one doesn't end anything: downloads under way finish with the version they start
 | The visitor takes | at least 64 KiB a minute | the connection is closed |
 | The project's monthly bandwidth | its cap; these bytes count towards it | 402, and running downloads end |
 
+- **One project's own limits.** The platform operator can set both for a project, without a restart; it takes effect
+  within 5 seconds:
+
+  ```bash
+  jkbase quota <project> --set-files-requests-per-sec 2000 --set-files-downloads 4096 --admin-token <token>
+  ```
+
+  Requests take 1 to 50000 a second, downloads 1 to 8192; `0` returns the default. Tenants can't set either. Under a
+  lowered limit running downloads go on, and new ones wait for room as at any full limit.
 - **Downloads at once.** A project may hold the same part of its 1024 as is free of the 8192: with half of all taken, 512.
+  A project with a limit of its own shares the same way: even at 8192 it holds at most half of all.
   At that point, a new download takes the place of the project's slowest one that took less than 32 KiB a second over
   the last 30 seconds it kept the server waiting. If the project has none, the place comes from the project with the
-  most downloads, if that has over twice as many. Without a slow one the answer is 503. While there is room, nobody is
+  most downloads, if that has over twice as many and the new one's project holds less than its whole limit. Without a
+  slow one the answer is 503. While there is room, nobody is
   ended for being slow, down to the 64 KiB a minute.
 - **A stranger can still hold one project's downloads.** About 35 new stalled connections a second, each opened again
   before its first 30 seconds are over, keep all 1024 of its places, as none of them counts as slow yet. Nor does
@@ -160,8 +171,8 @@ one doesn't end anything: downloads under way finish with the version they start
 
 - **Its installer must retry 429 and 503**, after the seconds in `Retry-After`, and resume with `Range` and
   `If-Range` what broke off.
-- **Its bandwidth cap must fit.** 100 GiB is about 48 installs of 2.1 GiB; past the cap everything gets 402.
+- **Its bandwidth cap must fit.** 100 GiB is about 88 installs of 1.22 GB; past the cap everything gets 402.
 - **Warm up.** Nothing is in memory after a restart or an upload, and the first of many downloads at once wait for a
   hard disk at 128 reads a second; past 30 s they get 503. Download each file once beforehand.
-- **A stranger can use up the project's 500 requests a second**, with made-up names too, and its visitors then get
+- **A stranger can use up the project's requests a second** (500 unless raised), with made-up names too, and its visitors then get
   429. Other projects don't notice.

@@ -1158,8 +1158,10 @@ grant up. With the admin
 token, `jkbase quota --set-build-mem-mib N` sizes a project's build VMs (1024–32768 MiB; `0` returns
 it to the server default). `--set-build-timeout SECS` gives its build VMs longer to run
 (1800–3600 s; default 1800, which is 30 minutes) and `--set-build-vcpus N` more CPUs (1–16;
-default 4); `0` clears either. The timeout only lengthens the offline compile: the network window
-before the seal stays a fixed 600 s for every project. Tenants can't set any of the three. A longer
+default 4); `0` clears either. `--set-files-requests-per-sec N` (default 500) and
+`--set-files-downloads N` (default 1024) are the operator's too: a project's limits at the public files
+address (`docs/files-address.md`). The timeout only lengthens the offline compile: the network window
+before the seal stays a fixed 600 s for every project. Tenants can't set any of these. A longer
 timeout holds its memory longer: the build next in line may wait for a running one to end, about
 30 minutes behind default builds and 60 behind a project granted more. Every build VM on the host
 reserves its memory (guest RAM plus VMM headroom) from one shared budget (`jkbase-server --build-mem-budget-mib`, default 18432 — four
