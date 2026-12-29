@@ -81,6 +81,7 @@ pub(super) async fn converge_personal(
         &mut row,
         &tenant,
         d.personal_paused,
+        now,
         report,
     )
     .await?
@@ -103,6 +104,7 @@ async fn push_pause(
     row: &mut MailProvisioned,
     tenant: &str,
     paused: bool,
+    now: u64,
     report: &mut ProvisionReport,
 ) -> Result<bool> {
     if row.provider_paused.get(&Stream::Personal) == Some(&paused) {
@@ -124,7 +126,7 @@ async fn push_pause(
         return Ok(false);
     }
     report.pause_changes += 1;
-    row.provider_paused.insert(Stream::Personal, paused);
+    row.pause_confirmed(Stream::Personal, paused, now);
     save(store, row).await?;
     Ok(true)
 }

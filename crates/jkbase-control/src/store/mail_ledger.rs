@@ -25,7 +25,29 @@ impl Store {
         mail_suffix: &str,
         now: u64,
     ) -> Result<CheckResponse> {
-        // A write transaction to share the gate's readers; committed only to drop recipients.
+        self.check_send(send_id, false, mail_suffix, now)
+    }
+
+    /// [`Self::check_mail_send`] after the provider refused a copy: `Proceed` = the refusal is
+    /// final. It is held too while the refusal may pass (`mail_waiting.rs`).
+    pub fn check_refused_mail_send(
+        &self,
+        send_id: &str,
+        mail_suffix: &str,
+        now: u64,
+    ) -> Result<CheckResponse> {
+        self.check_send(send_id, true, mail_suffix, now)
+    }
+
+    fn check_send(
+        &self,
+        send_id: &str,
+        refused: bool,
+        mail_suffix: &str,
+        now: u64,
+    ) -> Result<CheckResponse> {
+        // A write transaction to share the gate's readers; committed only to drop recipients, or
+        // when why the send waits has changed.
         let txn = self.db.begin_write()?;
         let Some(mut rec) = Self::get_send_in(&txn, send_id)? else {
             return Ok(CheckResponse::Drop {
@@ -53,6 +75,13 @@ impl Store {
             }
         };
         if let Some(verdict) = stop {
+            if matches!(verdict, CheckResponse::Hold { .. }) {
+                let why = Self::held_for_in(&txn, &rec)?;
+                if rec.wait(why, now) {
+                    Self::put_send_in(&txn, &rec)?;
+                    txn.commit()?;
+                }
+            }
             return Ok(verdict);
         }
         // Every stream: a recipient who bounced or complained since the gate is not mailed, and
@@ -72,16 +101,26 @@ impl Store {
                 gone.push(r);
             }
         }
-        if !gone.is_empty() {
+        let before = rec.waiting.clone();
+        let cut = !gone.is_empty();
+        if cut {
             rec.recipients.retain(|r| !gone.contains(r));
             Self::unreserve_in(&txn, &rec, gone.len() as u64)?;
             let why = LetterFailure::TakenOff;
             Self::note_letter_failed_in(&txn, &mut rec, &gone, why, |_| None, now)?;
             rec.suppressed.append(&mut gone);
+        }
+        let recipients = rec.remaining();
+        let again = refused
+            && !recipients.is_empty()
+            && Self::provider_row_in(&txn, &rec)?.is_some_and(|p| rec.refusal_may_pass(&p, now));
+        if !again {
+            rec.held_no_more();
+        }
+        if cut || rec.waiting != before {
             Self::put_send_in(&txn, &rec)?;
             txn.commit()?;
         }
-        let recipients = rec.remaining();
         if recipients.is_empty() {
             let reason = match rec.stream {
                 Stream::Transactional | Stream::Marketing => {
@@ -91,6 +130,11 @@ impl Store {
             };
             return Ok(CheckResponse::Drop {
                 reason: reason.into(),
+            });
+        }
+        if again {
+            return Ok(CheckResponse::Hold {
+                reason: "refused soon after a change at the mail provider".into(),
             });
         }
         Ok(CheckResponse::Proceed { recipients })

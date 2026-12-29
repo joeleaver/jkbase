@@ -245,6 +245,7 @@ impl Store {
             state: SendState::Authorized,
             outcomes: BTreeSet::new(),
             mailbox: Some(mailbox),
+            waiting: None,
         };
         Self::add_send_in(&txn, &rec)?;
         txn.commit()?;

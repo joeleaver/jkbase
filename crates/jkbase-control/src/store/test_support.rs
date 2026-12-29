@@ -111,6 +111,7 @@ pub fn mail_sender(store: &Store, p: &str, t: &str, host: &str, approve: bool, n
                 dom_id: md.dom_id.clone(),
                 selector: Selector::Jk1,
                 public_spki_b64: "pub".into(),
+                changed_unix: None,
             },
         );
         store.put_mail_provisioned(&prov).unwrap();

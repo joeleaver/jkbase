@@ -68,6 +68,7 @@ pub(super) fn provision(store: &Store, p: &str, host: &str, dom_id: &str) {
             dom_id: dom_id.into(),
             selector: Selector::Jk1,
             public_spki_b64: "pub".into(),
+            changed_unix: None,
         },
     );
     prov.set_personal_ready(host, NOW);

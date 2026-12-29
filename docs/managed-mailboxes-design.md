@@ -623,7 +623,8 @@ As built (8b, second part, `mail/provision_personal.rs`):
   with now, and is asked about again every 6 hours. Before that SES refuses for good what it would take minutes later. No
   answer, a rotation or an older build's rewrite of the row means that letters wait; an answer that fails later changes nothing.
   A build from before this doesn't ask: after a rollback it hands a letter that waits here to SES, whose refusal is then final.
-- **Should SES still say "not verified"**, the letter stays in the spool, and so does an app's message.
+- **Should SES still say "not verified"**, the letter stays in the spool. An app's message does so only for minutes after its
+  domain's identity changed, and else fails (`managed-mail-design.md` §4(d)).
 
 ### 6.3 Bounces, complaints, suppression
 

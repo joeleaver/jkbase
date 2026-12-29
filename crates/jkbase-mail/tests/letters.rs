@@ -425,9 +425,10 @@ async fn a_recipient_refused_since_is_left_off() {
     assert_eq!(rec.sent.keys().collect::<Vec<_>>(), ["bob@example.org"]);
 }
 
-/// The provider hasn't verified a domain (yet, or any more): letters and app mail wait.
+/// The provider lost a domain's verification: its letters wait, and an app hears of it at once, as
+/// ever (what comes right after a change: `e2e.rs`).
 #[tokio::test]
-async fn an_unverified_sender_keeps_mail_waiting() {
+async fn an_unverified_sender_keeps_letters_but_not_app_mail() {
     let s = mailboxes().await;
     let id = letter(&s, &["x@example.org"]).await;
     s.edge.capture.fail_next(1, Fail::NotVerified);
@@ -441,12 +442,9 @@ async fn an_unverified_sender_keeps_mail_waiting() {
     let mut app = connect(&s, APP).await;
     let id = queued(write(&mut app, JO, &["x@example.org"], &message(JO, "")).await);
     s.edge.capture.fail_next(1, Fail::NotVerified);
-    let t = now();
-    assert_eq!(s.edge.worker.tick(t).await.unwrap().deferred, 1);
-    let later = t + 2 * BACKOFF_BASE_SECS;
-    assert_eq!(s.edge.worker.tick(later).await.unwrap().settled, 1);
+    assert_eq!(s.edge.worker.tick(now()).await.unwrap().settled, 1);
     let rec = send_record(&s.h.store, &id);
-    assert!(matches!(rec.state, SendState::Submitted { .. }), "{rec:?}");
+    assert!(matches!(rec.state, SendState::Failed { .. }), "{rec:?}");
 }
 
 /// The id is on disk before the server hears of it: a letter whose report failed, or that a crash

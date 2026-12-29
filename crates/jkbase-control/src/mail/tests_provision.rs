@@ -237,6 +237,11 @@ async fn pauses_reach_the_provider() {
     *rec.fail.lock().unwrap() = None;
     provision_pass(&store, &rec, false, 16).await.unwrap();
     assert!(row().takes(Stream::Transactional) && row().takes(Stream::Marketing));
+    // When the provider took it, not when it was asked for; the identity is as old as it was.
+    assert_eq!(row().changed[&Stream::Transactional], 16);
+    provision_pass(&store, &rec, false, 17).await.unwrap();
+    assert_eq!(row().changed[&Stream::Transactional], 16);
+    assert_eq!(row().identities["a.example.com"].changed_unix, Some(10));
     assert_eq!(
         rec.take(),
         vec![

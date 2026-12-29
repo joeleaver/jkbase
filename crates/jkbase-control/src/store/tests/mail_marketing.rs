@@ -375,6 +375,41 @@ fn a_paused_marketing_stream_holds_the_queue() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// A refused confirmation is dropped only if the refusal is about it: not while the provider has the
+/// stream paused, nor for some minutes after it was resumed. Those tries are spaced, and end.
+#[test]
+fn a_confirmation_refused_around_a_pause_is_kept() {
+    let (store, path) = tmp_db();
+    let a = mk_sender(&store, "a", "t1", "a.example.com");
+    let tok = mail(&store, &a, "u@d.example", "news", NOW);
+    unsub(&store, &tok, false, NOW);
+    store.queue_resub_request("a", "u@d.example", NOW).unwrap();
+    let paused = |on: bool, t: u64| {
+        let id = mail_id(&store, "a");
+        let mut p = store.get_mail_provisioned(&id).unwrap().unwrap();
+        p.pause_confirmed(Stream::Marketing, on, t);
+        store.put_mail_provisioned(&p).unwrap();
+    };
+    // Leased and refused at `t`, if one is due then.
+    let refused = |t: u64| {
+        let due = lease(&store, t).pop();
+        let told = due.map(|c| store.confirm_failed(&c.conf_id, true, t).unwrap());
+        told == Some(ReportOutcome::Applied)
+    };
+    let overtaken = lease(&store, NOW + 1).pop().unwrap().conf_id;
+    paused(true, NOW + 2);
+    store.confirm_failed(&overtaken, true, NOW + 3).unwrap();
+    paused(false, NOW + 10);
+    // The edge asks every minute.
+    let tries = (0..60).filter(|n| refused(NOW + 20 + n * 60)).count();
+    assert!((3..=8).contains(&tries), "{tries}");
+    assert!(
+        lease(&store, NOW + 2 * 3600).is_empty(),
+        "dropped in the end"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
 #[test]
 fn a_confirmation_complaint_blocks_confirmations_and_reaches_no_tenant_surface() {
     let (store, path) = tmp_db();

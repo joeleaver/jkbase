@@ -566,7 +566,10 @@ Turn it back on in the reverse order: the server's settings, then enable and sta
 later (one provisioning pass per 30 s). Until then SES answers `MessageRejected`, which the edge takes as final: the
 mail log says `failed`, and nothing is retried. Seen on production on 2026-12-29 with two test messages. **Fixed in the
 code, but production (`9f597abb`) keeps the fault until a release with the fix**, server included: a new edge alone doesn't
-cure it. From then on such mail waits for SES and goes out by itself, usually within a minute or two. The pass has run when `jkbase`'s log shows `mail provisioning pass` with `pause_changes` above 0.
+cure it. From then on such mail waits for SES and goes out by itself, within a minute or two if it hasn't waited long.
+Mail that was held longer is asked about less often, every 5 min at most, so it can go up to 5 min after SES is ready.
+Meanwhile `jkbase mail log` says `waiting:` and why. The pass has run when `jkbase`'s log shows `mail provisioning pass`
+with `pause_changes` above 0.
 
 **Why not simply remove `50-mail.conf`?** Two side effects, read from the code (2026-12-29), to be fixed there:
 - Without the suffix the server falls back to `m.<domain>` and replaces its one stored mail identity

@@ -86,6 +86,9 @@ pub struct SendRecord {
     /// colleague, who must not get its failure notices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mailbox: Option<String>,
+    /// Why it hasn't gone yet, while there is something to say; gone once the send is finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<Waiting>,
 }
 
 impl SendRecord {
@@ -388,6 +391,7 @@ impl Store {
             state: SendState::Authorized,
             outcomes: BTreeSet::new(),
             mailbox: None,
+            waiting: None,
         };
         Self::add_send_in(&txn, &rec)?;
         // The unsubscribe link (marketing), or the bulk-on-transactional count.

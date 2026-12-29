@@ -16,7 +16,7 @@
 //!   `submitted` report is retried, and no other copy goes before the server has it;
 //! - a pause (admin, gate, global) holds mail already spooled, because every copy asks `check`
 //!   first, until the provider has lifted it too; and a refusal asks it again before it counts, as
-//!   the provider refuses a paused project's mail like a bad message;
+//!   the provider refuses mail it isn't ready for like a bad message;
 //! - nothing waits forever: a copy not handed off within [`HORIZON_SECS`] of the message's
 //!   creation is reported `failed "expired"`;
 //! - a server that is down or answers 5xx never costs mail: the envelope stays and the report is
@@ -348,8 +348,19 @@ impl Inner {
     }
 
     /// May the next copy go? Leaves `env.recipients` as those the server still allows.
-    async fn check(&self, mut env: Envelope, now: u64) -> Result<Envelope, Outcome> {
-        let delay = match self.policy.check(&env.send_id).await {
+    async fn check(&self, env: Envelope, now: u64) -> Result<Envelope, Outcome> {
+        let answer = self.policy.check(&env.send_id).await;
+        self.judged(env, answer, now).await
+    }
+
+    /// What the server's `answer` means for `env`: `Ok` = go on with it.
+    async fn judged(
+        &self,
+        mut env: Envelope,
+        answer: Result<CheckResponse, PolicyError>,
+        now: u64,
+    ) -> Result<Envelope, Outcome> {
+        let delay = match answer {
             Ok(CheckResponse::Proceed { recipients }) => {
                 let allowed = allowed(&env.recipients, &recipients);
                 if !allowed.is_empty() {
@@ -415,9 +426,7 @@ impl Inner {
                 self.record(&mut env, &r).await;
                 r
             }
-            // Not verified (yet) is the domain's trouble, not the message's: an identity made anew,
-            // as after an approval that was taken back and given again, takes minutes to verify.
-            Err(SubmitError::Temporary(code) | SubmitError::NotVerified(code)) => {
+            Err(SubmitError::Temporary(code)) => {
                 env.attempts = env.attempts.saturating_add(1);
                 // Next time start with somebody else, in case it's this recipient's copy that
                 // keeps failing.
@@ -428,7 +437,10 @@ impl Inner {
                     "mail submit failed temporarily");
                 return Err(self.defer(env, next).await);
             }
-            Err(SubmitError::Permanent(code)) => {
+            // Not verified: like any refusal, it may pass if the identity was only just made.
+            Err(SubmitError::Permanent(code) | SubmitError::NotVerified(code)) => {
+                // Should it wait, the others' copies go first.
+                env.recipients.rotate_left(1);
                 env = self.refused(env, &code, clock.now()).await?;
                 tracing::warn!(send_id = %env.send_id, %code, "mail refused by the provider");
                 Report::Refused {
@@ -441,12 +453,14 @@ impl Inner {
         self.report(env, outcome, clock.now()).await
     }
 
-    /// The provider refused, `code`: for good if the server would still let it go. A pause that
-    /// reached the provider while this was on its way there is refused alike; nothing was accepted,
-    /// so it can wait and go again.
+    /// The provider refused, `code`: for good if the server says so. A pause that reached the
+    /// provider while this was on its way there is refused alike, and so may be what comes right
+    /// after a pause or an identity's making; nothing was accepted, so it can wait and go again. The
+    /// server knows of those changes, and bounds the tries.
     async fn refused(&self, env: Envelope, code: &str, now: u64) -> Result<Envelope, Outcome> {
         tracing::info!(send_id = %env.send_id, %code, "mail refused; asking the server again");
-        self.check(env, now).await
+        let answer = self.policy.check_refused(&env.send_id).await;
+        self.judged(env, answer, now).await
     }
 
     /// Keep an accepted submission's id before reporting it: from here on it's never repeated.

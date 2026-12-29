@@ -801,9 +801,18 @@ better one):**
   revoke and a new approval, until the tenant and identity are there again. The record is cleared
   before SES is asked to change anything, so a crash or a lost answer means that mail waits. The edge
   asks a held message's question again after as long as it has waited, 30 s to 5 min.
-- **A refusal is final only if the server would still let the message go.** The edge asks
-  `/v1/check` again first: a pause may have reached SES while the copy was on its way. "Not verified"
-  is retried like a temporary failure, as a re-created identity takes minutes to verify.
+- **A refusal is final unless something just changed at SES.** The edge asks `/v1/check` again first,
+  saying that the copy was refused (`refused`). The server holds the message if a pause reached SES
+  while the copy was on its way. It also holds it if, in the last 30 min, SES confirmed that it takes
+  the stream again, or the sending domain's identity was made or given another key (`changed`,
+  `changed_unix`, recorded by the provisioner): SES may refuse for some moments after the first and
+  "not verified" for minutes after the second. Such a message is tried again at 30 s to 5 min apart
+  for 15 min from its first refusal (on the send record, so a restart doesn't reset it), then fails
+  with SES's code. Any other refusal, "not verified" included, fails at once: a domain whose DNS broke
+  later is told apart by having no recent change. A re-subscribe confirmation follows the same rule.
+- **The owner sees why a message waits.** `/v1/check` puts the reason on the send record when it
+  changes, in words that name neither the platform nor other projects, and `jkbase mail log` shows it
+  until the message is through (`waiting` in the API).
 - **A recipient suppressed while a message waits is dropped from it** (both streams; decided
   2026-12-17), and the others still get it. The server takes them off the send record at
   `/v1/check`, returns their share of the daily cap, and answers with the recipients left; the edge

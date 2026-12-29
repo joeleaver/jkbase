@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use axum::http::StatusCode;
 use common::*;
 use jkbase_common::mail_edge::*;
-use jkbase_control::store::SendState;
+use jkbase_control::store::{SETTLING_SECS, SendState};
 use jkbase_mail::api::{BODY_GRACE, MIN_BODY_RATE};
 use jkbase_mail::backend::capture::Fail;
 use jkbase_mail::backend::{DeliveryBackend, Submission, SubmitError};
@@ -429,6 +429,50 @@ async fn a_copy_overtaken_by_a_pause_goes_later() {
     assert_eq!(edge.worker.tick(t + 100).await.unwrap().settled, 1);
     assert_eq!(edge.capture.captured().len(), 2);
     assert!(matches!(state(&h.store, &id), SendState::Submitted { .. }));
+}
+
+/// Right after a pause's end or an identity's making the provider may refuse what it takes moments
+/// later. Such a copy is tried again, across a restart, behind the others; one it goes on refusing
+/// fails with the provider's code within minutes.
+#[tokio::test]
+async fn a_refusal_right_after_a_change_is_tried_again() {
+    let h = Harness::new().await;
+    let changed = |at| {
+        let id = h.store.get_mail_outbound(PROJECT).unwrap().unwrap().mail_id;
+        let mut p = h.store.get_mail_provisioned(&id).unwrap().unwrap();
+        p.identities.get_mut(HOST).unwrap().changed_unix = Some(at);
+        h.store.put_mail_provisioned(&p).unwrap();
+    };
+    changed(now());
+    let edge = h.edge().await;
+    let id = send_ok(&edge, &h.secret, &["a@example.org", "b@example.org"]).await;
+    let t = now();
+    edge.capture.fail_next(1, Fail::NotVerified);
+    assert_eq!(edge.worker.tick(t).await.unwrap().deferred, 1);
+    let env = edge.spool.all().await.unwrap().remove(0);
+    assert_eq!(env.recipients, ["b@example.org", "a@example.org"]);
+    assert!(soon_after(env.next_attempt_unix, t + HOLD_MIN_SECS));
+    drop(edge);
+    let edge = h.edge().await;
+    edge.capture.fail_next(1, Fail::Permanent);
+    assert_eq!(edge.worker.tick(t + 100).await.unwrap().deferred, 1);
+    assert_eq!(edge.worker.tick(t + 300).await.unwrap().settled, 1);
+    edge.worker.tick(t + 900).await.unwrap();
+    assert_eq!(edge.capture.captured().len(), 2);
+    let rec = send_record(&h.store, &id);
+    assert!(matches!(rec.state, SendState::Submitted { .. }) && rec.waiting.is_none());
+
+    // The change is past: the domain is broken.
+    let id = send_ok(&edge, &h.secret, &["a@example.org"]).await;
+    edge.capture.fail_next(2, Fail::NotVerified);
+    assert_eq!(edge.worker.tick(now()).await.unwrap().deferred, 1);
+    changed(now() - SETTLING_SECS);
+    assert_eq!(edge.worker.tick(t + 100).await.unwrap().settled, 1);
+    let s = state(&h.store, &id);
+    assert!(
+        matches!(&s, SendState::Failed { reason, .. } if reason == "Injected"),
+        "{s:?}"
+    );
 }
 
 /// A recipient who hard-bounces while a send waits isn't mailed; the others are, spelled as sent.

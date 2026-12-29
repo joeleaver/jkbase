@@ -464,6 +464,7 @@ async fn converge(
         match provider.associate(&tenant, &p.domain).await {
             Ok(()) => {
                 row.confirm_identity = Some(p.domain.clone());
+                row.changed.insert(Stream::Marketing, now);
                 save(store, &row).await?;
             }
             Err(e) => failed(report, "associate", &p.domain, e),
@@ -544,6 +545,7 @@ async fn converge(
                 dom_id: dom_id.to_string(),
                 selector: key.selector,
                 public_spki_b64: key.public_spki_b64.clone(),
+                changed_unix: Some(now),
             },
         );
         save(store, &row).await?;
@@ -577,7 +579,7 @@ async fn converge(
             }
         }
         report.pause_changes += 1;
-        row.provider_paused.insert(*stream, *paused);
+        row.pause_confirmed(*stream, *paused, now);
         save(store, &row).await?;
     }
     Ok(row)

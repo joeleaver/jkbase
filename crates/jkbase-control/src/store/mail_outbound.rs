@@ -144,6 +144,11 @@ pub struct MailProvisioned {
     /// is asked for until it's answered. An entry without its stream is a tenant being deleted.
     #[serde(default)]
     pub provider_paused: BTreeMap<Stream, bool>,
+    /// When the provider last confirmed that it takes the stream's mail (again), or took
+    /// [`Self::confirm_identity`] into its tenant: a refusal soon after may pass
+    /// ([`super::SETTLING_SECS`]). Lost when an older build rewrites the row: refusals are final then.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub changed: BTreeMap<Stream, u64>,
     /// jkbase's confirmation identity (`unsub.{suffix}`) associated with this project's marketing
     /// tenant, so re-subscribe confirmations can go out on it (§4(l)).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -252,6 +257,9 @@ pub struct ProvisionedIdentity {
     pub selector: crate::mail::dkim::Selector,
     /// Public key of the key the provider signs with: a rotation switches it before promotion.
     pub public_spki_b64: String,
+    /// When it was made, or last given another key. `None` = before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_unix: Option<u64>,
 }
 
 /// Outcome of [`Store::request_mail_outbound`] / [`Store::approve_mail_outbound`].
