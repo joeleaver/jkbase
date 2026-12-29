@@ -51,7 +51,14 @@ pub(super) async fn list_buckets(State(store): State<Arc<ObjectStore>>) -> Respo
     }
 }
 
-/// GET /{bucket} — either ListObjects or ListMultipartUploads (`?uploads`).
+/// What S3 says of a bucket in its first region, and of one that never had versions: clients ask
+/// before they do anything else.
+const LOCATION: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+     <LocationConstraint xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"/>";
+const VERSIONING: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+     <VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"/>";
+
+/// GET /{bucket} — ListObjects, ListMultipartUploads (`?uploads`), `?location` or `?versioning`.
 /// Supports V1 (`?marker`) and V2 (`?continuation-token` / `?start-after`)
 /// pagination styles and `?max-keys` (default 1000, clamped 1–1000).
 pub(super) async fn list_objects(
@@ -62,6 +69,15 @@ pub(super) async fn list_objects(
     // Branch on ?uploads = ListMultipartUploads.
     if q.contains_key("uploads") {
         return list_multipart_uploads_handler(store, bucket).await;
+    }
+    for (name, answer) in [("location", LOCATION), ("versioning", VERSIONING)] {
+        if q.contains_key(name) {
+            return match store.bucket_exists(&bucket).await {
+                Ok(true) => xml_ok(answer.to_string()),
+                Ok(false) => s3_error(ObjectError::NoSuchBucket(bucket)),
+                Err(e) => s3_error(e),
+            };
+        }
     }
 
     let prefix = q.get("prefix").map(String::as_str).unwrap_or("");
