@@ -112,7 +112,7 @@ One asks a VM at a time: the five-minute check leaves out one that a move or a s
 | Well | Well | Counts | – |
 | Well | An error, or no word of the disk any more | Void: the new device may be the cause. The next try begins with what it says then | – |
 | Well | Slow | Waits for "well" until the reading ends, and at least 40 s from the move; else void | – |
-| Well | Guest, silent | **Void** | Steps |
+| Well | Guest, silent | **Void** | After "guest" the steps; a silent one is the watchdog's |
 | Well | Host | Void | Left alone, moved back when that works |
 | Slow | not moved | Later, as any move a slow disk refuses | – |
 | Hung before | – | An app's: none, the watchdog has it. **A mail VM's: made all the same**, as the copy design says: it may be the last there is | Its move isn't blamed |
