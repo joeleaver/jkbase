@@ -37,6 +37,7 @@ pub(super) fn between(s: &str, start: &str, end: &str) -> String {
     s[i..i + j].to_string()
 }
 
+mod copy;
 mod create_only;
 mod listing;
 mod multipart;

@@ -37,10 +37,11 @@
 //!   `backup.named_bytes` counts what the named rows' files hold, `backup.named_files` the
 //!   named versions.
 //!
-//! Segment ids are unique per version (no CopyObject), so one key's rows alone can name a
-//! segment. [`Index::restore_local`] reuses the ids of a slow object it brings back, which
-//! for an empty one may have been sent: the swap that made it remote unnamed that send's
-//! files (or, for a send never named, `settle_uploads` does), so the reused id starts with
+//! Segment ids are unique per version (a server-side copy writes new ones, `store/copy.rs`),
+//! so one key's rows alone can name a segment. [`Index::restore_local`] reuses the ids of a
+//! slow object it brings back, which for an empty one may have been sent: the swap that made
+//! it remote unnamed that send's files (or, for a send never named, `settle_uploads` does),
+//! so the reused id starts with
 //! no `segment_sent` row.
 
 use super::*;

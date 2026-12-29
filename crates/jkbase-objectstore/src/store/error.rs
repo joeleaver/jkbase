@@ -50,6 +50,15 @@ pub enum ObjectError {
     /// A header that asks for what jkbase doesn't do, where ignoring it would do harm.
     #[error("the header {0} is not supported on this request")]
     NotImplemented(String),
+    /// A condition on a copy's source, by its header, that doesn't hold.
+    #[error("the condition {0} did not hold")]
+    PreconditionFailed(&'static str),
+    /// Well formed, but not something S3 does.
+    #[error("{0}")]
+    InvalidRequest(String),
+    /// Too much of it at once: to be tried again.
+    #[error("{0}")]
+    SlowDown(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }

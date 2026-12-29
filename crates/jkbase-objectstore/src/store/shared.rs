@@ -94,6 +94,8 @@ pub(super) struct Shared {
     pub(super) segments: Arc<dyn SegmentStore>,
     pub(super) pins: Pins,
     pub(super) list_permits: tokio::sync::Semaphore,
+    /// This store's turns at copying ([`ObjectStore::copy_turn`](crate::ObjectStore)).
+    pub(super) copy_permits: Arc<tokio::sync::Semaphore>,
     /// Index writes queue here, in async land, one at a time per project (redb has a
     /// single writer anyway). Without it a flood of writes would park a blocking-pool
     /// thread each on this project's write lock and starve every other project's work.

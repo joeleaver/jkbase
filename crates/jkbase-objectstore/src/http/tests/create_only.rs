@@ -10,7 +10,7 @@ fn sha(bytes: &[u8]) -> Option<String> {
     Some(format!("{:x}", Sha256::digest(bytes)))
 }
 
-async fn send(
+pub(super) async fn send(
     app: &Router,
     method: &str,
     uri: &str,
@@ -147,7 +147,6 @@ async fn conditions_not_supported_are_refused_on_writes() {
         ("PUT", "/bkt/k", &[STAR, STAR]),
         ("PUT", "/bkt/new", &[STAR, ("if-match", "*")]),
         ("PUT", "/bkt/k", &[("if-match", "\"abc\"")]),
-        ("PUT", "/bkt/k", &[("x-amz-copy-source", "/bkt/other")]),
         ("PUT", "/bkt/k", &[("x-amz-copy-source-if-match", "a")]),
         ("PUT", "/bkt/k?X-Amz-Copy-Source=%2Fbkt%2Fother", &[]),
         ("DELETE", "/bkt/k?x-amz-if-match-size=9", &[]),

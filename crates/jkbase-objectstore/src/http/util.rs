@@ -280,6 +280,11 @@ pub(super) fn s3_error(e: ObjectError) -> Response {
         ObjectError::InvalidPartOrder => (StatusCode::BAD_REQUEST, "InvalidPartOrder"),
         ObjectError::EntityTooSmall(_) => (StatusCode::BAD_REQUEST, "EntityTooSmall"),
         ObjectError::InvalidStorageClass(_) => (StatusCode::BAD_REQUEST, "InvalidStorageClass"),
+        ObjectError::PreconditionFailed(_) => {
+            (StatusCode::PRECONDITION_FAILED, "PreconditionFailed")
+        }
+        ObjectError::InvalidRequest(_) => (StatusCode::BAD_REQUEST, "InvalidRequest"),
+        ObjectError::SlowDown(_) => (StatusCode::SERVICE_UNAVAILABLE, "SlowDown"),
         ObjectError::NotImplemented(_) => (StatusCode::NOT_IMPLEMENTED, "NotImplemented"),
         ObjectError::SlowTierUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable"),
         // As the server refuses a slow write over its owner's cap.

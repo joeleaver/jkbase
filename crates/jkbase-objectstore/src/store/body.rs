@@ -1,7 +1,7 @@
 use super::shared::PinGuard;
 use super::tier_types::RemoteReader;
 use crate::index::SegRef;
-use crate::segments::{ByteStream, SegmentStore};
+use crate::segments::{ByteStream, READ_CHUNK, SegmentStore};
 use futures_util::{StreamExt, TryStreamExt};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -45,6 +45,12 @@ impl ObjectBody {
     /// caller bounds the range by the object's size (it has already promised the client a
     /// Content-Length).
     pub fn stream(self, start: u64, len: u64) -> ByteStream {
+        self.stream_in(start, len, READ_CHUNK)
+    }
+
+    /// [`stream`](Self::stream) with local bytes read `chunk` at a time (a remote reader has
+    /// windows of its own).
+    pub(super) fn stream_in(self, start: u64, len: u64, chunk: usize) -> ByteStream {
         let end = start.saturating_add(len);
         let mut plan = Vec::new();
         let mut pos = 0u64;
@@ -65,7 +71,7 @@ impl ObjectBody {
                     let (store, remote) = (store.clone(), remote.clone());
                     async move {
                         match (&seg.remote, remote) {
-                            (None, _) => store.read(&seg.id, offset, n).await,
+                            (None, _) => store.read_in(&seg.id, offset, n, chunk).await,
                             (Some(p), Some(r)) => r.read(&seg.id, p, offset, n).await,
                             (Some(_), None) => Err(std::io::Error::other(
                                 "remote segment with no remote reader",

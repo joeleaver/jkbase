@@ -7,9 +7,11 @@
 //!
 //! Split by responsibility: this module routes and serves objects (PUT/GET/HEAD/DELETE,
 //! multipart initiate/complete); `conditions` refuses the conditional writes it doesn't
-//! support; `listing` serves buckets and listings; `util` holds the header, range, date and XML helpers and the S3 error mapping.
+//! support; `copy` is CopyObject and UploadPartCopy; `listing` serves buckets
+//! and listings; `util` holds the header, range, date and XML helpers and the S3 error mapping.
 
 mod conditions;
+mod copy;
 mod listing;
 #[cfg(test)]
 mod tests;
@@ -22,7 +24,7 @@ use axum::{
     Extension, Router,
     body::Body,
     extract::{Path, Query, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, put},
@@ -32,7 +34,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use conditions::*;
-pub use conditions::{conditional_header, unsupported_write_header};
+pub use conditions::{conditional_header, is_copy, signed_only_header, unsupported_write_header};
+pub use copy::CopyRequest;
 use listing::*;
 use tokio_util::io::StreamReader;
 use util::*;
@@ -92,7 +95,7 @@ async fn refuse_repeated_dispatch_params(req: Request, next: Next) -> Response {
 // ---- objects --------------------------------------------------------------
 
 /// PUT on the object path: a plain object put, or a multipart UploadPart when
-/// `?uploadId=..&partNumber=..` is present.
+/// `?uploadId=..&partNumber=..` is present; either from a stored object, with `x-amz-copy-source`.
 async fn put_dispatch(
     State(store): State<Arc<ObjectStore>>,
     Path((bucket, key)): Path<(String, String)>,
@@ -100,6 +103,12 @@ async fn put_dispatch(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    if is_copy(&Method::PUT, true, &headers) {
+        return match CopyRequest::open(&store, &bucket, &key, &q, &headers, body).await {
+            Ok(copy) => copy.run().await,
+            Err(refusal) => refusal,
+        };
+    }
     let sha256 = extract_content_sha256(&headers);
     let declared = declared_len(&headers);
     if let (Some(uid), Some(pn)) = (q.get("uploadId"), q.get("partNumber")) {
@@ -147,8 +156,12 @@ async fn put_dispatch(
 async fn get_object(
     State(store): State<Arc<ObjectStore>>,
     Path((bucket, key)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
+    if q.contains_key("tagging") {
+        return object_tagging(&store, &bucket, &key).await;
+    }
     match store.get_object(&bucket, &key).await {
         Ok((meta, object)) => respond_object(meta, Some(object), &headers).await,
         Err(e) => s3_error(e),
@@ -162,6 +175,19 @@ async fn head_object(
 ) -> Response {
     match store.head_object(&bucket, &key).await {
         Ok(meta) => respond_object(meta, None, &headers).await,
+        Err(e) => s3_error(e),
+    }
+}
+
+/// GET `?tagging`: no object has tags. The AWS CLI asks before it copies a large object, and
+/// doesn't copy without an answer.
+async fn object_tagging(store: &ObjectStore, bucket: &str, key: &str) -> Response {
+    match store.head_object(bucket, key).await {
+        Ok(_) => xml_ok(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <Tagging xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><TagSet></TagSet></Tagging>"
+                .into(),
+        ),
         Err(e) => s3_error(e),
     }
 }
