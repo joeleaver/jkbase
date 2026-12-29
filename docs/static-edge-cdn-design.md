@@ -436,7 +436,7 @@ lists, because a key has one class.
   key that has left the signed class stops working at once.
 - **The signed text must be unambiguous.** If the provider's format joins path and expiry with no separator, a
   visitor could move digits from the end of a path into the expiry, turning a link to `build-12` into a link to
-  `build-1` that never expires. The trial zone confirms the exact format. If it has no separator, a key ending in a
+  `build-1` that never expires. A real zone confirms the exact format. If it has no separator, a key ending in a
   digit can't be signed: the link API refuses it and the signed address answers 404 for it, so the edge never
   caches one. Digits can then move in neither direction. Origin also refuses any expiry more than 7 days ahead.
 - The format is the CDN provider's own (Bunny's token authentication, its HMAC-SHA256 method), so the CDN edge
@@ -472,8 +472,8 @@ Bytes are counted as for public files: by us without the CDN, against the CDN bu
 
 ### Switching the CDN on
 
-- jkbase creates the project's zone, with our files host as its origin. Zone names are random, which
-  makes them hard to guess but not secret: a tenant domain's CNAME shows its zone's name to anyone. It then repoints the project's name
+- jkbase takes a zone for the project from its pool ("Zones and the server's key"), with our files host as its
+  origin. Zone names are random, which makes them hard to guess but not secret: a tenant domain's CNAME shows its zone's name to anyone. It then repoints the project's name
   under `files.jkbase.app` to the zone, a single DNS record in the zone jkbase already manages.
 - **Tenant domains on the CDN must be subdomains,** such as `assets.playweft.com`, with a CNAME record to the
   zone. Bare domains are refused (decided 2026-12-17). They would need CNAME flattening, which hides the
@@ -485,7 +485,7 @@ Bytes are counted as for public files: by us without the CDN, against the CDN bu
   CDN on or off. Otherwise rolling back past the version that added `[cdn]` would delete the zone, and the
   tenant would have to change their CNAME again.
 - **Order on teardown** (switching off, project delete, abuse takedown): first point the DNS name back at jkbase
-  or delete the record; only then delete the zone. A record left pointing at a deleted zone is how subdomains
+  or delete the record; only then take the hostname off the zone and park or delete it. A record left pointing at a deleted zone is how subdomains
   get taken over.
 - **A tenant domain's zone is kept, disabled, while their record still points at it.** We can't delete their
   record, and a deleted zone's name could be registered by someone else, who would then serve pages on the
@@ -498,7 +498,7 @@ Bytes are counted as for public files: by us without the CDN, against the CDN bu
 ### The CDN
 
 - **Opt-in per project.** Only the files address goes through it. Sites, APIs and logins never do.
-- **One CDN zone per project**, created through the provider's API. A shared cache between tenants then
+- **One CDN zone per project**, taken from a pool and never given to a second project. A shared cache between tenants then
   doesn't exist, traffic is reported per project, and one project can be cut off alone.
 - The origin request carries a secret header, one per zone, so origin can tell a CDN fetch from a visitor and
   which project's zone sent it, whatever `Host` says. CDN fetches don't count against the project's bandwidth
@@ -530,7 +530,35 @@ List prices, read on the providers' own pages on 2026-12-17:
 At Bunny's North America and Europe price, a 143 MB first visit costs about $0.0014, so 10,000 first visits
 (1.43 TB) cost about $14. 100 GiB costs about $1, or about $6.44 if every visitor were in the dearest region.
 
-Check on a trial zone before building on it:
+**Zones and the server's key.** The provider account is shared with other projects of the platform's owner (decided
+2026-12-29), and a provider key that may create zones has rights over every zone in the account. So the server doesn't
+create zones:
+
+- An operator script, run off the server, creates empty zones with random names, sets each one's monthly cap, reads
+  it back, and makes a server key limited to exactly those zone ids, without the right to create or delete. A stolen
+  server key can then misuse the pool's zones, but can't reach another project's zones or make new ones.
+- The server acts only on zone ids recorded as its own, never on a zone it found by name. It reads the cap back again
+  before it attaches a hostname. No zone gets traffic before its cap is confirmed.
+- A key can't be changed and must expire, so filling the pool and renewing the key are one job. An alarm says when
+  the pool or the key's life runs low.
+- With the pool empty, switching the CDN on is refused with a message. The files address goes on answering from our
+  host.
+- A zone taken back is parked: hostname off, every request blocked, the cap at its lowest (0 means unlimited),
+  cache purged. It never goes to another project, as its usage this month and its token key are the old project's.
+  The operator deletes parked zones.
+- Bunny has no API call that disables a zone. Wherever this design says "disabled", the zone blocks every request
+  by a rule.
+- To confirm on real zones: that a key limited to zone ids can make every call the server needs, and how many ids
+  one key takes. If it can't, the server needs a key for all zones, and the check on recorded ids is all that stands
+  between a bug of ours and other projects' zones.
+
+An unpaid balance or a suspension stops every zone in the account, other projects' included. The rollout needs a
+balance alarm, run with an operator's key.
+
+There is no separate trial (decided 2026-12-28): the provider code is the permanent one, and each question below is
+settled with it on real zones as its part is built. Until then the code makes the safe assumption.
+
+To settle on real zones:
 
 - Whether the cache key includes the query string. Bunny's own pages disagree.
 - For signed files: whether the signature is left out of the cache key, which signing method Bunny checks (its
@@ -554,7 +582,7 @@ usage. Charging for it is left to whatever billing comes later.
 - **Metering:** poll each zone's usage and record it per project and month, by region if the provider reports
   that, because prices differ about sixfold between regions. Keep the records as long as billing needs them.
 - **The zone's own monthly cap** is the backstop if polling fails or lags. It is set to the budget, and changed
-  when the budget changes. Confirm on the trial zone how the cap counts and when it resets.
+  when the budget changes. Confirm on a real zone how the cap counts and when it resets.
 - **A disabled zone keeps no cache.** Before any zone is enabled again (after a new budget, or a tenant's domain
   returning), its whole cache is purged, as classes may have changed while it was off.
 - **When the budget runs out,** the zone is disabled. The address can be pointed back at jkbase, but only
