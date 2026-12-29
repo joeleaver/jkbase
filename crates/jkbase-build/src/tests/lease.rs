@@ -28,10 +28,7 @@ struct FakeHost {
 
 impl FakeHost {
     fn exec(&self, program: &str, args: &[String]) -> bool {
-        self.log
-            .lock()
-            .unwrap()
-            .push(format!("{program} {}", args.join(" ")));
+        self.log.lock().unwrap().push(format!("{program} {}", args.join(" ")));
         let a: Vec<&str> = args.iter().map(String::as_str).collect();
         match program {
             "ip" => match a.as_slice() {
@@ -89,10 +86,7 @@ impl FakeHost {
     /// Grants to the public-any port for `ip`.
     fn grants_for(&self, ip: &str) -> usize {
         let rules = self.rules.lock().unwrap();
-        rules
-            .iter()
-            .filter(|r| r.get(1).map(String::as_str) == Some(ip))
-            .count()
+        rules.iter().filter(|r| r.get(1).map(String::as_str) == Some(ip)).count()
     }
 
     fn has_link(&self, tap: &str) -> bool {
@@ -150,11 +144,7 @@ async fn a_successful_seal_returns_the_lease_and_revokes_the_grant() {
     let host = Arc::new(FakeHost::default());
     let net = net(&host);
     let lease = SharedLease::new(net.acquire(true).await.unwrap());
-    assert_eq!(
-        host.grants_for(IP),
-        1,
-        "a dockerfile lease is granted :3129"
-    );
+    assert_eq!(host.grants_for(IP), 1, "a dockerfile lease is granted :3129");
     assert!(host.has_link(TAP));
     assert_eq!(free_slots(&net), 0);
 
@@ -164,16 +154,8 @@ async fn a_successful_seal_returns_the_lease_and_revokes_the_grant() {
     seal().await.unwrap();
     assert!(lease.is_released());
     assert!(!host.has_link(TAP), "sealed: the TAP is gone");
-    assert_eq!(
-        host.grants_for(IP),
-        0,
-        "the grant ends with the network window"
-    );
-    assert_eq!(
-        free_slots(&net),
-        1,
-        "the sealed VM no longer holds its slot"
-    );
+    assert_eq!(host.grants_for(IP), 0, "the grant ends with the network window");
+    assert_eq!(free_slots(&net), 1, "the sealed VM no longer holds its slot");
 
     // Another build takes the slot (same TAP name, same guest IP) while the sealed VM still
     // runs. The first VM's exit path, and any repeat seal call, must not touch it.
@@ -183,11 +165,7 @@ async fn a_successful_seal_returns_the_lease_and_revokes_the_grant() {
     let before = host.log_len();
     lease.release().await;
     seal().await.unwrap();
-    assert_eq!(
-        host.log_len(),
-        before,
-        "a returned lease runs no host command"
-    );
+    assert_eq!(host.log_len(), before, "a returned lease runs no host command");
     assert!(host.has_link(TAP), "the next build's TAP survives");
     assert_eq!(host.grants_for(IP), 1, "the next build's grant survives");
 
@@ -203,10 +181,7 @@ async fn a_failed_seal_keeps_the_lease_until_the_exit_path_returns_it() {
     *host.sticky_links.lock().unwrap() = true;
     let err = (lease.seal())().await.unwrap_err();
     assert_eq!(err.to_string(), "the build network could not be sealed");
-    assert!(
-        !lease.is_released(),
-        "a TAP that survived is still this VM's"
-    );
+    assert!(!lease.is_released(), "a TAP that survived is still this VM's");
     assert_eq!(host.grants_for(IP), 1);
     assert_eq!(free_slots(&net), 0);
 
@@ -248,11 +223,7 @@ async fn a_narrow_lease_never_holds_a_grant() {
     let host = Arc::new(FakeHost::default());
     let net = net(&host);
     let lease = SharedLease::new(net.acquire(false).await.unwrap());
-    assert_eq!(
-        host.grants_for(IP),
-        0,
-        "non-dockerfile: no public-any grant"
-    );
+    assert_eq!(host.grants_for(IP), 0, "non-dockerfile: no public-any grant");
     (lease.seal())().await.unwrap();
     assert!(lease.is_released());
     assert_eq!(free_slots(&net), 1);
@@ -263,10 +234,7 @@ async fn a_stale_grant_on_a_reused_slot_is_cleared_before_a_narrow_lease() {
     let host = Arc::new(FakeHost::default());
     let net = net(&host);
     // A grant left by a crashed earlier process on this slot's guest IP.
-    host.rules
-        .lock()
-        .unwrap()
-        .push(net.any_egress_rule(IP, 3129));
+    host.rules.lock().unwrap().push(net.any_egress_rule(IP, 3129));
     let lease = SharedLease::new(net.acquire(false).await.unwrap());
     assert_eq!(host.grants_for(IP), 0);
     lease.release().await;
@@ -286,10 +254,7 @@ async fn every_release_path_ends_the_proxy_grant_and_purges_the_ip() {
     for path in ["seal", "exit", "drop"] {
         let host = Arc::new(FakeHost::default());
         let net = net(&host);
-        assert!(
-            net.peers.admit_ip(ip()).is_none(),
-            "{path}: an unleased IP is refused"
-        );
+        assert!(net.peers.admit_ip(ip()).is_none(), "{path}: an unleased IP is refused");
         let lease = SharedLease::new(net.acquire(true).await.unwrap());
         let conn = net.peers.admit_ip(ip()).expect("a leased IP is served");
         match path {
@@ -297,14 +262,8 @@ async fn every_release_path_ends_the_proxy_grant_and_purges_the_ip() {
             "exit" => lease.release().await,
             _ => drop(lease),
         }
-        assert!(
-            conn.is_revoked(),
-            "{path}: the open proxy connection is aborted"
-        );
-        assert!(
-            net.peers.admit_ip(ip()).is_none(),
-            "{path}: no new connection"
-        );
+        assert!(conn.is_revoked(), "{path}: the open proxy connection is aborted");
+        assert!(net.peers.admit_ip(ip()).is_none(), "{path}: no new connection");
         let log = host.log.lock().unwrap().join("\n");
         assert!(log.contains("conntrack -D -s 172.31.0.2"), "{path}: {log}");
         assert!(log.contains("conntrack -D -d 172.31.0.2"), "{path}: {log}");
@@ -330,17 +289,9 @@ async fn a_slot_with_an_open_proxy_connection_is_not_reused() {
     let old = net.peers.admit_ip(ip()).unwrap();
     drop(lease);
     assert_eq!(free_slots(&net), 1);
-    let err = net
-        .acquire(false)
-        .await
-        .err()
-        .expect("its only slot has a live connection");
+    let err = net.acquire(false).await.err().expect("its only slot has a live connection");
     assert_eq!(err.to_string(), "build network pool exhausted");
-    assert_eq!(
-        free_slots(&net),
-        1,
-        "a refused acquire leaves the slot free"
-    );
+    assert_eq!(free_slots(&net), 1, "a refused acquire leaves the slot free");
 
     drop(old);
     let next = SharedLease::new(net.acquire(false).await.unwrap());
@@ -362,10 +313,7 @@ fn build_networking_is_refused_without_socket_destroy() {
         _ => panic!("a host that can destroy sockets keeps its build network"),
     }
     let refused = gate_on_socket_destroy(pool, false);
-    assert!(
-        refused.pool().is_none(),
-        "unsupported: no pool, so no proxies and no leases"
-    );
+    assert!(refused.pool().is_none(), "unsupported: no pool, so no proxies and no leases");
     match refused {
         BuildNetwork::Refused(reason) => {
             assert_eq!(reason, NO_SOCKET_DESTROY);

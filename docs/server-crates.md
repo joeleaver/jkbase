@@ -12,13 +12,16 @@ them together at boot.
 |---|---|---|
 | `jkbase-server` | boot, the VMs of projects and databases, deploys, metering, shutdown | all below |
 | `jkbase-offsite` | off-host backups, the four `restore-*` commands, the local store of database backups | `storage`, `mail-disk` |
+| `jkbase-build` | builds: one ephemeral VM per target, its caches, and what a build may use of the host | `egress`, `layer-plan` |
+| `jkbase-egress` | a build VM's way out: the default-deny proxies, the package mirror and its CA (P0-1) | leaves |
+| `jkbase-layer-plan` | which images a VM boots, and the metadata image that says so | leaves |
 | `jkbase-storage` | the object-store service, the slow tier's remote side, the ledger of files sent off-host | leaves |
 | `jkbase-mail-disk` | whose a mail disk is, and how its restore stands (P0-MBX-HOST, P0-MBX-RESTORE) | leaves |
 | `jkbase-supervise` | background loops that are restarted when they die | nothing |
 | `jkbase-secret-file` | reading secrets and key pairs from root-only files | nothing |
 | `jkbase-test-log` | for tests only: what was logged, caught | nothing |
 
-To come: the build orchestrator, then the mail VMs (`mail_vm`).
+To come: the mail VMs (`mail_vm`).
 
 **What cuts the cycles:**
 
@@ -35,4 +38,5 @@ To come: the build orchestrator, then the mail VMs (`mail_vm`).
 - No crate for leftovers ("common", "util"). A crate has one subject, which its first line says.
 - `pub` only for what another crate uses; everything else stays `pub(crate)` or less.
 - Test rigs that another crate's tests need are behind the feature `test-support`, which only
-  `[dev-dependencies]` turn on. On-box tests that need the server's VMs stay in `jkbase-server`.
+  `[dev-dependencies]` turn on. On-box tests that need the server's VMs stay in `jkbase-server`; the builds' own are in
+  `jkbase-build`, and `tools/dev test` runs both.
