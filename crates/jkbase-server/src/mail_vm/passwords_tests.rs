@@ -284,7 +284,7 @@ async fn suspended_while_it_is_made_nobody_gets_it() {
         match r.make_over(&connect).await {
             Err(e) => assert_eq!(told(&e), "Suspended", "{at}"),
             Ok(_) => {
-                assert!(at > 2, "never suspended meanwhile");
+                assert!(at > MAKES, "never suspended meanwhile");
                 break;
             }
         }
