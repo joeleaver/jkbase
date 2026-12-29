@@ -373,3 +373,20 @@ fn a_lowered_threads_download_is_not_written_in_the_idle_class() {
     };
     std::thread::spawn(lane).join().unwrap();
 }
+
+/// Followed, some other page's 200 would be read as a copy deleted or a lock set.
+#[tokio::test]
+async fn a_redirect_is_no_success() {
+    for status in ["301 Moved", "303 See Other", "307 Temporary Redirect"] {
+        let to = provider(vec![sized("200 OK", &[], b""), sized("200 OK", &[], b"")]).await;
+        let location = format!("location: {to}/elsewhere");
+        let away = || sized(status, &[&location], b"");
+        let c = client(provider(vec![away(), away()]).await);
+        assert!(c.delete_version("k", "v1").await.is_err(), "{status}");
+        let until = 2_000_000_000;
+        assert!(
+            c.extend_retention("k", "v1", until).await.is_err(),
+            "{status}"
+        );
+    }
+}

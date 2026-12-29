@@ -31,6 +31,40 @@
 
 use super::*;
 use jkbase_common::config::AccessMap;
+use sha2::{Digest, Sha256};
+
+/// Changes with whatever may change a project's access map in force: an activation, even one that
+/// brings the same map back, a staged map, a version, a new incarnation. Two equal ones are of the
+/// same map.
+pub type AccessStamp = [u8; 32];
+
+/// A project's access map in force, and what tells whether it still is.
+pub struct ProjectAccess {
+    pub map: AccessMap,
+    pub stamp: AccessStamp,
+}
+
+/// All the map in force depends on, read in one transaction: a version read apart from the row
+/// could pair it with another's map.
+struct Stored {
+    project: Project,
+    activation: Option<String>,
+    row: Option<Vec<u8>>,
+}
+
+impl Stored {
+    fn stamp(&self) -> Result<AccessStamp> {
+        let of = (
+            &self.project.generation,
+            self.project.current_version,
+            &self.activation,
+            self.row.is_some(),
+        );
+        let mut hash = Sha256::new_with_prefix(serde_json::to_vec(&of)?);
+        hash.update(self.row.as_deref().unwrap_or_default());
+        Ok(hash.finalize().into())
+    }
+}
 
 /// Unknown fields refuse the row: what a newer server added may be a restriction.
 #[derive(Debug, Serialize, Deserialize)]
@@ -125,20 +159,45 @@ impl Store {
     /// The project's access map in force; all private when it has none or is gone. **On an error
     /// serve nothing**: a row that can't be read says nothing about who may read what.
     pub fn project_access_map(&self, project_id: &str) -> Result<AccessMap> {
-        // One transaction: a version read apart from the row could pair it with another's map.
-        let txn = self.db.begin_read()?;
-        let project: Project = match txn.open_table(PROJECTS)?.get(project_id)? {
-            Some(v) => serde_json::from_slice(v.value())?,
-            None => return Ok(AccessMap::default()),
+        let access = self.project_access(project_id)?;
+        Ok(access.map(|a| a.map).unwrap_or_default())
+    }
+
+    /// [`project_access_map`](Self::project_access_map) with its stamp; `None` when there is no
+    /// such project.
+    pub fn project_access(&self, project_id: &str) -> Result<Option<ProjectAccess>> {
+        let Some(stored) = self.stored_access(project_id)? else {
+            return Ok(None);
         };
-        match txn.open_table(ACCESS_MAPS)?.get(project_id)? {
-            Some(v) => {
-                let activation = served_deployments::id_in(&txn, project_id)?;
-                let row = AccessRow::decode(v.value(), project_id)?;
-                Ok(row.in_force(&project, activation.as_deref()))
-            }
-            None => Ok(AccessMap::default()),
-        }
+        let stamp = stored.stamp()?;
+        let map = match stored.row {
+            Some(row) => AccessRow::decode(&row, project_id)?
+                .in_force(&stored.project, stored.activation.as_deref()),
+            None => AccessMap::default(),
+        };
+        Ok(Some(ProjectAccess { map, stamp }))
+    }
+
+    /// The stamp alone: the map, which can be large, is not decoded.
+    pub fn project_access_stamp(&self, project_id: &str) -> Result<Option<AccessStamp>> {
+        (self.stored_access(project_id)?)
+            .map(|stored| stored.stamp())
+            .transpose()
+    }
+
+    fn stored_access(&self, project_id: &str) -> Result<Option<Stored>> {
+        let txn = self.db.begin_read()?;
+        let project = match txn.open_table(PROJECTS)?.get(project_id)? {
+            Some(v) => serde_json::from_slice(v.value())?,
+            None => return Ok(None),
+        };
+        let maps = txn.open_table(ACCESS_MAPS)?;
+        let row = maps.get(project_id)?.map(|v| v.value().to_vec());
+        Ok(Some(Stored {
+            project,
+            activation: served_deployments::id_in(&txn, project_id)?,
+            row,
+        }))
     }
 
     /// Before a deploy moves `live` to `version`: stage that version's `map`, which narrows the one

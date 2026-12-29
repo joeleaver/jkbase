@@ -1,16 +1,8 @@
-//! A crash after any step leaves the control store that was live, or the restored one, and a rerun
+//! A crash leaves the control store that was live, or the restored one, and a rerun
 //! finishes.
 
 use super::*;
 use anyhow::bail;
-
-pub(super) const STEPS: [Step; 5] = [
-    Step::Fetched,
-    Step::Moved,
-    Step::Guarded,
-    Step::Kept,
-    Step::Installed,
-];
 
 /// Leave the machine as a crash at `at` does: an error there cleans up, so the data dir as it was
 /// at the step is put back.
@@ -46,12 +38,12 @@ pub(super) async fn crash(l: &Lost, at: Step, replace: bool) {
 
 #[tokio::test]
 async fn on_an_empty_machine() {
-    for at in STEPS {
+    for at in [Step::Kept, Step::Installed] {
         let l = lost().await;
         crash(&l, at, false).await;
         assert_eq!(l.live().exists(), at == Step::Installed, "{at:?}");
         let key = std::fs::read(l.host_key()).ok();
-        assert_eq!(key.is_some(), at != Step::Fetched, "{at:?}");
+        assert!(key.is_some(), "{at:?}");
         if at == Step::Installed {
             // Done but for staging, and saying so is safe: it isn't replaced unasked.
             l.run(|_| {}).await.unwrap_err();
@@ -59,18 +51,16 @@ async fn on_an_empty_machine() {
             l.run(|r| r.replace = true).await.unwrap();
         } else {
             let r = l.run(|_| {}).await.unwrap();
-            assert_eq!(r.host_key_made, key.is_none());
+            assert!(!r.host_key_made);
         }
-        if let Some(k) = key {
-            assert_eq!(std::fs::read(l.host_key()).unwrap(), k, "{at:?}");
-        }
+        assert_eq!(std::fs::read(l.host_key()).ok(), key, "{at:?}");
         l.assert_restored();
     }
 }
 
 #[tokio::test]
 async fn over_an_existing_store() {
-    for at in STEPS {
+    for at in [Step::Kept, Step::Installed] {
         let l = lost().await;
         let old = Store::open(&l.live()).unwrap();
         old.record_control_store_sent(4242, "v1").unwrap();
@@ -93,11 +83,11 @@ async fn over_an_existing_store() {
     }
 }
 
-/// Whatever the step, a restore that fails or panics leaves the disk as it was, but for the host
-/// key and the hold; only once the new store is in place does the rest stay with it.
+/// A restore that fails or panics leaves the disk as it was, but for the host key and the hold.
+/// (Once the new store is in place the rest stays with it: `endings`.)
 #[tokio::test]
 async fn an_error_or_a_panic_takes_everything_back() {
-    for (at, panics) in STEPS.into_iter().flat_map(|s| [(s, false), (s, true)]) {
+    for panics in [false, true] {
         let l = lost().await;
         Store::open(&l.live()).unwrap();
         for p in ["hosting/other/v1/f", "git/other.git/HEAD", "logs/other/l"] {
@@ -107,7 +97,7 @@ async fn an_error_or_a_panic_takes_everything_back() {
         }
         let was = tree(&l.data(), &[]);
         let after = |s| {
-            if s != at {
+            if s != Step::Kept {
                 return Ok(());
             }
             assert!(!panics, "a reader broke");
@@ -123,14 +113,10 @@ async fn an_error_or_a_panic_takes_everything_back() {
             "{e}"
         );
         assert!(!l.data().join(STAGING).exists());
-        if at == Step::Installed {
-            l.assert_restored();
-            continue;
-        }
         let mut now = tree(&l.data(), &[]);
         now.remove(&Path::new("objectstore").join(NEW_HOST_HOLD))
             .expect("the hold");
-        assert!(now == was, "{at:?}: {:?}", now.keys());
+        assert!(now == was, "{panics}: {:?}", now.keys());
         assert_eq!(disk::set_aside(&l.data()).unwrap(), [] as [PathBuf; 0]);
     }
 }

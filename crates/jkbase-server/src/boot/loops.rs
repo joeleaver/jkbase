@@ -6,6 +6,7 @@ use crate::cli::Args;
 use crate::db_backup_check;
 use crate::db_backup_loop::{db_backup_nightly_loop, db_backup_retry_loop};
 use crate::db_ops::DbBackupCtx;
+use crate::files_limits;
 use crate::idle::idle_detection_loop;
 use crate::keep_warm::held_awake;
 use crate::log_shipper::log_shipper_loop;
@@ -15,6 +16,7 @@ use jkbase_control::api::{AppState, retry_pending_project_deletes};
 use jkbase_proxy::ActivityTracker;
 use jkbase_proxy::db_relay::DbRelayRegistry;
 use jkbase_proxy::edge::StaticEdge;
+use jkbase_proxy::files::FilesAddress;
 use jkbase_proxy::l4_plane::L4Plane;
 use jkbase_proxy::mail_ports::sessions::MailSessions;
 use std::sync::Arc;
@@ -35,7 +37,14 @@ pub(crate) fn spawn_loops(
     db_backup_ctx: &DbBackupCtx,
     live: Connections,
     static_edge: Option<StaticEdge>,
+    files_address: Option<FilesAddress>,
 ) {
+    // What the operator set for single projects at the files address, told again every few
+    // seconds.
+    if let Some(files) = files_address.clone() {
+        tokio::spawn(files_limits::run(db_backup_ctx.store.clone(), files));
+    }
+
     // Spawn log shipper loop (pulls guest logs into the persistent store)
     tokio::spawn(log_shipper_loop(
         planes.platform.clone(),
@@ -88,7 +97,7 @@ pub(crate) fn spawn_loops(
     ));
 
     // Spawn the metering + quota-enforcement loop. Samples per-project CPU,
-    // bandwidth (the TAPs, plus what the static edge served), and storage into hourly rollup
+    // bandwidth (the TAPs, plus what the proxy served itself), and storage into hourly rollup
     // buckets and hibernates + blocks projects that exceed their monthly bandwidth cap.
     tokio::spawn(metering_loop(
         planes.platform.clone(),
@@ -97,6 +106,7 @@ pub(crate) fn spawn_loops(
         Some(live.db_relays),
         Some(live.l4_plane),
         static_edge,
+        files_address,
         live.mail,
     ));
 }

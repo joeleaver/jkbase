@@ -1,0 +1,11 @@
+# CI's test runs (`--profile ci`, docs/ci-tiers.md).
+[profile.ci]
+fail-fast = false
+retries = 0 # a flaky test gets its cause fixed
+slow-timeout = "60s" # reported, never killed
+status-level = "slow"
+final-status-level = "slow"
+failure-output = "immediate-final"
+
+[profile.ci.junit]
+path = "junit.xml"

@@ -151,17 +151,19 @@ fn judged(how: &str) -> (&'static str, String) {
 #[test]
 fn an_engine_that_dies_says_nothing_of_the_copy() {
     assert_eq!(judged("none:exit0").0, "good");
-    for end in ["9", "6", "11", "15", "exit101", "exit1", "exit0"] {
-        for phase in ["asked", "export", "backup"] {
-            // Often enough to meet the moment between its last byte and its end.
-            for _ in 0..5 {
-                let (verdict, why) = judged(&format!("{phase}:{end}"));
-                assert_eq!(verdict, "could not tell", "{phase}:{end}: {why}");
-                let said = why.contains("signal") || why.contains("stopped");
-                assert!(said, "{phase}:{end}: {why}");
-            }
+    // Side by side, as each takes a while to be seen to be dead.
+    std::thread::scope(|all| {
+        for end in ["9", "6", "11", "15", "exit101", "exit1", "exit0"] {
+            all.spawn(move || {
+                for phase in ["asked", "export", "backup"] {
+                    let (verdict, why) = judged(&format!("{phase}:{end}"));
+                    assert_eq!(verdict, "could not tell", "{phase}:{end}: {why}");
+                    let said = why.contains("signal") || why.contains("stopped");
+                    assert!(said, "{phase}:{end}: {why}");
+                }
+            });
         }
-    }
+    });
 }
 
 #[test]

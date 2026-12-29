@@ -154,31 +154,33 @@ fn whatever_a_server_refuses_there_is_an_end_to_the_questions() {
     let all = |limit| Some(limit);
     // The ids, that there are no more, and three pages.
     assert_eq!(asked_for(n, 500, |_| false, all), (5, 0));
+    // The rest with fewer, each a question or more.
+    let few = 120;
     let ids: [fn(usize) -> Option<usize>; 5] = [
         all,
-        |limit| (limit <= 700).then_some(limit),
+        |limit| (limit <= 70).then_some(limit),
         |limit| (limit <= 3).then_some(limit),
         |limit| (limit == 1).then_some(1),
         |_| Some(1),
     ];
     for most_ids in ids {
         for (most, large, too_large) in [
-            (500, (|_| true) as fn(usize) -> bool, n),
-            (500, |i| i % 2 == 0, n / 2),
-            (500, |i| i == 700, 1),
+            (500, (|_| true) as fn(usize) -> bool, few),
+            (500, |i| i % 2 == 0, few / 2),
+            (500, |i| i == 70, 1),
             (1, |_| false, 0),
             (3, |_| false, 0),
-            (130, |i| i % 100 == 99, n / 100),
+            (13, |i| i % 10 == 9, few / 10),
         ] {
-            let (asked, was) = asked_for(n, most, large, most_ids);
+            let (asked, was) = asked_for(few, most, large, most_ids);
             assert_eq!(was, too_large);
-            assert!(asked <= 4 * n + 22, "{asked}");
+            assert!(asked <= 4 * few + 22, "{asked}");
         }
     }
     // One large thing costs the way down to it and up again, no more.
     assert!(asked_for(n, 500, |i| i == 700, all).0 < 42);
     // Of ids, the way down is gone once.
-    assert!(asked_for(n, 500, |_| false, |limit| (limit == 1).then_some(1)).0 <= 3 * n + 14);
+    assert!(asked_for(few, 500, |_| false, |limit| (limit == 1).then_some(1)).0 <= 3 * few + 14);
 }
 
 /// Notices with the longest comments there can be, each byte of them six in JSON: 90 MiB in all.

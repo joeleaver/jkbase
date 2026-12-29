@@ -1,0 +1,45 @@
+name: Rust build setup
+description: The pinned toolchain and a build cache, for a job that compiles.
+inputs:
+  cache:
+    description: >-
+      Name of a cache that also keeps the workspace's own crates, saved by the caller (action
+      `rust-save`). Without it: dependencies only.
+    default: ""
+runs:
+  using: composite
+  steps:
+    # The runner image has the C compiler, pkg-config and OpenSSL. The channel of rust-toolchain.toml
+    # without its cross targets: nothing here builds for them.
+    - name: Toolchain
+      id: toolchain
+      shell: bash
+      run: |
+        channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+        [ -n "$channel" ] || { echo "::error::no channel in rust-toolchain.toml"; exit 1; }
+        rustup toolchain install "$channel" --profile minimal --component clippy --no-self-update
+        echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
+    # Only develop saves caches: a PR reads develop's, and those of many PRs would push it out of the
+    # repository's 10 GB.
+    - uses: Swatinem/rust-cache@v2
+      if: inputs.cache == ''
+      with:
+        save-if: ${{ github.ref == 'refs/heads/develop' }}
+    # develop takes up only a build of the same dependencies, features and settings. Old ones would pile up,
+    # and one made with a feature since switched off would pass for new when it is switched on again.
+    - uses: actions/cache/restore@v5
+      if: inputs.cache != ''
+      with:
+        path: |
+          target
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: ${{ inputs.cache }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'sdk/rust/Cargo.toml', 'rust-toolchain.toml', '.github/workflows/ci.yml') }}-${{ github.sha }}
+        restore-keys: |
+          ${{ inputs.cache }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'sdk/rust/Cargo.toml', 'rust-toolchain.toml', '.github/workflows/ci.yml') }}-
+          ${{ github.event_name == 'pull_request' && format('{0}-', inputs.cache) || '' }}
+    - name: Unchanged files keep their age
+      if: inputs.cache != ''
+      shell: bash
+      run: python3 tools/ci/mtimes.py restore

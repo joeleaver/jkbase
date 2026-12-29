@@ -27,7 +27,8 @@ mod disk_round;
 #[cfg(test)]
 mod disk_stand_in;
 mod files_copy;
-pub(crate) mod files_ledger;
+#[cfg(test)]
+mod files_ledger_tests;
 mod files_resolve;
 mod files_round;
 pub(crate) mod files_send;
@@ -57,6 +58,7 @@ use anyhow::{Context, Result};
 use jkbase_control::api::BackupBoard;
 use jkbase_control::store::Store;
 use jkbase_pace::priority;
+use jkbase_storage::files_ledger;
 use keys::BackupKeys;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};

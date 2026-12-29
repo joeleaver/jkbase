@@ -108,8 +108,12 @@ impl Body for FileBody {
 
 /// What a response holds until it is sent: its body and each chunk has a share, as the server
 /// drops a body once it has the last chunk, long before a slow visitor has taken that.
+///
+/// Dropped in this order. Whoever takes the permit's place away cuts the visitor's connection
+/// ([`super::visitor::Visitor::cut`]), and the end of `_sending` takes a cut back that came too
+/// late. With the permit still there after that, a cut would stay and hit the next answer.
 struct Hold {
-    _permit: BodyPermit,
+    _permit: Box<dyn Send + Sync>,
     _sending: Option<Sending>,
 }
 
@@ -188,7 +192,7 @@ pub(crate) fn metered(
     permit: BodyPermit,
     sending: Option<Sending>,
 ) -> ProxyBody {
-    let inner: ProxyBody = match body {
+    let inner = match body {
         AnswerBody::Empty => crate::body::full_body(Bytes::new()),
         AnswerBody::Text(t) => crate::body::full_body(t),
         AnswerBody::File { file, start, len } => FileBody {
@@ -203,12 +207,23 @@ pub(crate) fn metered(
         }
         .boxed(),
     };
+    counted(inner, edge.meter.clone(), project_id, permit, sending)
+}
+
+/// `inner`, counted into `meter` and holding `permit` and the visitor's pace, whoever made it.
+pub(crate) fn counted(
+    inner: ProxyBody,
+    meter: EdgeMeter,
+    project_id: &Arc<str>,
+    permit: impl Send + Sync + 'static,
+    sending: Option<Sending>,
+) -> ProxyBody {
     MeteredBody {
         inner,
-        meter: edge.meter.clone(),
+        meter,
         project_id: project_id.clone(),
         hold: Arc::new(Hold {
-            _permit: permit,
+            _permit: Box::new(permit),
             _sending: sending,
         }),
         unsent: None,

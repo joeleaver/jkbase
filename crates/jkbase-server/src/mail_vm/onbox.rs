@@ -6,7 +6,7 @@
 //! end, also after a failure. After a SIGKILL of the test itself: the same command with
 //! `JKB_ONBOX_CLEAN=1`, which works only on a directory a run of this test made.
 //!
-//! In: root, /dev/kvm, bash, iproute2, iptables, ebtables, e2fsprogs, util-linux, and
+//! In: root, /dev/kvm, bash, curl, iproute2, iptables, ebtables, e2fsprogs, util-linux, and
 //! - `JKB_FC`: Firecracker 1.15.1, with `jailer-v1.15.1-x86_64` beside it (tools/fetch-firecracker.sh)
 //! - `JKB_KERNEL`: the guest kernel; `JKB_ROOTFS`: the rootfs with the agent of THIS commit
 //! - `JKB_BASELAYERS`: a layer store with the mail layer (docs/mail-layer.md, "Bake")
@@ -32,7 +32,9 @@
 //! `upgrade.rs` a third: the mail server's upgrades, forward and back; `letters.rs` letters on their way
 //! meanwhile; `guesses.rs` wrong passwords at the ports; `export.rs` a mailbox read into a bucket,
 //! `export_cut.rs` what cuts that short; `memory.rs` letters full of new words, which the search
-//! index takes in steps; `rehearsal.rs` the nightly copy of the disk, its check, its loss and the way back.
+//! index takes in steps; `uploads.rs` large letters at once, a full disk and a VM that dies; `off.rs`
+//! mailboxes switched off and on again; `first.rs` the first mailbox of a platform; `rehearsal.rs` the
+//! nightly copy of the disk, its check, its loss and the way back.
 //!
 //! Not covered: a client on another machine, space that comes back by
 //! Stalwart's own hourly cleanup, a power cut, a Firecracker upgrade.
@@ -56,13 +58,16 @@ mod edge;
 mod escaped;
 mod export;
 mod export_cut;
+mod first;
 mod guesses;
 mod letters;
 mod memory;
+mod off;
 mod ports;
 mod probe;
 mod rehearsal;
 mod upgrade;
+mod uploads;
 pub(crate) mod world;
 
 use client::Mail;
@@ -121,6 +126,9 @@ async fn server() {
         .await
         .unwrap();
     crate::disk_recovery::settle(&plat).await;
+    // The website of `off.rs` runs in a VM of its own.
+    let (routing, domains) = (&keeper.routing, &keeper.domains);
+    crate::adoption::adopt_or_reap_runtime_vms(&plat, routing, domains).await;
     super::adopt::adopt_or_reap(&plat, &keeper.routing, &keeper.domains).await;
     let mut backups = rehearsal::server::Backups::start(&keeper, &store, &data).await;
     tokio::spawn(super::fence_loop::run(plat.clone()));
@@ -145,13 +153,16 @@ async fn server() {
                     Some(slot) => super::may_snapshot(ID, &slot.ip).await,
                     None => false,
                 };
+                let to_it = |to: &&String| slot.as_ref().is_some_and(|s| to.starts_with(&s.ip));
+                let routes = keeper.routing.read().await.values().filter(to_it).count();
                 json!({
                     "ready": ready, "asleep": store.get_snapshot_meta(ID).unwrap().is_some(),
                     "plane": plane().map(|p| p.state), "failure": plane().and_then(|p| p.failure),
                     "upgrade": plane().and_then(|p| p.upgrade),
-                    "vm": format!("{running:?}"), "ip": slot.map(|s| s.ip),
+                    "vm": format!("{running:?}"), "ip": slot.as_ref().map(|s| &s.ip),
                     "left": store.mail_vms_to_remove().unwrap().len(),
-                    "routes": keeper.routing.read().await.len(),
+                    "routes": routes,
+                    "reserved": plane().map(|p| p.reserved_mem_mib),
                 })
             }
             // Of the record alone: `state` asks the VM too, and waits for one that is stopped.
@@ -227,11 +238,24 @@ async fn server() {
                 store.delete_mailbox_plane("shop", 9).unwrap();
                 Value::Null
             }
+            "off" => {
+                let off = store.disable_mailboxes("shop", "t1", 9).unwrap();
+                let off = matches!(off, jkbase_control::store::PlaneDisable::Disabled(_));
+                json!((!off).then_some("not switched off"))
+            }
+            "on again" => {
+                let room = u64::from(jkbase_common::mailbox::MAIL_VM_SHARE_MIB);
+                let on = store.enable_mailboxes("shop", "t1", room, 9).unwrap();
+                let on = matches!(on, jkbase_control::store::PlaneEnable::Enabled(_));
+                json!((!on).then_some("not enabled"))
+            }
+            "site's address" => json!(store.get_vm_allocation("shop").unwrap().map(|s| s.ip)),
             "edge on" => {
                 let (store, accounts) = (store.clone(), accounts.reconciler().clone());
                 edge = Some(edge::Edge::new(&keeper, store, &data, accounts).await);
                 Value::Null
             }
+            "first on" => json!(first::serve(&keeper, &accounts, &store, &data).await),
             "exports on" => {
                 let accounts = accounts.reconciler().clone();
                 exports = Some(export::Exports::new(store.clone(), &data, accounts).await);
@@ -242,6 +266,7 @@ async fn server() {
                 Value::Null
             }
             other => match (other.split_once(' '), &mut edge) {
+                (Some(("site", text)), _) => off::deploys_site(&keeper, &data, text).await,
                 (Some(("backup", what)), _) => backups.as_mut().unwrap().does(what).await,
                 (Some(("export", what)), _) => exports.as_ref().unwrap().does(what).await,
                 (Some(("edge", what)), Some(edge)) => edge.does(what).await,
@@ -567,6 +592,8 @@ fn a_mail_vms_whole_life() {
         server = Server::start(source);
         server.until("a plane to wake", |s| s["plane"] == "on");
         server.does("wake");
+        // From cold, if there was no snapshot to go on from: awake before its mail server is.
+        server.on("woken after a hibernate cut short", None);
         kept("a hibernate cut short");
         assert_eq!(world.loops(&disk), 1);
     }

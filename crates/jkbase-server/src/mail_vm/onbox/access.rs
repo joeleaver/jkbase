@@ -61,6 +61,10 @@ impl Accounts {
         &self.running.as_ref().expect("accounts on").0
     }
 
+    pub(super) fn planes(&self) -> &Planes {
+        &self.planes
+    }
+
     pub(super) async fn does(&mut self, command: &str) -> Value {
         let now = jkbase_control::auth::timestamp();
         match command.split_once(' ').expect(command) {
@@ -71,7 +75,13 @@ impl Accounts {
                 Value::Null
             }
             ("accounts", "off") => {
-                self.running.take().expect("accounts on").1.abort();
+                let (r, running) = self.running.take().expect("accounts on");
+                running.abort();
+                let _ = running.await;
+                // A round that is under way goes on by itself, and has the plane's turn.
+                if let Some(plane) = self.store.mailbox_plane("shop").unwrap() {
+                    drop(r.turns.of(&plane.mbx_id).lock().await);
+                }
                 Value::Null
             }
             ("mailbox", address) => {

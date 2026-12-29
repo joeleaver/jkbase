@@ -12,6 +12,8 @@ mod build_mem_budget;
 mod build_orchestrator;
 mod build_reaper;
 mod build_sizing;
+#[cfg(test)]
+mod cache_shed_tests;
 mod cli;
 mod data_disk;
 mod db_admin;
@@ -41,13 +43,13 @@ mod dns_forwarder;
 mod egress;
 mod egress_peers;
 mod fair_admission;
+mod files_limits;
 mod ha_lease;
 mod ha_placement;
 mod handoff;
 mod hibernate;
 mod idle;
 mod keep_warm;
-mod key_pair_file;
 mod l4_ports;
 mod l4_runtime;
 mod layer_plan;
@@ -66,7 +68,6 @@ mod mail_vm;
 mod metering;
 mod metering_loop;
 mod mirror;
-mod objectstore_service;
 mod offsite;
 mod orphan_allocs;
 mod platform;
@@ -74,12 +75,10 @@ mod project_facts;
 mod rootfs_cas;
 mod routes;
 mod scheduler;
-mod secret_file;
 mod self_fence;
 mod shutdown;
 mod sleeps;
 mod slot_release;
-mod slow_remote;
 mod snapshot_single_use;
 mod socket_activation;
 mod sparse;
@@ -116,6 +115,8 @@ use jkbase_control::api;
 use jkbase_control::logstore::LogStore;
 use jkbase_control::store::Store;
 use jkbase_proxy::{self, ActivityTracker, DomainMap, new_domain_map, new_routing_table};
+use jkbase_secret_file::{self as secret_file, key_pair as key_pair_file};
+use jkbase_storage::{objectstore_service, slow_remote};
 use jkbase_substrate::{DataDiskProvider, FlockLease, Lease};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -371,7 +372,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
         shipper: log_shipper.clone(),
     };
     boot::control::wire_lifecycle_callbacks(&mut state, &planes);
-    state.served_deployments = served_deployments;
+    state.served_deployments = served_deployments.clone();
     state.static_edge = edge_switch;
     let mail_boot = boot::mail::prepare(&args)?;
     state.mail = mail_boot.settings.clone();
@@ -445,6 +446,14 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
     );
     // Mail programs are told the servers' names only where those answer.
     proxy_config.mail_setup = proxy_config.mail_dav.is_some() && state.mailboxes;
+    let files_address = boot::proxy::files_address(
+        &args,
+        &store,
+        &objectstore_svc,
+        &served_deployments,
+        cert_manager.as_ref(),
+    );
+    proxy_config.files = files_address.clone();
     proxy_config.vm_ends = vm_ends;
     let proxy_port = proxy_config.http_port;
     let proxy_routes = routing_table.clone();
@@ -559,6 +568,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
             mail: mailbox_ports.sessions.clone(),
         },
         static_edge,
+        files_address,
     );
 
     boot::egress_proxies::spawn_egress_proxies(&args, &data_dir, public_any_proxy, build_peers);

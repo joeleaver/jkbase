@@ -378,8 +378,8 @@ The disk of every mail VM ([managed-mailboxes-design.md](managed-mailboxes-desig
 | The file beside the disk is missing or damaged, or names other mailboxes | A failure, tried again as below, and no copy: whose disk it is, or whether a restore is through, can't be told |
 | The VM sleeps | The sleeping disk is copied, without waking it. Unchanged since the last copy: a new record of the same file, nothing uploaded. After a restart of the server each disk is copied whole once |
 | The VM hangs | Copied all the same, if it hung before: it is asked for a minute and a half at most to tell that from a slow disk. **Not if it is silent and may be short of CPU:** then it can't be told, and that try has no copy. It is a failure like any other, tried again as below, and reported from the second in a row on. If it was well and hangs since the move, the copy is void, and it isn't moved again until it boots anew: until then its disk is looked at every 15 minutes, which is no failure. If the VM can't be moved to the copy's device, that is a failure: tried again after 5 minutes, then twice as long each time, up to 12 hours |
-| Mailboxes are off, or the approval is revoked | The disk stays, so its copies go on as for a sleeping VM. **Not if it was put back from a copy and isn't through:** nothing carries on a restore while mailboxes are off or revoked, so it stays `on-hold`, and is late after two days, until they are on again. The last good copy is kept |
-| The project's mailboxes, or the project, are deleted | The item is retired in the same transaction. A copy under way ends and isn't recorded. The keeper deletes the copies about 30 days later |
+| Mailboxes are switched off, or the approval is revoked | The disk stays, so its copies go on as for a sleeping VM. **Not if it was put back from a copy and isn't through:** nothing carries on a restore while mailboxes are off or revoked, so it stays `on-hold`, and is late after two days, until they are on again. The last good copy is kept |
+| The project's mailboxes are deleted by themselves, or with the project | The item is retired in the same transaction. A copy under way ends and isn't recorded. The keeper deletes the copies about 30 days later |
 | Mailboxes are made anew | Another `mbx_id`, so another item, without the old one's copies |
 | A server from before this deletes or remakes the mailboxes | It leaves the item. The next server that knows of them retires every item whose plane is gone or another, as it opens the store |
 | The row of its item, of a copy or of an upload can't be read | That disk isn't copied, all others are ([What can't be read](#what-cant-be-read)). The owner's page says `unreadable` of the mailboxes alone |
@@ -499,7 +499,7 @@ A project that didn't opt in gets an empty disk and is listed.
 ## What the first version needs now
 
 **Nothing in the format.** `ItemKind::Disk` exists, `CopyRecord::validate` accepts a disk as exactly one `Main` file, uploads above the single-file limit go in parts, and the keeper's report names records, not kinds. An 8 GB image fits all of it. The keeper holds
-to two rules that this rests on (tests: `crates/jkbase-keeper/src/sim/disks.rs`):
+to two rules that this rests on (tests: `crates/jkbase-keeper/src/run_tests.rs`):
 
 1. **A disk copy it can't check is `CouldNotTell`**, not good and not bad.
 2. **A record it can't read or doesn't understand stops all deletion.** Otherwise a later record format, met by an older keeper, would leave its files looking unnamed, and they would be deleted once their locks ran out.

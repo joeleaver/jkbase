@@ -21,6 +21,7 @@ mod mailbox_access;
 mod mailbox_disks;
 mod mailbox_export;
 mod mailbox_held;
+mod mailbox_off;
 mod mailbox_restored;
 mod mailbox_upgrade;
 mod project;
@@ -210,6 +211,14 @@ pub enum Command {
         /// fetched from the provider (platform operator only).
         #[arg(long)]
         set_slow_read_gib_per_month: Option<f64>,
+        /// Set this project's requests a second at the public files address (1..=50000, default
+        /// 500, and ten times as many at once; platform operator only). `0` returns the default.
+        #[arg(long)]
+        set_files_requests_per_sec: Option<u32>,
+        /// Set this project's downloads at once at the public files address (1..=8192, default
+        /// 1024; platform operator only). `0` returns the default.
+        #[arg(long)]
+        set_files_downloads: Option<u32>,
         /// Platform-operator admin token. With a valid token the server allows
         /// raising limits above the platform defaults (operator-only; ignored by a
         /// server started without --admin-token). Falls back to $JKBASE_ADMIN_TOKEN.
@@ -363,6 +372,8 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
             set_mail_received_per_day,
             set_slow_storage_gib,
             set_slow_read_gib_per_month,
+            set_files_requests_per_sec,
+            set_files_downloads,
             admin_token,
             api,
         } => {
@@ -378,6 +389,8 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
                 mail_received_per_day: set_mail_received_per_day,
                 slow_storage_gib: set_slow_storage_gib,
                 slow_read_gib_per_month: set_slow_read_gib_per_month,
+                files_requests_per_sec: set_files_requests_per_sec,
+                files_downloads: set_files_downloads,
             };
             quota::run_quota(project, set, admin_token, api).await
         }

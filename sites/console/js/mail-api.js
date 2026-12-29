@@ -207,6 +207,23 @@ export function enablePlane(projectId) {
   });
 }
 
+export function disablePlane(projectId) {
+  act("boxes", "disable", "POST", base(projectId) + "/plane/disable", null, function(p, mail) {
+    mail.notes.boxes = "Mailboxes are off. Nothing was deleted.";
+    mail.box = mail.secret = null;
+    loadPlane(projectId);
+  }, function() { loadPlane(projectId); });
+}
+
+export function deleteMail(projectId) {
+  act("boxes", "delete-mail", "DELETE", base(projectId) + "/plane", { confirm: projectId }, function(r, mail) {
+    delete mail.drafts.sure;
+    mail.notes.boxes = "The mailboxes and their mail are deleted.";
+    mail.box = mail.secret = mail.boxes = mail.client = null;
+    loadPlane(projectId);
+  }, function() { loadPlane(projectId); });
+}
+
 export function addDomain(projectId, domain) {
   act("domains", "add-domain", "POST", base(projectId) + "/domains", { domain: domain }, function(d, mail) {
     delete mail.drafts.domain;

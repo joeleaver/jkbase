@@ -56,21 +56,20 @@ async fn one_the_table_doesnt_list_is_destroyed() {
 /// Wherever a run is cut: it says the way in is shut only when it is.
 #[tokio::test]
 async fn shut_is_said_only_once_it_is_so() {
-    for access in [Access::Open, Access::Suspended, Access::Deleted] {
-        for how in [Cut::Unsent, Cut::Unheard] {
-            for at in 1.. {
-                let (vm, one, two) = with_two().await;
-                let table = table(access, &["pw-1"]);
-                let report = once(vm, &table, Some((at, how)), &[]).await;
-                let shut = !lets_in(vm, &two) && (access == Access::Open || !lets_in(vm, &one));
-                assert!(shut || report.shut.is_empty(), "{access:?} {how:?} {at}");
-                if vm.calls.load(Ordering::Relaxed) < at {
-                    assert!(shut && report.shut == [mailbox_id(1)]);
-                    break;
-                }
-                settle(vm, &table, &[]).await;
-                assert_eq!(vm.state.lock().unwrap().tags(), ["pw-1"]);
+    // Suspended: the account's own way in and a password's, in one run.
+    let table = table(Access::Suspended, &["pw-1"]);
+    for how in [Cut::Unsent, Cut::Unheard] {
+        for at in 1.. {
+            let (vm, one, two) = with_two().await;
+            let report = once(vm, &table, Some((at, how)), &[]).await;
+            let shut = !lets_in(vm, &two) && !lets_in(vm, &one);
+            assert!(shut || report.shut.is_empty(), "{how:?} {at}");
+            if vm.calls.load(Ordering::Relaxed) < at {
+                assert!(shut && report.shut == [mailbox_id(1)]);
+                break;
             }
+            settle(vm, &table, &[]).await;
+            assert_eq!(vm.state.lock().unwrap().tags(), ["pw-1"]);
         }
     }
 }

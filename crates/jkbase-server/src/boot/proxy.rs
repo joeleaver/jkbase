@@ -1,8 +1,10 @@
 //! The public proxy's configuration: its wake seams, the socket-activated listeners, the
-//! managed-DB reach-plane auth callback and the static edge.
+//! managed-DB reach-plane auth callback, the static edge and the public files address.
 
 use super::Planes;
 use crate::cli::{Args, StaticEdgeArg};
+use crate::files_limits;
+use crate::objectstore_service::ObjectStoreService;
 use crate::socket_activation;
 use crate::wake::{app_wake_callback, db_reach_wake_callback};
 use anyhow::Result;
@@ -11,6 +13,7 @@ use jkbase_common::static_edge_switch::StaticEdgeSwitch;
 use jkbase_control::store::Store;
 use jkbase_proxy::db_relay::DbRelayRegistry;
 use jkbase_proxy::edge::{EdgeConfig, EdgeMode, ReadLimitsConfig, StaticEdge};
+use jkbase_proxy::files::{FilesAddress, FilesConfig};
 use jkbase_proxy::tls::CertManager;
 use jkbase_proxy::{ActivityTracker, ProxyConfig};
 use std::path::Path;
@@ -56,7 +59,7 @@ pub(crate) fn static_edge(
     };
     match StaticEdge::new(config, served.clone()) {
         Ok(edge) => {
-            if let Err(e) = tell_over_quota(&edge, store) {
+            if let Err(e) = tell_over_quota(store, |id, over| edge.set_over_quota(id, over)) {
                 tracing::error!(error = %e, "static edge off: bandwidth blocks not readable");
                 return None;
             }
@@ -72,13 +75,49 @@ pub(crate) fn static_edge(
     }
 }
 
-/// Tell `edge` which projects are over their bandwidth cap, before it answers anything: the
+/// The public files address over the object stores of `files`, with its certificate, if
+/// `--files-address` is on. `None` also when it can't keep to its limits; its names are then
+/// nobody's.
+pub(crate) fn files_address(
+    args: &Args,
+    store: &Store,
+    files: &Arc<ObjectStoreService>,
+    served: &ServedDeployments,
+    certs: Option<&Arc<CertManager>>,
+) -> Option<FilesAddress> {
+    if !args.files_address {
+        return None;
+    }
+    let mut config = FilesConfig::new(&args.domain);
+    config.limits.project_read_bps = u64::from(args.files_read_mibps) * 1024 * 1024;
+    config.limits.project_read_iops = u64::from(args.files_read_iops);
+    let address = match FilesAddress::new(config, files.clone(), served.clone()) {
+        Ok(address) => address,
+        Err(e) => {
+            tracing::error!(error = %e, "files address off");
+            return None;
+        }
+    };
+    if let Err(e) = tell_over_quota(store, |id, over| address.set_over_quota(id, over)) {
+        tracing::error!(error = %e, "files address off: bandwidth blocks not readable");
+        return None;
+    }
+    // Unreadable: the defaults, until the next tick of `files_limits::run`.
+    files_limits::tell(store, &address);
+    if let Some(certs) = certs {
+        certs.enable_files_cert();
+    }
+    tracing::info!("files address on");
+    Some(address)
+}
+
+/// `tell` which projects are over their bandwidth cap, before anything is answered: the
 /// metering loop's first word on it comes a minute later. Not known counts as over.
-fn tell_over_quota(edge: &StaticEdge, store: &Store) -> Result<()> {
+fn tell_over_quota(store: &Store, tell: impl Fn(&str, bool)) -> Result<()> {
     let now = jkbase_control::auth::timestamp();
     for project in store.list_projects()? {
         let block = store.bandwidth_block(&project.id, now);
-        edge.set_over_quota(&project.id, !matches!(block, Ok(None)));
+        tell(&project.id, !matches!(block, Ok(None)));
     }
     Ok(())
 }
@@ -211,6 +250,7 @@ pub(crate) fn proxy_config(
         db_max_per_project: 64,
         static_edge,
         mail_setup: false,
+        files: None, // `files_address`
         vm_ends: Default::default(), // the platform's, set by `main`
         mail_dav: None, // `mailbox_ports::dav`
     })

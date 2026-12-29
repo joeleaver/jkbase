@@ -21,7 +21,7 @@ use super::choose::Typed;
 use super::cli::run_with;
 use super::place::{Placer, Step, backup_id};
 use crate::db_backup_store::BackupStore;
-use crate::slow_remote::tests::fake_s3::FakeS3;
+use crate::slow_remote::fake_s3::FakeS3;
 use jkbase_backup::Sender;
 use jkbase_control::store::{BackupCopy, BackupStatus, DbBackup, Store};
 use jkbase_s3::{S3Client, StorageClass};

@@ -3398,6 +3398,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "jkbase-secret-file"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "tempfile",
+ "zeroize",
+]
+
+[[package]]
 name = "jkbase-server"
 version = "0.1.0"
 dependencies = [
@@ -3431,7 +3441,10 @@ dependencies = [
  "jkbase-routing",
  "jkbase-s3",
  "jkbase-seal",
+ "jkbase-secret-file",
+ "jkbase-storage",
  "jkbase-substrate",
+ "jkbase-supervise",
  "jkbase-wsproxy",
  "jkbuild-types",
  "libc",
@@ -3467,6 +3480,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "jkbase-storage"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "bytes",
+ "chrono",
+ "futures-util",
+ "http-body-util",
+ "jkbase-common",
+ "jkbase-control",
+ "jkbase-objectstore",
+ "jkbase-pace",
+ "jkbase-proxy",
+ "jkbase-s3",
+ "jkbase-seal",
+ "jkbase-secret-file",
+ "jkbase-supervise",
+ "libc",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "toml 0.8.23",
+ "tower",
+ "tower-http",
+ "tracing",
+]
+
+[[package]]
 name = "jkbase-substrate"
 version = "0.1.0"
 dependencies = [
@@ -3483,6 +3529,15 @@ dependencies = [
  "tokio",
  "tokio-util",
  "trybuild",
+]
+
+[[package]]
+name = "jkbase-supervise"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]

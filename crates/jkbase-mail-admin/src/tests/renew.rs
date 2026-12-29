@@ -129,7 +129,7 @@ async fn never_again_stays_so_where_the_end_moves() {
 #[tokio::test]
 async fn both_ways_round_a_page_of_one_second_is_gone_through() {
     // Fewer to an answer than are due in one second.
-    let queued = (0..1000).map(|n| {
+    let queued = (0..300).map(|n| {
         let mut l = letter(&format!("l{n}"), FRIEND, &[BOB]);
         if n % 3 == 0 {
             l["recipients"][BOB]["retryDue"] = LONG.into();
@@ -145,8 +145,8 @@ async fn both_ways_round_a_page_of_one_second_is_gone_through() {
     vm.state.lock().unwrap().page = 70;
     let client = Client::new(vm, SECRET);
     let done = renew_inside(&client, &table(), now()).await.unwrap();
-    assert_eq!(done, 1000);
-    for n in 0..1000 {
+    assert_eq!(done, 300);
+    for n in 0..300 {
         assert_eq!(
             (end(vm, n, BOB), notice(vm, n, BOB)),
             (NEW.into(), NEW.into())

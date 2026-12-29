@@ -338,6 +338,10 @@ pub(super) fn clean(data: &Path) {
     if parent.exists() && std::fs::remove_dir(parent).is_err() {
         println!("cleaning: {} stays", parent.display());
     }
+    // The website's VM of `off.rs`.
+    for cgroup in ["jkbase-runtime/shop", "jkbase-runtime"] {
+        let _ = std::fs::remove_dir(Path::new("/sys/fs/cgroup").join(cgroup));
+    }
     let (_, loops) = output("losetup --list --noheadings --output NAME,BACK-FILE");
     let loops = loops.lines().filter_map(|line| {
         let (dev, file) = line.trim().split_once(char::is_whitespace)?;
