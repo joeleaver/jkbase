@@ -1,0 +1,23 @@
+name: Rust build setup
+description: System packages, the pinned toolchain and the dependency cache, for a job that compiles.
+inputs:
+  components:
+    description: extra toolchain components
+    default: ""
+  packages:
+    description: extra apt packages
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: System dependencies
+      shell: bash
+      run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libssl-dev ${{ inputs.packages }}
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: ${{ inputs.components }}
+    # Only develop saves: a PR reads develop's cache, and the caches of many PRs would push it out of
+    # the repository's 10 GB.
+    - uses: Swatinem/rust-cache@v2
+      with:
+        save-if: ${{ github.ref == 'refs/heads/develop' }}
