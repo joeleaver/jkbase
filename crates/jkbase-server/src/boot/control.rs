@@ -36,7 +36,7 @@ pub(crate) fn app_state(
     state.routing_table = Some(routing_table.clone());
     state.domain_map = Some(domain_map.clone());
     state.platform_domain = args.domain.clone();
-    state.admin_token = args.admin_token.clone();
+    state.admin_token = args.admin_token.as_ref().map(|t| t.expose().to_string());
     if let Some(cm) = cert_manager {
         // An explicit request (verify / re-verify) re-arms a backed-off or abandoned
         // wildcard; the reconcile loop honours the backoff.
