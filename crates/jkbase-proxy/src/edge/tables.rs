@@ -22,8 +22,8 @@ use tokio::time::Instant;
 const MAX_WEIGHT: usize = 64 * 1024 * 1024;
 /// What an entry weighs beside its files, so that small ones are bounded in number too.
 const ENTRY_WEIGHT: usize = 16 * 1024;
-/// What a table takes parsed, at most about, for each byte of its file: many tiny headers or
-/// sites are the worst.
+/// What a table takes parsed for each byte of its file, about: many tiny sites are the worst.
+/// (Tiny headers take more, but there are few of them: `MAX_TABLE_HEADERS`.)
 const PARSED: usize = 4;
 /// How long a refusal holds. The tables themselves won't change, but a read may have failed for
 /// a passing reason.

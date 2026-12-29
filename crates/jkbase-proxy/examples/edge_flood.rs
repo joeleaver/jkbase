@@ -188,6 +188,7 @@ async fn run(a: Args) {
             reads_per_project: usize::MAX >> 4,
             project_read_bps: 0,
             project_read_iops: 0,
+            ..ReadLimitsConfig::default()
         }
     };
     let edge = StaticEdge::new(

@@ -9,15 +9,16 @@
 //! - [`limits`], [`pool`] and [`read`] keep any one tenant to its share: body permits held
 //!   for each response's life, a per-project queue on the edge's own round-robin read pool, and
 //!   a per-project disk budget (the edge's `io.max`), charged by measuring every disk read in
-//!   one place, [`disk`], the only way to a tenant's bytes.
+//!   one place, [`disk`], the only way to a tenant's bytes. [`room`] bounds the memory its
+//!   chunks take, and [`visitor`] closes a connection that doesn't take what it asked for.
+//! - A project over its bandwidth cap gets nothing from the edge ([`StaticEdge::set_over_quota`]).
 //! - [`EdgeMode::Compare`] (the default) leaves every answer to the VM and compares a sample
 //!   off the response path ([`compare`]). [`EdgeMode::Serve`], globally or for listed
 //!   projects, sends the edge's answer itself and counts its bytes ([`meter`]).
 //!
-//! Only requests to a RUNNING VM take part: a hibernated project takes today's path (wake, or
-//! the over-quota 402), so the edge never wakes a VM and never answers for one the quota gate
-//! has stopped. Serving a hibernated static-only project without a wake comes with the
-//! background-wake work (design, "Work, in order", piece 2).
+//! A served project's static files need no VM, so they are answered while it sleeps too
+//! ([`sleeping`]). Whatever the edge leaves alone takes the path it always took: the VM, after a
+//! wake if it sleeps, or the wake gate's refusal (402 over quota).
 
 mod beneath;
 mod body;
@@ -29,12 +30,17 @@ mod pool;
 mod read;
 mod request;
 mod resolve;
+mod room;
+mod sleeping;
 mod tables;
 #[cfg(test)]
 mod tests;
+mod visitor;
 
 pub use limits::ReadLimitsConfig;
 pub use meter::{DeclinedSnapshot, EdgeMeter, EdgeStats, EdgeStatsSnapshot};
+pub(crate) use sleeping::answer_sleeping;
+pub use visitor::VisitorStream;
 
 use crate::body::ProxyBody;
 use crate::forward::{bad_gateway, forward_request};
@@ -48,16 +54,19 @@ use request::EdgeRequest;
 use resolve::Resolved;
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 use tables::TableCache;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::error;
+use visitor::Visitor;
 
 /// Longest a request waits for its lookup (the project's turn, its disk budget, the disk
 /// itself) before the VM answers instead.
 const LOOKUP_WAIT: Duration = Duration::from_secs(1);
+/// The same while the VM sleeps: a wake takes seconds itself, so the disk gets longer.
+const SLEEPING_LOOKUP_WAIT: Duration = Duration::from_secs(5);
 
 /// What the edge does with a static request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +115,10 @@ pub(crate) struct EdgeInner {
     counter: AtomicU64,
     pub(crate) stats: EdgeStats,
     meter: EdgeMeter,
+    /// Projects over their bandwidth cap.
+    over_quota: RwLock<HashSet<String>>,
+    /// Projects a page view is waking.
+    waking: Mutex<HashSet<String>>,
 }
 
 impl StaticEdge {
@@ -134,6 +147,8 @@ impl StaticEdge {
                 counter: AtomicU64::new(0),
                 stats: EdgeStats::default(),
                 meter: EdgeMeter::default(),
+                over_quota: RwLock::default(),
+                waking: Mutex::default(),
             }),
         })
     }
@@ -144,6 +159,25 @@ impl StaticEdge {
 
     pub fn stats(&self) -> &EdgeStats {
         &self.inner.stats
+    }
+
+    /// Whether the edge was told `project_id` is over its bandwidth cap.
+    pub fn is_over_quota(&self, project_id: &str) -> bool {
+        self.inner.is_over_quota(project_id)
+    }
+
+    /// Tell the edge whether `project_id` is over its bandwidth cap. While it is, the edge leaves its requests
+    /// to the VM path, which refuses them, and downloads already running end.
+    pub fn set_over_quota(&self, project_id: &str, over: bool) {
+        if self.is_over_quota(project_id) == over {
+            return;
+        }
+        let mut set = (self.inner.over_quota.write()).unwrap_or_else(PoisonError::into_inner);
+        if over {
+            set.insert(project_id.to_string());
+        } else {
+            set.remove(project_id);
+        }
     }
 }
 
@@ -170,18 +204,37 @@ impl EdgeInner {
         }
     }
 
+    fn is_over_quota(&self, project_id: &str) -> bool {
+        (self.over_quota.read())
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(project_id)
+    }
+
+    /// What the edge would answer `req` from, if it may be a static request the edge may answer.
+    fn candidate<B>(
+        &self,
+        project_id: &str,
+        site: Option<&str>,
+        req: &Request<B>,
+    ) -> Option<(ServedDeployment, EdgeRequest)> {
+        if self.is_over_quota(project_id) {
+            return None;
+        }
+        let request = EdgeRequest::from_request(req, site);
+        if !request.may_be_static() {
+            return None;
+        }
+        // No entry: suspended, deleted, needs-redeploy, or mid-activation. The VM answers.
+        Some((self.served.get(project_id)?, request))
+    }
+
     /// Decide cheaply, with no I/O, what this request gets.
     fn plan<B>(&self, project_id: &str, site: Option<&str>, req: &Request<B>) -> Plan {
         let mode = self.mode_for(project_id);
         if mode == EdgeMode::Off {
             return Plan::Pass;
         }
-        let request = EdgeRequest::from_request(req, site);
-        if !request.may_be_static() {
-            return Plan::Pass;
-        }
-        // No entry: suspended, deleted, needs-redeploy, or mid-activation. The VM answers.
-        let Some(served) = self.served.get(project_id) else {
+        let Some((served, request)) = self.candidate(project_id, site, req) else {
             return Plan::Pass;
         };
         if mode == EdgeMode::Serve {
@@ -219,6 +272,8 @@ impl EdgeInner {
         served: ServedDeployment,
         request: EdgeRequest,
         request_bytes: u64,
+        visitor: Option<Visitor>,
+        wait: Duration,
     ) -> Option<Response<ProxyBody>> {
         // The app's own requests go on to it at once, and take nothing from the static ones.
         if let Some(why) = resolve::declined_by_known(&self.tables, &served, &request) {
@@ -234,6 +289,7 @@ impl EdgeInner {
         };
         let edge = self.clone();
         let pid = project_id.to_string();
+        let looked_up = served.deployment_id.clone();
         let job = move |d: &disk::Disk| {
             resolve::resolve(edge.hosting.fd(d), &edge.tables, &pid, &served, &request)
         };
@@ -243,7 +299,7 @@ impl EdgeInner {
             let slot = project.read().await;
             (self.pool.run(project_id, slot, Charge::Metadata, job)).await
         };
-        let Ok(resolved) = tokio::time::timeout(LOOKUP_WAIT, lookup).await else {
+        let Ok(resolved) = tokio::time::timeout(wait, lookup).await else {
             EdgeStats::bump(&self.stats.limited);
             return None;
         };
@@ -255,9 +311,17 @@ impl EdgeInner {
                 return None;
             }
         };
+        // The lookup may have waited: a deploy, a delete or the bandwidth cap since then counts.
+        let current = self.served.get(project_id);
+        if current.is_none_or(|now| now.deployment_id != looked_up)
+            || self.is_over_quota(project_id)
+        {
+            return None;
+        }
         let head_bytes = response_head_bytes(&answer);
         let pid: Arc<str> = Arc::from(project_id);
-        let body = body::metered(self, answer.body, &pid, &project, permit);
+        let sending = visitor.map(|v| v.sending());
+        let body = body::metered(self, answer.body, &pid, &project, permit, sending);
         self.meter.add(project_id, request_bytes, head_bytes);
         EdgeStats::bump(&self.stats.served);
         let mut resp = Response::new(body);
@@ -308,7 +372,16 @@ pub(crate) async fn answer_running(
                 .expect("planned by the edge")
                 .inner;
             let request_bytes = request_head_bytes(&req);
-            if let Some(resp) = edge.serve(project_id, served, request, request_bytes).await {
+            let visitor = req.extensions().get::<Visitor>().cloned();
+            let answer = edge.serve(
+                project_id,
+                served,
+                request,
+                request_bytes,
+                visitor,
+                LOOKUP_WAIT,
+            );
+            if let Some(resp) = answer.await {
                 return resp;
             }
             None

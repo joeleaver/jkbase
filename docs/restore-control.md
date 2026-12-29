@@ -339,8 +339,8 @@ only this project's VM is ended for it. The machine isn't restarted:
    systemctl is-active jkbase.service                          # must not say "active": else stop it again
    ```
 
-   Stopping alone isn't enough: the mail edge runs on, and its unit starts the server whenever it starts anew itself, as would the mailbox
-   ports' sockets at a reboot. `disable` doesn't help against that, and `systemctl mask` refuses a unit whose file is in
+   Stopping alone isn't enough: the mailbox ports' sockets would start the server at a reboot, and so does a mail edge whose unit file
+   is from before PR 347 (`Wants=jkbase.service`) whenever it starts anew itself. `disable` doesn't help against that, and `systemctl mask` refuses a unit whose file is in
    `/etc/systemd/system`, where `tools/provision.sh` puts it. Until step 4 those sockets fail to start, which is as it should be.
 2. List the copies, choose, and replace. It asks for the project's id (`--yes` skips that). A database that shares the disk goes back
    with it.

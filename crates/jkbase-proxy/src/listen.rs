@@ -2,6 +2,7 @@
 //! and the per-connection drive that makes the zero-bounce drain converge.
 
 use crate::accept::AcceptErrors;
+use crate::edge::VisitorStream;
 use crate::headers::ClientInfo;
 use crate::{SharedState, db_preamble, proxy_request, tls};
 use anyhow::Result;
@@ -57,12 +58,18 @@ pub(crate) async fn serve_http(
         let permit = conn_tx.clone(); // held for the task's life = drain-barrier membership
         tokio::spawn(async move {
             let _permit = permit;
+            let (stream, visitor) = VisitorStream::new(stream, shared.static_edge.as_ref());
             let io = TokioIo::new(stream);
             let client = ClientInfo {
                 ip: peer.ip(),
                 proto: "http",
             };
-            let svc = service_fn(move |req| proxy_request(shared.clone(), client, req));
+            let svc = service_fn(move |mut req| {
+                if let Some(visitor) = &visitor {
+                    req.extensions_mut().insert(visitor.clone());
+                }
+                proxy_request(shared.clone(), client, req)
+            });
             // with_upgrades(): keep driving the connection after a 101 so a proxied WebSocket can
             // reclaim the raw stream. header_read_timeout caps slow-header (slowloris) connections.
             let conn = http1::Builder::new()
@@ -103,6 +110,7 @@ pub(crate) async fn serve_https(
         let permit = conn_tx.clone();
         tokio::spawn(async move {
             let _permit = permit;
+            let (stream, visitor) = VisitorStream::new(stream, shared.static_edge.as_ref());
             let tls_stream = match acceptor.accept(stream).await {
                 Ok(s) => s,
                 Err(e) => {
@@ -127,7 +135,12 @@ pub(crate) async fn serve_https(
                 ip: peer.ip(),
                 proto: "https",
             };
-            let svc = service_fn(move |req| proxy_request(shared.clone(), client, req));
+            let svc = service_fn(move |mut req| {
+                if let Some(visitor) = &visitor {
+                    req.extensions_mut().insert(visitor.clone());
+                }
+                proxy_request(shared.clone(), client, req)
+            });
             let conn = http1::Builder::new()
                 .timer(hyper_util::rt::TokioTimer::new())
                 .header_read_timeout(Duration::from_secs(30))
