@@ -177,7 +177,8 @@ pub(crate) async fn boot(
     std::fs::create_dir(staged.join("_layers")).unwrap();
     std::fs::rename(&blob, staged.join("_layers").join(&app_layer)).unwrap();
     // A shell opens `/dev/null` for what it starts in the background; a flat server's root has none.
-    let mounts = "$B mount -t proc proc /proc; $B mount -t tmpfs tmp /tmp; $B mount -t devtmpfs dev /dev;";
+    let mounts =
+        "$B mount -t proc proc /proc; $B mount -t tmpfs tmp /tmp; $B mount -t devtmpfs dev /dev;";
     for (name, port, first) in [("app", 9000, mounts), (ENDS, 9001, "")] {
         let start = format!(
             "B=/bin/busybox; {first} echo $$ >> /data/{name}.pids; \
