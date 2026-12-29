@@ -17,6 +17,7 @@ use crate::adoption::proc_alive_at;
 use crate::agent_watchdog::diagnostics::cpu_usage_usec;
 use crate::disk_sweep::waits_for_a_disk;
 use crate::mail_vm::watch::is_down;
+use crate::metering::OwnTraffic;
 use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle, unix_now};
 use crate::vm_identity::{VmRole, split_vm_id};
 use crate::vm_launch::Launcher;
@@ -36,6 +37,9 @@ use tokio::time::{Instant, timeout};
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 /// For what is read from memory unless the host's disk hangs.
 const READ_WAIT: Duration = Duration::from_secs(5);
+/// In the data directory. While it is there, whatever it is, nobody is asked. The operator makes and
+/// removes it.
+pub(super) const OFF_FILE: &str = "disk-health-off";
 const FIRECRACKER_WAIT: Duration = Duration::from_secs(2);
 
 pub(super) struct Vms {
@@ -71,6 +75,7 @@ pub(super) struct Vm {
     api: Api,
     disks: Arc<dyn DataDiskProvider>,
     ip: String,
+    own_traffic: OwnTraffic,
 }
 
 impl Vms {
@@ -101,6 +106,17 @@ impl Vms {
     async fn plat(&self) -> Option<Seen<'_>> {
         let plat = timeout(LOCK_WAIT, self.platform.lock()).await;
         plat.ok().map(Seen)
+    }
+
+    /// Whether the operator turned the check off. An error is a yes: off is the safe side. `None` if there
+    /// is no answer in time.
+    pub(super) async fn is_turned_off(&self) -> Option<bool> {
+        let file = self.plat().await?.data_dir.join(OFF_FILE);
+        let look = move || match std::fs::symlink_metadata(file) {
+            Ok(_) => true,
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        };
+        self.aside.run("off".into(), READ_WAIT, look).await
     }
 
     /// Every VM that runs with a data disk, and which one it is. `None` if nobody can say just now.
@@ -180,6 +196,7 @@ impl World for Vms {
                 api: vm.api(),
                 disks: plat.data_disk.clone(),
                 ip: String::new(),
+                own_traffic: plat.own_traffic.clone(),
             }
         };
         vm.ip = match self.address(&vm).await {
@@ -214,7 +231,9 @@ impl World for Vms {
     }
 
     async fn ask(&self, vm: &Vm, number: u64) -> Answer {
-        ask::ask(&vm.ip, number).await
+        let (answer, cost) = ask::ask(&vm.ip, number).await;
+        vm.own_traffic.add(&vm.id, cost);
+        answer
     }
 
     async fn device(&self, vm: &Vm) -> Option<DeviceIo> {

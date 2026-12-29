@@ -20,6 +20,7 @@ impl SendRecord {
         if !self.remaining().is_empty() {
             return;
         }
+        self.waiting = None;
         self.state = if self.sent.is_empty() {
             SendState::Failed {
                 reason: reason.to_string(),

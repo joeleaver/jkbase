@@ -345,7 +345,7 @@ fn only_headers_are_forgiven_in_the_vm() {
     }
 }
 
-/// The edge parses the table per request, so all sites together are bounded too, whatever the
+/// The edge keeps the parsed table, so all sites together are bounded too, whatever the
 /// headers are made of.
 #[test]
 fn headers_are_bounded_over_the_whole_table() {
@@ -384,4 +384,30 @@ fn headers_are_bounded_over_the_whole_table() {
         // Only the shared host needs that bound.
         assert_eq!(parse_sites_in_vm(over.as_bytes()).unwrap().len(), most + 1);
     }
+}
+
+/// What a decision compares for each request is bounded, for the edge; the VM takes it as before.
+#[test]
+fn long_prefixes_and_domains_are_refused_by_the_host() {
+    let site = |prefix: &str, domain: &str| {
+        format!(
+            r#"[{{"name":"a","public":"","spa":false,"prefix":"{prefix}","domain":"{domain}"}}]"#
+        )
+    };
+    let too_long = |r: Result<(), TableError>| matches!(r, Err(TableError::TooLong { .. }));
+    let sites = |json: &str| parse_sites(json.as_bytes()).map(drop);
+    let (prefix, domain) = ("/".repeat(MAX_PREFIX), "d".repeat(MAX_DOMAIN));
+    assert_eq!(sites(&site(&prefix, &domain)), Ok(()));
+    for json in [
+        site(&format!("{prefix}/"), "d"),
+        site("/", &format!("{domain}d")),
+    ] {
+        assert!(too_long(sites(&json)));
+        assert!(parse_sites_in_vm(json.as_bytes()).is_ok());
+    }
+    let route = |prefix: &str| format!(r#"{{"{prefix}":{{"service":"server","name":"w"}}}}"#);
+    assert!(parse_routes(route(&prefix).as_bytes()).is_ok());
+    let long = route(&format!("{prefix}*"));
+    assert!(too_long(parse_routes(long.as_bytes()).map(drop)));
+    assert!(parse_routes_in_vm(long.as_bytes()).is_ok());
 }

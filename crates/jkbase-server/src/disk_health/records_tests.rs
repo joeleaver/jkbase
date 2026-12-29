@@ -305,6 +305,27 @@ fn the_strict_rule_is_counted_for_databases_alone() {
     assert_eq!(d.r.day.would_restart, 1);
 }
 
+#[test]
+fn the_vms_that_the_host_holds_up_are_counted() {
+    let mut d = Days::with("shop");
+    let held_up = found(Verdict::Host { own: false });
+    for (o, n) in [
+        (&found(Verdict::Guest), 0),
+        (&held_up, 1),
+        (&held_up, 1),
+        (&found(Verdict::CantTell(Why::Changes)), 1),
+        (&found(Verdict::Host { own: true }), 1),
+        (&found(Verdict::Well), 0),
+        (&held_up, 1),
+    ] {
+        d.next(o);
+        assert_eq!(d.r.held_up(), n, "{:?}", o.verdict);
+    }
+    d.running.clear();
+    d.due();
+    assert_eq!(d.r.held_up(), 0);
+}
+
 /// The watchdog writes one about an app's.
 #[test]
 fn a_silence_has_a_report_unless_the_watchdog_writes_it() {

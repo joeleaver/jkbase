@@ -3,6 +3,7 @@
 
 use super::aside::{Aside, NotDone};
 use super::check::{DOUBT, Outcome, World};
+use super::judge::Verdict;
 use super::vms::{Vm, Vms};
 use crate::agent_watchdog::diagnostics::{CONSOLE_TAIL, console_tail, process_report, prune};
 use crate::vm_identity::split_vm_id;
@@ -96,6 +97,12 @@ fn text(id: &str, o: &Outcome, process: &str, console: &str) -> String {
     let role = split_vm_id(id).1;
     let _ = writeln!(r, "disk check report for {id} ({role:?})");
     let _ = writeln!(r, "verdict: {:?} after {:?}", o.verdict, o.took);
+    if o.verdict == Verdict::Silent {
+        let _ = writeln!(
+            r,
+            "the agent didn't answer, which says nothing about the disk"
+        );
+    }
     let _ = writeln!(
         r,
         "what was done about it, if anything, is at the end\n\n== looks (oldest first) =="

@@ -13,9 +13,9 @@
 
 use super::client::{Imap, Mail, User};
 use super::world::World;
-use super::{ID, Server, input, ports, shop, vmm, wait_for};
+use super::{ID, Server, access, input, ports, shop, vmm, wait_for};
 use jkbase_common::vm_paths;
-use jkbase_control::store::{By, QuotaLimits, Store};
+use jkbase_control::store::{QuotaLimits, Store};
 use serde_json::Value;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -150,11 +150,7 @@ fn filled(world: &World) -> Pass<'_> {
     if fill > 256 {
         // The disk goes by what is promised to the mailboxes. Nobody makes this one in the VM.
         let store = Store::open(&data.join("control.redb")).unwrap();
-        let by = By {
-            tenant_id: "t1",
-            platform_domain: "onbox.example",
-            operator: false,
-        };
+        let by = access::by();
         let free = Default::default();
         let made = store.add_mailbox("shop", by, "big@shop.example", Some(bytes), free, 5);
         made.unwrap().unwrap();

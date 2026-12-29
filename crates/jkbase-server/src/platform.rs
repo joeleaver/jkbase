@@ -14,6 +14,7 @@ use jkbase_common::config::{L4Proto, PlatformEgress};
 use jkbase_common::served_deployment::ServedDeployments;
 use jkbase_control::store::{PortAllocation, Project, ProjectState, Store, VmAllocation};
 use jkbase_orch::vm::{FcProcess, VmInstance};
+use jkbase_proxy::VmEnds;
 use jkbase_substrate::{DataDiskProvider, FenceToken, Lease};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -86,6 +87,8 @@ pub(crate) async fn settle_failed_deploy(
         return;
     }
     drop_routes(routing, id).await;
+    // Who came while it was deployed may still be connecting to nobody: they look again.
+    plat.vm_ends.over(id);
     plat.vm_states
         .insert(id.to_string(), VmLifecycle::Hibernated);
     tracing::warn!(project = %id, "no VM after a failed deploy; the next request boots it");
@@ -155,6 +158,8 @@ pub(crate) struct PlatformState {
     pub(crate) vm_locks: VmLocks,
     /// Mail VMs that are up for the steps after a restore of their disk, and may be.
     pub(crate) mail_steps: crate::mail_vm::restored::AtSteps,
+    /// The disk check's questions, which no customer pays for.
+    pub(crate) own_traffic: crate::metering::OwnTraffic,
     /// The Firecrackers whose handle the holder of the VM's lock has taken out of `vms`, until it
     /// lets go of the disk: a self-fence kills them without the handle ([`crate::vm_retire`]).
     pub(crate) fc_stopping: HashMap<String, FcProcess>,
@@ -163,6 +168,8 @@ pub(crate) struct PlatformState {
     pub(crate) closing: bool,
     /// See [`Deploying`].
     pub(crate) deploying: Deploying,
+    /// Told of every VM that ends, for the visits the proxy has handed it.
+    pub(crate) vm_ends: VmEnds,
     pub(crate) store: Store,
     pub(crate) firecracker_bin: PathBuf,
     pub(crate) kernel_path: PathBuf,
@@ -224,10 +231,12 @@ impl PlatformState {
             vm_incarnations: Incarnations::default(),
             vm_locks: VmLocks::default(),
             mail_steps: Default::default(),
+            own_traffic: Default::default(),
             fc_stopping: HashMap::new(),
             closing: false,
             sleeps: Sleeps::default(),
             deploying: Deploying::default(),
+            vm_ends: VmEnds::default(),
             vm_rootfs_hashes: HashMap::new(),
             wake_failures: HashMap::new(),
             store,
@@ -253,13 +262,13 @@ impl PlatformState {
 }
 
 impl PlatformState {
-    /// Persist `project` as needs-redeploy, then resync its version-table entry. The store drops
-    /// the served deployment in the same transaction as the state ([`Store::update_project`]),
+    /// Persist `project` as needs-redeploy, then resync its version-table entry. The store withdraws
+    /// the served deployment in the same transaction as the state ([`Store::set_project_state`]),
     /// so the resync removes it here too: a project that can't wake has no static answer. A
     /// refused write (the project was deleted or re-registered meanwhile) changes nothing.
-    pub(crate) fn mark_needs_redeploy(&self, project: &mut Project) {
-        project.state = ProjectState::NeedsRedeploy;
-        if let Err(e) = self.store.update_project(project) {
+    pub(crate) fn mark_needs_redeploy(&self, project: &Project) {
+        let needs = ProjectState::NeedsRedeploy;
+        if let Err(e) = self.store.set_project_state(project, needs) {
             tracing::warn!(project = %project.id, error = %e, "needs-redeploy not recorded");
             return;
         }

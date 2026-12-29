@@ -115,7 +115,8 @@ fn revoke_credentials(state: &AppState, id: &str, f: &mut Failures) {
 /// Everything else the control plane keeps per id: stored data (object-store root, managed-DB
 /// backups, git bare repo, logs, build + deployment records) and bookkeeping (schedules,
 /// metering, quota override + enforcement, admin-granted L4 egress override, DB tier, deploy
-/// version high-water mark, served deployment, L4 port rows + transit secret, slow set).
+/// version high-water mark, served deployment, L4 port rows + transit secret, slow set, access
+/// map).
 ///
 /// `drained`: this pass holds the project's drained write gate (and knows the owner); without it
 /// the object-store root is kept. `tenant_id`: who the slow tier's early deletions are charged to.
@@ -182,6 +183,7 @@ async fn purge_data(
     // The committed slow set (config, so a recreated slug starts with none). The early-deletion
     // ledger and the remote-delete queue are NOT per-project state: they outlive the project.
     f.note("slow set", s.delete_project_slow_set(id));
+    f.note("access map", s.delete_project_access_map(id));
     f.note("quota override", s.remove_quota(id));
     f.note("quota status", s.remove_quota_status(id));
     // An admin-granted L4 egress override would otherwise hand a raised aggregate to the next
@@ -199,6 +201,15 @@ async fn purge_data(
         state
             .served_deployments
             .sync(id, || s.remove_served_deployment(id).map(|_| None)),
+    );
+    // The operator's word on the static edge was about this project, not the slug's next one.
+    let forget = || s.forget_static_edge(id);
+    f.note(
+        "static edge switch",
+        match &state.static_edge {
+            Some(switch) => switch.forget(id, forget),
+            None => forget(),
+        },
     );
     // The server teardown quarantines + frees the ports first (threat M1); these are the
     // backstop when it didn't run (no orchestrator) and are no-ops after it.

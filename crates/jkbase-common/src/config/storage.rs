@@ -8,15 +8,17 @@
 //! pw-assets = ["raw/", "old/"]
 //! ```
 //!
-//! `[storage]` is a table of SECTIONS, not a bucket map, so the public-files table
-//! (`[storage.public]`) and the upload rules (`[[storage.upload]]`) of
-//! docs/static-edge-cdn-design.md Part B sit beside `slow` with the same bucket → prefixes shape.
+//! `[storage]` is a table of SECTIONS, not a bucket map: who may read a file (`[storage.public]`,
+//! `[storage.signed]`, `[storage.private]`: [`AccessMap`]) sits beside `slow` with the same
+//! bucket → prefixes shape, as the upload rules (`[[storage.upload]]`) of
+//! docs/static-edge-cdn-design.md Part B will.
 //!
 //! The host validates the section at intake, bakes it into the deployment's `_slow.json` sidecar,
 //! and copies it into the control store at the deploy's commit point ([`SlowSet`]). A raw
 //! `POST /deploy` artifact can carry its own `_slow.json`, so the sidecar is re-validated there:
 //! it is tenant input either way, and only ever selects the tenant's own buckets.
 
+use super::access::AccessMap;
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -32,27 +34,52 @@ pub const MAX_KEY_LEN: usize = 1024;
 
 /// `[storage]`: one optional table per concern, each keyed by bucket.
 ///
-/// **Invariant: slow objects are never public.** Nothing under a `[storage.slow]` prefix is ever
-/// served by the public files host or put behind the CDN (`[storage.public]`,
-/// docs/static-edge-cdn-design.md Part B). Slow objects are read only with authentication: SigV4,
-/// or a short-lived signed link. So when `[storage.public]` lands, [`Self::validate`] must refuse a
-/// deploy whose public prefix overlaps a slow one in the same bucket — either a prefix of the
-/// other, `""` included — through [`refuse_slow_overlap`], which is written and tested here so
-/// that check is a one-line call.
+/// **Invariant: slow objects are never public.** Slow objects are read only with the owner's
+/// authority (SigV4, presigned), so a `[storage.public]` or `[storage.signed]` prefix overlapping
+/// a slow one in the same bucket — either a prefix of the other, `""` included — refuses the
+/// deploy ([`refuse_slow_overlap`]). That covers new writes only: an object already in the slow
+/// tier stays there after its prefix leaves `[storage.slow]`, so whatever serves strangers must
+/// also refuse an object whose OWN storage class is slow.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StorageConfig {
     /// `[storage.slow]`: bucket → key prefixes whose new writes go to the slow tier.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub slow: BTreeMap<String, Vec<String>>,
+    /// `[storage.public]`: bucket → key prefixes anyone may read.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub public: BTreeMap<String, Vec<String>>,
+    /// `[storage.signed]`: readable only through a link jkbase signed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub signed: BTreeMap<String, Vec<String>>,
+    /// `[storage.private]`: holes in the two above. What no table names is private anyway.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub private: BTreeMap<String, Vec<String>>,
 }
 
 impl StorageConfig {
     /// Deploy preflight: a bad table refuses the deploy before anything changes.
     pub fn validate(&self) -> Result<()> {
         SlowSet::new(self.slow.clone())?;
-        // `[storage.public]` will add here: `refuse_slow_overlap(&self.slow, &self.public, "public")?`.
+        self.access_map()?;
         Ok(())
+    }
+
+    /// Who may read what, checked against `[storage.slow]`.
+    fn access_map(&self) -> Result<AccessMap> {
+        let map = AccessMap::from_tables(&self.public, &self.signed, &self.private)?;
+        map.refuse_slow_overlap(&self.slow)?;
+        Ok(map)
+    }
+
+    /// The `_access.json` sidecar, or `None` when every key is private (no sidecar = private).
+    /// Re-validates, as [`Self::slow_json`] does.
+    pub fn access_json(&self) -> Result<Option<String>> {
+        let map = self.access_map()?;
+        if map.is_all_private() {
+            return Ok(None);
+        }
+        Ok(Some(serde_json::to_string_pretty(&map)?))
     }
 
     /// The `_slow.json` sidecar, or `None` when no prefix is slow (no sidecar = nothing slow).
@@ -153,59 +180,77 @@ pub fn is_valid_bucket_name(bucket: &str) -> bool {
         && !bucket.ends_with('-')
 }
 
-/// The rules of a bucket → prefixes table: valid bucket names; a non-empty list per bucket; each
-/// prefix `""` (alone: it already means the whole bucket) or a valid key prefix ending in `/`
-/// (at most [`MAX_KEY_LEN`] bytes, no NUL); no duplicates; and the entry caps.
+/// The rules of `[storage.slow]` (see [`validate_prefix_table`]).
 pub fn validate_slow_table(buckets: &BTreeMap<String, Vec<String>>) -> Result<()> {
+    validate_prefix_table("slow", buckets, false)
+}
+
+/// The rules of a bucket → prefixes table, `[storage.{what}]`: valid bucket names; a non-empty
+/// list per bucket; each prefix `""` or a valid key prefix ending in `/`; no duplicates; and the
+/// entry caps. Unless prefixes may be `nested`, `""` stands alone: it already means the whole
+/// bucket.
+pub(super) fn validate_prefix_table(
+    what: &str,
+    buckets: &BTreeMap<String, Vec<String>>,
+    nested: bool,
+) -> Result<()> {
     ensure!(
         buckets.len() <= MAX_SLOW_BUCKETS,
-        "[storage.slow] names {} buckets; at most {MAX_SLOW_BUCKETS}",
+        "[storage.{what}] names {} buckets; at most {MAX_SLOW_BUCKETS}",
         buckets.len()
     );
     let mut total = 0usize;
     for (bucket, prefixes) in buckets {
-        ensure!(
-            is_valid_bucket_name(bucket),
-            "[storage.slow] bucket {bucket:?} is not a valid bucket name (3-63 chars of a-z, 0-9 \
-             and '-', not starting or ending with '-')"
-        );
+        check_bucket(what, bucket)?;
         ensure!(
             !prefixes.is_empty(),
-            "[storage.slow] {bucket} = []: list the slow prefixes, or [\"\"] for the whole bucket"
+            "[storage.{what}] {bucket} = []: list the {what} prefixes, or [\"\"] for the whole \
+             bucket"
         );
         ensure!(
             prefixes.len() <= MAX_SLOW_PREFIXES_PER_BUCKET,
-            "[storage.slow] {bucket} lists {} prefixes; at most {MAX_SLOW_PREFIXES_PER_BUCKET}",
+            "[storage.{what}] {bucket} lists {} prefixes; at most {MAX_SLOW_PREFIXES_PER_BUCKET}",
             prefixes.len()
         );
         total += prefixes.len();
         for (i, p) in prefixes.iter().enumerate() {
-            if p.is_empty() {
-                ensure!(
-                    prefixes.len() == 1,
-                    "[storage.slow] {bucket}: \"\" already means the whole bucket; list it alone"
-                );
-                continue;
-            }
-            if !p.ends_with('/') {
-                bail!(
-                    "[storage.slow] {bucket}: prefix {p:?} must end in '/' (use [\"\"] for the whole bucket)"
-                );
-            }
             ensure!(
-                p.len() <= MAX_KEY_LEN && !p.contains('\0'),
-                "[storage.slow] {bucket}: prefix {p:?} is not a valid key prefix (at most \
-                 {MAX_KEY_LEN} bytes, no NUL)"
+                nested || !p.is_empty() || prefixes.len() == 1,
+                "[storage.{what}] {bucket}: \"\" already means the whole bucket; list it alone"
             );
+            check_prefix(what, bucket, p)?;
             ensure!(
                 !prefixes[..i].contains(p),
-                "[storage.slow] {bucket}: prefix {p:?} is listed twice"
+                "[storage.{what}] {bucket}: prefix {p:?} is listed twice"
             );
         }
     }
     ensure!(
         total <= MAX_SLOW_PREFIXES,
-        "[storage.slow] lists {total} prefixes; at most {MAX_SLOW_PREFIXES}"
+        "[storage.{what}] lists {total} prefixes; at most {MAX_SLOW_PREFIXES}"
+    );
+    Ok(())
+}
+
+pub(super) fn check_bucket(what: &str, bucket: &str) -> Result<()> {
+    ensure!(
+        is_valid_bucket_name(bucket),
+        "[storage.{what}] bucket {bucket:?} is not a valid bucket name (3-63 chars of a-z, 0-9 \
+         and '-', not starting or ending with '-')"
+    );
+    Ok(())
+}
+
+/// `""`, or a key prefix ending in `/` (at most [`MAX_KEY_LEN`] bytes, no NUL).
+pub(super) fn check_prefix(what: &str, bucket: &str, p: &str) -> Result<()> {
+    ensure!(
+        p.is_empty() || p.ends_with('/'),
+        "[storage.{what}] {bucket}: prefix {p:?} must end in '/' (use [\"\"] for the whole bucket)"
+    );
+    ensure!(
+        p.len() <= MAX_KEY_LEN && !p.contains('\0'),
+        "[storage.{what}] {bucket}: prefix {p:?} is not a valid key prefix (at most \
+         {MAX_KEY_LEN} bytes, no NUL)"
     );
     Ok(())
 }
@@ -336,6 +381,7 @@ mod tests {
     fn sidecar_round_trips_and_is_revalidated() {
         let cfg = StorageConfig {
             slow: table(&[("pw-assets", &["raw/"])]),
+            ..Default::default()
         };
         let json = cfg.slow_json().unwrap().unwrap();
         let set = SlowSet::from_sidecar(json.as_bytes()).unwrap();
@@ -344,6 +390,7 @@ mod tests {
         // An invalid table is an error, not a dropped sidecar.
         let bad = StorageConfig {
             slow: table(&[("BAD", &["raw/"])]),
+            ..Default::default()
         };
         assert!(bad.slow_json().is_err());
         // A hand-made sidecar is held to the same rules, and to the same shape.

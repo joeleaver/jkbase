@@ -257,6 +257,7 @@ fn list(store: &Store, what: &PasswordRequest, tag: &str) -> Result<Mailbox, Not
         tenant_id: &what.tenant_id,
         platform_domain: "", // no rule for this asks
         operator: what.operator,
+        first: None,
     };
     let new = NewAppPassword {
         mailbox_id: &what.mailbox_id,

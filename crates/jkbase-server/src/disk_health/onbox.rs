@@ -24,6 +24,12 @@ use tokio::sync::Mutex;
 
 mod steps;
 
+/// How long the writer takes to fill what the host's cache takes of a slow or stopped device.
+const CACHE_FILLS: Duration = Duration::from_secs(15);
+
+/// Added to each request at the most, in ms.
+const SLOWEST: u32 = 3000;
+
 const ID: &str = "jkdisk";
 /// A commit of the guest's file system and the host's own writeback, with time to spare.
 const WRITTEN_BACK: Duration = Duration::from_secs(45);
@@ -356,7 +362,7 @@ impl Run {
             app_does(WRITER).await;
         };
         if self.tried("the writer", begins).await {
-            for ms in [50, 500, 3000] {
+            for ms in [50, 500, SLOWEST] {
                 self.part(&format!("{ms} ms a request"), self.slow_disk(ms))
                     .await;
             }
@@ -438,14 +444,24 @@ impl Run {
     /// signals don't come from the slow disk, and one that doesn't tell shows nothing about the rules.
     async fn slow_disk(&self, ms: u32) {
         self.slow().delay(ms);
-        for _ in 0..2 {
-            let when = format!("{ms} ms a request");
+        // Until the host's cache takes no more the guest's writes are quick, and a "well" shows nothing.
+        tokio::time::sleep(CACHE_FILLS).await;
+        let (when, until) = (format!("{ms} ms a request"), Instant::now() + HANGS_FOR);
+        let (mut asks, mut was_felt) = (0, false);
+        while asks < 2 || (ms == SLOWEST && !was_felt && Instant::now() < until) {
             let o = asked(&self.by_signals, &when).await;
+            asks += 1;
+            was_felt |= o.took >= Duration::from_secs(1);
             let is_right = matches!(
                 o.verdict,
                 Verdict::Well | Verdict::Slow | Verdict::Host { own: false }
             );
             self.expect(&when, &o, is_right, "well, slow or the host");
+        }
+        if ms == SLOWEST && !was_felt {
+            self.note(&format!(
+                "{when}: no question took a second, so the guest never felt it"
+            ));
         }
     }
 
@@ -453,7 +469,7 @@ impl Run {
         let vms = &*self.by_signals;
         self.slow().hangs();
         // Until the host's cache takes no more: up to then its device still completes what the guest writes.
-        tokio::time::sleep(Duration::from_secs(15)).await;
+        tokio::time::sleep(CACHE_FILLS).await;
         let until = Instant::now() + HANGS_FOR;
         while Instant::now() < until {
             let (a, b) = tokio::join!(

@@ -6,6 +6,10 @@
 //! in here stops or starts a VM. It shares neither state nor connections with the agent watchdog and the mail
 //! keeper, which probe as if it weren't there. The copies of running VMs' disks go by it too ([`mover`]):
 //! whether one may begin, and whether it counts.
+//!
+//! While the file `disk-health-off` is in the server's data directory the rounds ask no VM. It is looked for
+//! in every one, so neither turning the check off nor on again takes a restart. A move of a disk asks all the
+//! same, as its copy counts only with an answer; the moves have a brake of their own.
 
 mod aside;
 mod ask;
@@ -21,6 +25,7 @@ mod own_disk;
 mod records;
 mod report;
 mod steps;
+mod traffic;
 mod turns;
 mod vms;
 
@@ -98,6 +103,8 @@ struct Checks {
     /// Each ends with the VM and where its report is, if there is one.
     reports: JoinSet<(String, u64, Option<PathBuf>)>,
     host: HostAlert,
+    held_up: HeldUp,
+    is_off: bool,
 }
 
 impl Checks {
@@ -109,6 +116,8 @@ impl Checks {
             askers: HashMap::new(),
             reports: JoinSet::new(),
             host: HostAlert::new(Instant::now()),
+            held_up: HeldUp::new(Instant::now()),
+            is_off: false,
         }
     }
 
@@ -132,6 +141,11 @@ impl Checks {
                 "disk check: the day's counts"
             );
         }
+        self.look_for_the_switch().await;
+        if self.is_off {
+            return;
+        }
+        self.held_up.look(self.records.held_up(), Instant::now());
         let Some(running) = self.vms.running().await else {
             return;
         };
@@ -157,6 +171,27 @@ impl Checks {
                 Heard::Check(o, no_steps)
             });
             self.askers.insert(task.id(), (id, incarnation));
+        }
+    }
+
+    async fn look_for_the_switch(&mut self) {
+        // With no answer in time, as while the host's disk hangs, it stays as it was.
+        let is_off = self.vms.is_turned_off().await.unwrap_or(self.is_off);
+        // The last questions go on to their end, and only then are there new ones: never two for one VM.
+        if is_off == self.is_off || (self.is_off && !self.askers.is_empty()) {
+            return;
+        }
+        self.is_off = is_off;
+        if is_off {
+            warn!(
+                "disk check: off, as {} is in the data directory or can't be looked for",
+                vms::OFF_FILE
+            );
+        } else {
+            // What was so before says nothing about the time between.
+            self.records.forget_vms();
+            self.held_up = HeldUp::new(Instant::now());
+            info!("disk check: turned on again");
         }
     }
 
@@ -195,6 +230,8 @@ impl Checks {
                     (last, Some("this hang had its steps"))
                 }
             };
+            // Steps that have begun go on: half a pause would be worse.
+            let no_steps = no_steps.or(self.is_off.then_some("the check was turned off"));
             let say = self.records.note(&id, &o, now, spread);
             tell(&id, &o, &say, no_steps);
             let vms = self.vms.clone();
@@ -263,7 +300,7 @@ fn tell(id: &str, o: &Outcome, say: &Say, no_steps: Option<&str>) {
     let unsaid = say.unsaid;
     match say.line {
         None => {}
-        Some(None) => info!(vm = %id, ?role, unsaid, "disk check: the VM's disk answers again"),
+        Some(None) => info!(vm = %id, ?role, unsaid, "disk check: the VM is well again"),
         Some(Some(kind @ (Kind::Failed | Kind::Untried))) => {
             let (Verdict::Failed(error) | Verdict::CantTell(Why::Untried(error))) = &o.verdict
             else {
@@ -274,13 +311,22 @@ fn tell(id: &str, o: &Outcome, say: &Say, no_steps: Option<&str>) {
         Some(Some(Kind::Slow)) => {
             warn!(vm = %id, ?role, on_copy, unsaid, "disk check: the VM's disk has been slow for 10 minutes")
         }
-        Some(Some(kind)) => error!(
+        // Of one VM; an alert for the host is [`HeldUp`]'s.
+        Some(Some(kind @ Kind::Host)) => info!(
             vm = %id, ?role, verdict = kind.word(), on_copy, unsaid,
-            then = match (kind, no_steps) {
-                (Kind::Guest, None) => "a pause and resume, if it still hangs",
-                (Kind::Guest, Some(why)) => why,
-                _ => "nothing is done about it",
-            },
+            device = device.map(|d| d.number.as_str()), open_requests = device.map(|d| d.open),
+            firecracker_answers = signals.map(|s| s.firecracker_answers),
+            waits_for_disk = signals.map(|s| s.waits_for_disk),
+            "disk check: the host holds up the VM's disk; nothing is done about it"
+        ),
+        // It says nothing about the disk: a guest that keeps all its CPUs busy is silent too.
+        Some(Some(kind @ Kind::Silent)) => warn!(
+            vm = %id, ?role, verdict = kind.word(), on_copy, unsaid,
+            "disk check: the VM's agent doesn't answer; nothing is done about it here"
+        ),
+        Some(Some(kind @ Kind::Guest)) => error!(
+            vm = %id, ?role, verdict = kind.word(), on_copy, unsaid,
+            then = no_steps.unwrap_or("a pause and resume, if it still hangs"),
             device = device.map(|d| d.number.as_str()), open_requests = device.map(|d| d.open),
             firecracker_answers = signals.map(|s| s.firecracker_answers),
             waits_for_disk = signals.map(|s| s.waits_for_disk),
@@ -320,6 +366,55 @@ impl HostAlert {
             self.is_said = false;
             info!("disk check: the host's disk answers again");
         }
+    }
+}
+
+/// One alert for all VMs that the host holds up while its own write is well.
+struct HeldUp {
+    /// When `most` was begun.
+    since: Instant,
+    /// The highest number said in this hour.
+    most: usize,
+    /// The last number said, none since the line that it is over.
+    said: usize,
+    limit: Limit,
+}
+
+impl HeldUp {
+    fn new(now: Instant) -> Self {
+        Self {
+            since: now,
+            most: 0,
+            said: 0,
+            limit: Limit::new(now),
+        }
+    }
+
+    /// Said once an hour, when it begins again and when it is more; the last two within a limit. Twice the
+    /// hour's highest number is said whatever the limit: guests that look held up on and off can use up
+    /// its lines, but not hide that the host holds up many more.
+    fn look(&mut self, vms: usize, now: Instant) {
+        if vms == 0 {
+            if std::mem::take(&mut self.said) > 0 {
+                info!("disk check: the host holds up no VM's disk any more");
+            }
+            return;
+        }
+        if now.duration_since(self.since) >= records::HOUR {
+            self.most = 0;
+        }
+        let is_far_more = vms >= (2 * self.most).max(1);
+        if !is_far_more && (vms <= self.said || self.limit.may_say(now).is_none()) {
+            return;
+        }
+        if self.most == 0 {
+            self.since = now;
+        }
+        (self.most, self.said) = (self.most.max(vms), vms);
+        error!(
+            vms,
+            "disk check: the host holds up VMs' disks; nothing is done about it"
+        );
     }
 }
 

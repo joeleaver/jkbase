@@ -261,6 +261,7 @@ async fn make_setup_link(
         tenant_id: &tenant.id,
         platform_domain: &platform,
         operator: state.is_admin_request(&headers),
+        first: None,
     };
     let (secret, now) = (
         crate::auth::generate_setup_secret(),
@@ -315,6 +316,7 @@ async fn cancel_setup_link(
         tenant_id: &tenant.id,
         platform_domain: &platform(&state),
         operator: state.is_admin_request(&headers),
+        first: None,
     };
     let now = crate::auth::timestamp();
     match state.store.cancel_mailbox_setup(&id, by, &address, now) {

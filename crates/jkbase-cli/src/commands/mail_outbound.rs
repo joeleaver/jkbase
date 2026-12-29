@@ -367,6 +367,15 @@ pub(super) async fn run_suppression(cmd: SuppressionCommand) -> anyhow::Result<(
     Ok(())
 }
 
+/// Why a send failed, or why it hasn't gone yet.
+fn log_detail(r: &Value) -> String {
+    match (r["reason"].as_str(), r["waiting"]["reason"].as_str()) {
+        (Some(failed), _) => failed.into(),
+        (None, Some(why)) => format!("waiting: {why}"),
+        (None, None) => String::new(),
+    }
+}
+
 pub(super) async fn run_log(
     project: Option<String>,
     failed: bool,
@@ -385,7 +394,7 @@ pub(super) async fn run_log(
     }
     for r in &rows {
         let to = r["recipients"].as_array().map(|a| a.len()).unwrap_or(0);
-        let detail = r["reason"].as_str().unwrap_or("");
+        let detail = log_detail(r);
         let sent = r["sent"].as_object().map_or(0, |m| m.len());
         println!(
             "  {}  {}  {:<9}  from {}  sent {sent}/{to}  {detail}",
@@ -415,7 +424,7 @@ pub(super) async fn run_log(
 
 #[cfg(test)]
 mod tests {
-    use super::{stream_arg, suppression_url};
+    use super::{log_detail, stream_arg, suppression_url};
 
     #[test]
     fn every_stream_can_be_named() {
@@ -424,6 +433,17 @@ mod tests {
         }
         assert!(stream_arg(None).unwrap().is_null());
         assert!(stream_arg(Some("bulk".into())).is_err());
+    }
+
+    #[test]
+    fn the_log_says_why_a_message_waits() {
+        let row = |j| log_detail(&j);
+        let held = serde_json::json!({"state": "authorized",
+            "waiting": {"reason": "sending is paused", "since_unix": 1}});
+        assert_eq!(row(held), "waiting: sending is paused");
+        let failed = serde_json::json!({"state": "failed", "reason": "MessageRejected"});
+        assert_eq!(row(failed), "MessageRejected");
+        assert_eq!(row(serde_json::json!({"state": "authorized"})), "");
     }
 
     /// `/`, `?` and `#` are legal in a local part: they stay inside the address's one segment.

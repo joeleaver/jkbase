@@ -169,6 +169,64 @@ async fn owner_routes_are_owner_scoped() {
     assert_eq!(v.as_array().unwrap().len(), 1);
 }
 
+/// The owner's log says why a message waits, without a word about the platform, and is written only
+/// when that changes; a finished message waits for nothing.
+#[tokio::test]
+async fn the_log_says_why_a_message_waits() {
+    use crate::store::{AuthorizeCtx, test_support::mail_sender};
+    use jkbase_common::mail_edge::AuthorizeResponse;
+    let st = state("waiting");
+    let store = &st.store;
+    let secret = mail_sender(store, "a", "t1", "a.example", true, 1);
+    let req = serde_json::json!({"key_secret": secret, "stream": "transactional",
+        "from": "hi@a.example", "recipients": ["x@d.example"], "size": 10});
+    let ctx = AuthorizeCtx {
+        now: 1,
+        mail_suffix: "m.jkbase.test",
+        web_host: "",
+        mailto: false,
+        host_id: "",
+        gateway: None,
+        burst: &mut |_| true,
+    };
+    let req = serde_json::from_value(req).unwrap();
+    let AuthorizeResponse::Authorized(sent) = store.authorize_mail_send(&req, ctx).unwrap() else {
+        panic!("refused");
+    };
+    let id = sent.send_id;
+    let waiting = |t: u64| {
+        store.check_mail_send(&id, "m.jkbase.test", t).unwrap();
+        let q = Query(LogQuery {
+            limit: None,
+            failed: false,
+        });
+        let r = list_mail_log(State(st.clone()), tenant("t1"), Path("a".into()), q);
+        async { json(r.await).await.1[0]["waiting"].clone() }
+    };
+    assert!(waiting(5).await.is_null());
+    store
+        .set_global_mail_pause(true, "SES trouble", 10)
+        .unwrap();
+    let held = serde_json::json!({"reason": "sending is paused", "since_unix": 10});
+    assert_eq!(waiting(10).await, held);
+    assert_eq!(waiting(400).await, held, "the same wait, not a new one");
+    store.set_global_mail_pause(false, "", 500).unwrap();
+    store
+        .pause_mail_outbound("a", None, "note to self", 500)
+        .unwrap();
+    let why = waiting(500).await["reason"].clone();
+    assert_eq!(
+        why,
+        "outbound mail is paused for this project by the operator"
+    );
+    store.unpause_mail_outbound("a", None, 600).unwrap();
+    assert!(waiting(600).await.is_null());
+    store.pause_mail_outbound("a", None, "", 700).unwrap();
+    assert!(!waiting(700).await.is_null());
+    store.fail_mail_send(&id, None, "expired", 800).unwrap();
+    assert!(waiting(800).await.is_null());
+}
+
 #[test]
 fn every_stream_can_be_paused_by_name() {
     let body = |j: &str| serde_json::from_str::<PauseBody>(j).map(|b| b.stream);

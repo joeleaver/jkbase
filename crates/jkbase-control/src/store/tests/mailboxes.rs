@@ -520,7 +520,7 @@ fn the_log_says_who_and_what_and_ends_somewhere() {
         [
             "t1 change jo@a.example +x@a.example",
             "t1 add jo@a.example quota 2048 MiB, +postmaster@a.example, +abuse@a.example",
-            "t1 enable  ",
+            "operator enable  ",
         ]
     );
     let txn = s.db.begin_write().unwrap();

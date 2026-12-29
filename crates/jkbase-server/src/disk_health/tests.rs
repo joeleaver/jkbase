@@ -86,6 +86,27 @@ async fn hear_at(checks: &mut Checks, id: &str, incarnation: u64, verdict: Verdi
     .await;
 }
 
+/// The last questions may end with "guest" after the check was turned off.
+#[tokio::test]
+async fn turned_off_it_begins_no_step() {
+    let host = Host::new();
+    let _fc = host.run_vm(APP).await;
+    let guest = host.guest(APP, &[]).await;
+    let mut checks = Checks::new(Arc::new(vms_of(&host)));
+    checks.round().await;
+    let n = host.plat().await.vm_incarnations.current(APP).unwrap();
+    let log = Kept::default();
+    let _log = log.capture();
+    checks.is_off = true;
+    hear(&mut checks, APP, n, Verdict::Guest).await;
+    assert_eq!(log.count("the check was turned off"), 1);
+    assert!(!guest.was_asked("disk="));
+    // As it would have.
+    checks.is_off = false;
+    hear(&mut checks, APP, n, Verdict::Guest).await;
+    assert!(guest.was_asked("disk="));
+}
+
 /// Only "guest" has the VM looked at once more, for a step, and as this guest doesn't hang, none is taken.
 /// Nobody but Firecracker's `GET /` hears of any other verdict. The VM, its process, its lock, its disk and
 /// the platform's account of it are as before.
@@ -221,6 +242,48 @@ async fn a_vm_that_a_move_asks_is_left_out() {
     drop(turn);
     round(&mut checks).await;
     assert!(guest.was_asked("disk="));
+}
+
+/// While the file is there, or can't be looked for, no VM is asked. A question on its way goes on to its
+/// end, and until then its VM isn't asked again.
+#[tokio::test]
+async fn a_file_turns_it_off_and_on_again() {
+    let host = Host::new();
+    let _fcs = (host.run_vm(APP).await, host.run_vm(OTHER).await);
+    let stalls = host.guest(APP, &["disk="]).await;
+    let other = host.guest(OTHER, &[]).await;
+    let mut checks = Checks::new(Arc::new(vms_of(&host)));
+    checks.round().await;
+    let file = host.dir.path().join(vms::OFF_FILE);
+    std::fs::write(&file, "").unwrap();
+    checks.records.hurry();
+    checks.round().await;
+    assert!(checks.asked.is_empty() && !other.was_asked("disk="));
+    std::fs::remove_file(&file).unwrap();
+    checks.round().await;
+    checks.records.hurry();
+    checks.round().await;
+    until("they are asked", async || {
+        stalls.was_asked("disk=") && other.was_asked("disk=")
+    })
+    .await;
+    // A link to itself.
+    std::os::unix::fs::symlink(&file, &file).unwrap();
+    until("the other's ends", async || {
+        checks.round().await;
+        checks.askers.len() == 1
+    })
+    .await;
+    assert!(checks.is_off);
+    std::fs::remove_file(&file).unwrap();
+    checks.round().await;
+    assert!(checks.is_off && checks.askers.len() == 1);
+    checks.asked.abort_all();
+    until("it is on again", async || {
+        checks.round().await;
+        !checks.is_off
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -405,6 +468,40 @@ fn one_alert_for_the_host_and_one_when_it_is_over() {
 }
 
 #[test]
+fn one_alert_for_all_vms_that_the_host_holds_up() {
+    let log = Kept::default();
+    let _log = log.capture();
+    let (alert, over) = ("holds up VMs' disks", "no VM's disk any more");
+    let now = Instant::now();
+    let mut held_up = HeldUp::new(now);
+    let mut said = |vms, now| {
+        held_up.look(vms, now);
+        (log.count(alert), log.count(over))
+    };
+    assert_eq!(said(0, now), (0, 0));
+    // As one check after the other finds it.
+    for (vms, alerts) in [(1, 1), (1, 1), (2, 2), (3, 3), (2, 3), (3, 3), (5, 4)] {
+        assert_eq!(said(vms, now), (alerts, 0), "{vms}");
+    }
+    assert_eq!(said(0, now), (4, 1));
+    // Begun again it is said again, also with fewer: the last line was that it is over.
+    assert_eq!(said(4, now), (5, 1));
+    assert_eq!(said(0, now), (5, 2));
+    // On and off it uses up the limit, but not the line for many more.
+    for _ in 0..50 {
+        said(1, now);
+        said(0, now);
+    }
+    let (alerts, overs) = said(9, now);
+    assert_eq!(alerts, 2 + records::LINES as usize);
+    assert_eq!(said(10, now), (alerts + 1, overs));
+    let later = now + records::HOUR;
+    assert_eq!(said(1, later), (alerts + 2, overs));
+    assert_eq!(said(1, later), (alerts + 2, overs));
+    assert_eq!(said(0, later), (alerts + 2, overs + 1));
+}
+
+#[test]
 fn each_kind_has_its_line_and_says_what_is_done() {
     let say = |line| Say {
         line,
@@ -425,13 +522,31 @@ fn each_kind_has_its_line_and_says_what_is_done() {
     );
     assert!(had.contains("had them") && !had.contains("pause"), "{had}");
     let nothing = "nothing is done";
-    for (kind, v, then) in [
-        (Kind::Host, Verdict::Host { own: false }, nothing),
-        (Kind::Guest, Verdict::Guest, "a pause and resume"),
-        (Kind::Silent, Verdict::Silent, nothing),
+    for (kind, v, level, what, then) in [
+        (
+            Kind::Host,
+            Verdict::Host { own: false },
+            "INFO",
+            "the host holds up",
+            nothing,
+        ),
+        (
+            Kind::Guest,
+            Verdict::Guest,
+            "ERROR",
+            "disk doesn't answer",
+            "a pause and resume",
+        ),
+        (
+            Kind::Silent,
+            Verdict::Silent,
+            "WARN",
+            "agent doesn't answer",
+            nothing,
+        ),
     ] {
         let line = told(v, say(Some(Some(kind))));
-        for part in ["ERROR", "shop.db", "Db", kind.word(), then] {
+        for part in [level, what, "shop.db", "Db", kind.word(), then] {
             assert!(line.contains(part), "{part}: {line}");
         }
         assert_eq!(line.lines().count(), 1);
@@ -441,7 +556,7 @@ fn each_kind_has_its_line_and_says_what_is_done() {
     let untried = Verdict::CantTell(Why::Untried("taken".into()));
     assert!(told(untried, say(Some(Some(Kind::Untried)))).contains("taken"));
     assert!(told(Verdict::Slow, say(Some(Some(Kind::Slow)))).contains("slow"));
-    assert!(told(Verdict::Well, say(Some(None))).contains("answers again"));
+    assert!(told(Verdict::Well, say(Some(None))).contains("is well again"));
     let would = Say {
         would_restart: true,
         ..Say::default()

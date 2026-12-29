@@ -2,7 +2,7 @@
 //! files limit finds an owner's projects without scanning every row on each reservation.
 //!
 //! Written in the transactions that create and remove a [`PROJECTS`] row. No other write can
-//! move a project between owners: [`Store::update_project`] refuses a `tenant_id` change. A
+//! move a project between owners: no write to an existing row changes its `tenant_id` (`project_writes`). A
 //! binary from before the index (or a restored older snapshot) leaves it behind, so
 //! [`reconcile`] rebuilds it at open, and readers still check each entry against its row.
 

@@ -8,6 +8,7 @@ fn says_what_it_can_do_with_no_configuration() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
-    // No name yet: added by the PR that makes the thing work, and here with it.
-    assert_eq!(out.stdout, b"jkbase-capabilities v1\nend 0\n");
+    // A name is added by the PR that makes the thing work, and here with it.
+    let want = "jkbase-capabilities v1\nmailboxes\nend 1\n";
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), want);
 }

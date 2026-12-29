@@ -15,6 +15,7 @@ fn sidecars_written_only_when_present() {
     assert!(!dir.join("_sites.json").exists());
     assert!(!dir.join("_schedules.json").exists());
     assert!(!dir.join("_slow.json").exists());
+    assert!(!dir.join("_access.json").exists());
 }
 
 #[test]
@@ -30,6 +31,25 @@ fn slow_sidecar_carries_the_validated_set() {
     .unwrap();
     assert!(set.is_slow("pw-assets", "raw/a"));
     assert!(!set.is_slow("pw-assets", "a"));
+}
+
+#[test]
+fn access_sidecar_carries_the_validated_map() {
+    use jkbase_common::config::{AccessClass, AccessMap};
+    let of = |toml: &str| render_sidecars(&toml::from_str::<ProjectConfig>(toml).unwrap());
+    let sidecars =
+        of("[storage.public]\nassets = [\"\"]\n[storage.private]\nassets = [\"drafts/\"]\n")
+            .unwrap();
+    let (_, bytes) = sidecars
+        .iter()
+        .find(|(p, _)| p == Path::new("_access.json"))
+        .unwrap();
+    let map = AccessMap::from_sidecar(bytes).unwrap();
+    assert_eq!(map.class("assets", "a"), AccessClass::Public);
+    assert_eq!(map.class("assets", "drafts/a"), AccessClass::Private);
+    assert!(
+        of("[storage.slow]\nassets = [\"raw/\"]\n[storage.public]\nassets = [\"\"]\n").is_err()
+    );
 }
 
 #[test]

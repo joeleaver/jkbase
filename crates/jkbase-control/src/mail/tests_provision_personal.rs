@@ -291,18 +291,30 @@ async fn a_revoke_takes_it_along() {
 /// put back and asked about before a letter goes.
 #[tokio::test]
 async fn a_teardown_cut_short_leaves_nothing_ready() {
-    let t = T::on().await;
-    t.pass(11).await;
-    t.store.revoke_mail("a", "", 12).unwrap();
-    t.fail("delete_identity");
-    t.pass(13).await;
-    assert!(!t.row().personal_ready(A));
-    t.heal();
-    t.store.approve_mail("a", "", 14).unwrap();
-    t.enable("a", "t1");
-    let calls = t.pass(15).await;
-    assert!(calls.contains(&format!("associate {} {A}", t.ps())));
-    assert!(t.row().personal_ready(A));
+    for cut in ["delete_identity", "delete_tenant"] {
+        let t = T::on().await;
+        t.pass(11).await;
+        t.store.revoke_mail("a", "", 12).unwrap();
+        t.fail(cut);
+        t.pass(13).await;
+        let row = t.row();
+        assert!(!row.personal_ready(A));
+        // Nor for the apps: the identity is in no tenant now, or the first tenant is half gone.
+        match cut {
+            "delete_identity" => assert_eq!(row.identities[A].dom_id, ""),
+            _ => assert!(!row.takes(Stream::Transactional)),
+        }
+        t.heal();
+        t.store.approve_mail("a", "", 14).unwrap();
+        t.enable("a", "t1");
+        let calls = t.pass(15).await;
+        for s in Stream::ALL {
+            assert!(calls.contains(&format!("associate {} {A}", t.tenant(s))));
+            assert!(t.row().takes(s));
+        }
+        assert!(t.row().personal_ready(A));
+        assert_ne!(t.row().identities[A].dom_id, "");
+    }
 }
 
 /// The provider lost the tenant: made again, with every domain, and paused before it is used.

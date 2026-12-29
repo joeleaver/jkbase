@@ -506,6 +506,9 @@ for the copy that VM was given. Anything that isn't exactly an answer, and a VM 
 So is the engine being killed at any point, and any table, field or format this version doesn't know. None of that is ever recorded as good or bad:
 a person is told every day until a check comes to an end. Until the item has a good copy such copies are all kept, however old, and only a person can give one up (docs/keeper.md).
 
+**A control-store copy may hold tables its own server doesn't know,** after going back to an older one. They are copied whole and the copy is marked, if they are
+of one of the two kinds all our tables have; with any other the copy fails. Only a server that knows every table restores it. What that means for the checks: [keeper.md](keeper.md#after-going-back-to-an-older-server).
+
 | Kind | Good means |
 |---|---|
 | Files index, layouts 4 to 6 | The database passes its integrity check (a checksum on every page), every rule a restore holds it to is kept, and the index and the part lists say the same of every part: file, version, sizes, checksums and encoding, compared as a restore compares them. |
