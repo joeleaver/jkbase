@@ -201,9 +201,10 @@ On the Overboard card's figures, Playweft's engine drops from 37.8 MB to 9.1 MB 
   without warning.
 - A static-only project no longer needs waking at all. Later, it may not need a VM.
 - For a project that also has servers, an HTML page starts the wake in the background while the proxy
-  answers at once, so the page's first API call finds the VM up or nearly up. Images and scripts don't, nor
-  do error pages. The existing wake limits apply, and one such wake runs per project at a time. **Built:**
-  `jkbase-proxy/src/edge/sleeping.rs`. "Also has servers" means a route to a server or a function.
+  answers, since the page's first call to the app follows. Other files don't, nor do error pages; a page still
+  good in the visitor's cache (304) does. The existing wake limits apply, and one such wake runs per project at a
+  time. **Built:** `edge/sleeping.rs`. Having servers means a `[routes]` entry: functions reached only at
+  `/functions/<name>` don't start it, so the first call to one waits for the whole wake.
 - A request the proxy serves keeps a **running** VM awake, as it does today, so a VM doesn't go to sleep under
   someone using the site.
 

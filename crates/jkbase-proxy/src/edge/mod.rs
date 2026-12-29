@@ -289,6 +289,7 @@ impl EdgeInner {
         };
         let edge = self.clone();
         let pid = project_id.to_string();
+        let looked_up = served.deployment_id.clone();
         let job = move |d: &disk::Disk| {
             resolve::resolve(edge.hosting.fd(d), &edge.tables, &pid, &served, &request)
         };
@@ -310,6 +311,13 @@ impl EdgeInner {
                 return None;
             }
         };
+        // The lookup may have waited: a deploy, a delete or the bandwidth cap since then counts.
+        let current = self.served.get(project_id);
+        if current.is_none_or(|now| now.deployment_id != looked_up)
+            || self.is_over_quota(project_id)
+        {
+            return None;
+        }
         let head_bytes = response_head_bytes(&answer);
         let pid: Arc<str> = Arc::from(project_id);
         let sending = visitor.map(|v| v.sending());

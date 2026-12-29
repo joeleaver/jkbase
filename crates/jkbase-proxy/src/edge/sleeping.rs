@@ -8,7 +8,9 @@
 //! page's first call to the app is about to ask for it. One such wake runs per project, through the
 //! same gate as any other (bandwidth block, back-off after a failure).
 
-use super::{EdgeInner, EdgeMode, SLEEPING_LOOKUP_WAIT, Visitor, request_head_bytes, resolve};
+use super::{
+    EdgeInner, EdgeMode, LOOKUP_WAIT, SLEEPING_LOOKUP_WAIT, Visitor, request_head_bytes, resolve,
+};
 use crate::SharedState;
 use crate::body::ProxyBody;
 use hyper::{Method, Request, Response, StatusCode, header};
@@ -29,6 +31,12 @@ pub(crate) async fn answer_sleeping<B>(
     let (served, request) = edge.candidate(project_id, site, req)?;
     let request_bytes = request_head_bytes(req);
     let visitor = req.extensions().get::<Visitor>().cloned();
+    // Until the tables are read this may be a request for the app, whose wake shouldn't wait long.
+    let wait = if edge.tables.get(&served.deployment_id).is_some() {
+        SLEEPING_LOOKUP_WAIT
+    } else {
+        LOOKUP_WAIT
+    };
     let resp = edge
         .serve(
             project_id,
@@ -36,7 +44,7 @@ pub(crate) async fn answer_sleeping<B>(
             request,
             request_bytes,
             visitor,
-            SLEEPING_LOOKUP_WAIT,
+            wait,
         )
         .await?;
     if req.method() == Method::GET && is_page(&resp) && resolve::has_app(&edge.tables, &served) {
