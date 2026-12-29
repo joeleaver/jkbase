@@ -200,9 +200,10 @@ jobs:
         with:
           cache: tests
       - uses: ./.github/actions/nextest
+      # It prints every test's time: one that has become quick can leave the list.
       - name: Slow tests
         run: |
-          cargo nextest run --workspace --profile ci --no-tests warn \
+          cargo nextest run --workspace --profile ci --no-tests warn --final-status-level pass \
             -E "($WHICH) & ($(python3 tools/ci/slow.py filter))"
 
   # The required check for all of the above. It runs whatever happened to them (a skipped required

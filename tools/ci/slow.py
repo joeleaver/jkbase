@@ -54,7 +54,9 @@ def limit(junit, measure=alone):
     slow = over(times(junit))
     if slow:
         print(f"over {LIMIT:.0f} s beside other tests, measured again alone: {len(slow)}", flush=True)
-        slow = over(measure(slow, junit))
+        # The best of three: a busy machine makes a test slower, and nothing makes it quicker than it is.
+        for _ in range(3):
+            slow = over(measure(slow, junit)) if slow else slow
     for (binary, test), s in sorted(slow.items()):
         print(
             f"::error::{binary} {test} takes {s:.1f} s, over the {LIMIT:.0f} s limit: make it quick "
