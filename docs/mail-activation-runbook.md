@@ -591,6 +591,7 @@ the code. The pass has run when `jkbase`'s log shows `mail provisioning pass` wi
   cd ~/jkbase && git pull --ff-only && source ~/.cargo/env && source tools/join-ops-cgroup.sh
   cargo build --release -p jkbase-mail 2>&1 | tail -3
   sudo install -m 0755 -o root -g root target/release/jkbase-mail /usr/local/bin/jkbase-mail
+  sudo jkbase-start-check judge edge    # must pass before the restart
   sudo systemctl restart jkbase-mail && systemctl is-active jkbase-mail
   ```
   Then run `./tools/deploy-server.sh ubuntu@54.39.17.150` from Joe's machine. Its `git pull` is
@@ -616,15 +617,15 @@ All times UTC, 2026-12-29.
 | Rehearsal 1 | Steps 3.4 and 6.1 on a test machine (systemd 259) | Units verified; the sockets opened; the edge didn't start (key file mode, fixed in PR 347). |
 | Rehearsal 2 | Step 4 in the release lab, with dummy keys and no way out | The server started with the settings, refused a loose token file, went back, on again, and off again. About 7,850 visits, none failed. |
 | Rehearsal 3 | Step 6.1 and the whole edge's switch-off, against that server (05:46) | The edge started, answered on :25 through the server, outlived a restart of the server, restarted, and stopped cleanly. Not covered: AWS, a VM on :587, systemd 255. |
-| 10 | SNS topic and both alarms | Created and read back. The e-mail subscription waits for Joe's click. |
+| 10 | SNS topic and both alarms | Created and read back; both `OK` after the tests. The e-mail subscription waits for Joe's click. |
 
 | 4 | Settings written 07:09:51, restart 07:11:26 | DNS provider ready, 4 records created, 0 failed. Certificate for `mx.jkbase.app` arrived (to 2027-03-29). SES identity for `unsub.m.jkhost.app` created 07:16:37. |
 | 1 | Edge built from `9f597abb`, in a checkout of its own (`~/jkbase-mail-src`), not `~/jkbase` | 3 min 56 s. The server went to the same commit at 07:24:01. |
 | 3.4 | Units installed (07:30:13) | Verified; the drop-in differs from the unit only by the submission flags. |
 | 6.1 | Edge started and enabled (07:30:24) | All three units active, right addresses, STARTTLS certificate installed, no errors, `jkbase` untouched. |
 | 6.2 | ufw opened for port 25 (about 07:32) | 4 of 6 outside places connected; 2 timed out. A foreign recipient gets `550 relay not permitted`. |
-| 7.1 to 7.4 | App deployed, mail approved, domain added and verified, outbound approved (07:32 to 07:34) | SES tenants and identity created, 3 records published, 0 failed. SES's own DKIM and MAIL FROM status wasn't read. |
-| 7.5 | Simulator sends (07:36 and 07:37) | `delivery` and `bounce` in the mail log; the bounce address is suppressed. |
+| 7.1 to 7.4 | App deployed, mail approved, domain added and verified, outbound approved (07:32 to 07:34) | SES tenants and identity created, 3 records published, 0 failed. Read at SES afterwards: verified, DKIM `SUCCESS`, MAIL FROM `SUCCESS`. |
+| 7.5 | Simulator sends (07:36 and 07:37) | `delivery` and `bounce` in the mail log; the bounce address is suppressed. After all the tests, the events queue and its DLQ were both empty. |
 | 7.6 | Marketing to the simulator (07:39) | Delivered. The `List-Unsubscribe` headers weren't read. |
 | 7.7, 8 | The app to its own address, by the API and by :587 (07:37) | Both arrived signed (`sig ok`), with SPF, DKIM (`d=mailtest.joeleaver.com`) and DMARC passing. An address not in `recipients` gets `550`. SES also mails a bounce notice to the `from` address, so the app gets those too. |
 | 9 | :587 from the app's VM (07:37) | `250 2.0.0 queued`, delivered. From the host itself: nothing. Not tried: an unapproved project's VM. |
