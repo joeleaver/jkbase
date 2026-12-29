@@ -158,6 +158,11 @@ where
     let fc = vm.process().unwrap();
     let rec = record(ID, fc.pid, fc.starttime, &disk.path);
     handoff::write(&jkbase_common::vm_paths::run(&on, ID), ID, &rec).unwrap();
+    // And as after one: until then the server itself holds the loop, and no copy could leave it.
+    plat.data_disk
+        .set_writer_pid(ID, &token, fc.pid)
+        .await
+        .unwrap();
     plat.disk_tokens.insert(ID.into(), token);
     plat.vms.insert(ID.into(), vm);
     plat.vm_states.insert(ID.into(), VmLifecycle::Running);
