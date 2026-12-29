@@ -118,11 +118,18 @@ fn generation_of(
     })
 }
 
+/// Unreadable counts as stopped, which the next change to it replaces.
 fn read_everyone(table: &impl ReadableTable<&'static str, &'static [u8]>) -> Result<Everyone> {
-    Ok(match table.get(EVERYONE)? {
-        Some(row) => serde_json::from_slice(row.value())?,
-        None => Everyone::default(),
-    })
+    let Some(row) = table.get(EVERYONE)? else {
+        return Ok(Everyone::default());
+    };
+    Ok(serde_json::from_slice(row.value()).unwrap_or_else(|e| {
+        tracing::error!(error = %e, "the static edge's switch is unreadable; the edge is stopped");
+        Everyone {
+            stopped: true,
+            answers: None,
+        }
+    }))
 }
 
 fn read_settings(
