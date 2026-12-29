@@ -102,6 +102,9 @@ Other names must answer as before: a project's site, `api.`, `storage.`, and `fi
 
 1. Set `JKBASE_FILES_ADDRESS=false` and restart. The names are nobody's again, and nothing renews the
    certificate. Nothing is written anywhere, so there is nothing to undo.
+   Limits set for single projects stay in their quotas. A server from before there were such limits ignores them,
+   and drops both from a project's quota whenever it writes it, whatever limit is being set. After going forward again,
+   look at `jkbase quota <project>` and set them anew where they are gone.
 2. Leave the DNS records. To remove them after all, take `*.files.<platform>` away first, and
    `files.<platform>`, if there is one, last, once no `_acme-challenge.files.<platform>` record is left either.
 
@@ -133,18 +136,20 @@ one doesn't end anything: downloads under way finish with the version they start
   ```
 
   Requests take 1 to 50000 a second, downloads 1 to 8192; `0` returns the default. Tenants can't set either. Under a
-  lowered limit running downloads go on, and new ones wait for room as at any full limit.
+  lowered limit running downloads go on. Once the project is asked for another, its slow ones end, without a new one
+  in their place, until it is down to the limit; while too few are slow, new ones get 503.
 - **Downloads at once.** A project may hold the same part of its 1024 as is free of the 8192: with half of all taken, 512.
-  A project with a limit of its own shares the same way: even at 8192 it holds at most half of all.
   At that point, a new download takes the place of the project's slowest one that took less than 32 KiB a second over
   the last 30 seconds it kept the server waiting. If the project has none, the place comes from the project with the
   most downloads, if that has over twice as many and the new one's project holds less than its whole limit. Without a
-  slow one the answer is 503. While there is room, nobody is
-  ended for being slow, down to the 64 KiB a minute.
-- **A stranger can still hold one project's downloads.** About 35 new stalled connections a second, each opened again
-  before its first 30 seconds are over, keep all 1024 of its places, as none of them counts as slow yet. Nor does
-  anything end a visitor who still waits for a lookup. That project's visitors then get 503; other projects keep their
-  own places.
+  slow one the answer is 503. The server looks for slow ones once a second per project, so one that has just become slow
+  may make room a second later. While there is room, nobody is ended for being slow, down to the 64 KiB a minute.
+  A project with a limit of its own shares the same way: even at 8192 it holds at most half of all.
+- **A stranger can still hold one project's downloads.** At the default limit, about 35 new stalled connections a
+  second, each opened again before its first 30 seconds are over, keep all its places, as none of them counts as slow
+  yet; a higher limit takes more in proportion. Nor does anything end a visitor who still waits for a lookup. That
+  project's visitors then get 503. Other projects keep places of their own, but fewer, as everybody's allowance shrinks
+  with what is taken in all: one project at the default limit takes about a ninth off it, one at 8192 half.
 - **Opening a store.** A project's index is opened at its first request after a restart. An upgrade
   (`tools/deploy-server.sh`) leaves the open ones needing no repair. After a crash or a power loss, for one the upgrade
   had no time for, or after any other restart that didn't get all VMs to sleep in time, a large index is read from end
