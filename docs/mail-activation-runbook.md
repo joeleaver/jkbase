@@ -559,6 +559,8 @@ Turn it back on in the reverse order: enable and start the sockets, then the ser
 
 ## After activation
 
+- **Stopping `jkbase` to work on it: stop the edge first** (the three units of step 11's "whole edge"). The edge's unit
+  has `Wants=jkbase.service`, so starting the edge, or systemd restarting it after a crash, starts a stopped `jkbase` too.
 - **Upgrades: the edge first, never the server first.** A new `jkbase-server` with an old edge
   loses mail. The old edge has already answered `250` to the sender (so the sender won't retry), and
   then the new server rejects what the old edge hands it (PR #174, edge trust). So upgrade the edge
