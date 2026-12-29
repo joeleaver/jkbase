@@ -25,6 +25,9 @@ impl ObjectStore {
     /// The SHA-256 of `bucket/key`'s content now, lowercase hex: as recorded, or worked out from
     /// all its bytes and recorded. The caller compares sizes first, and accounts for the read if
     /// the object is on the slow tier.
+    ///
+    /// Reads the whole object at full speed, each time it is asked while nothing is recorded: for
+    /// the host's own jobs, one at a time per project, never for a request of a tenant's.
     pub async fn object_sha256(&self, bucket: &str, key: &str) -> Result<String> {
         self.sha256_of(bucket, key, &ReadLimit::none(), true).await
     }

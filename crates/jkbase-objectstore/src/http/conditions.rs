@@ -15,8 +15,7 @@ const UNSUPPORTED: [&str; 6] = [
     "x-amz-copy-source",
 ];
 
-fn is_unsupported(name: &HeaderName) -> bool {
-    let name = name.as_str();
+fn is_unsupported(name: &str) -> bool {
     UNSUPPORTED.contains(&name) || name.starts_with("x-amz-copy-source-")
 }
 
@@ -25,22 +24,29 @@ fn is_unsupported(name: &HeaderName) -> bool {
 pub fn conditional_header(headers: &HeaderMap) -> Option<&HeaderName> {
     headers
         .keys()
-        .find(|name| *name == header::IF_NONE_MATCH || is_unsupported(name))
+        .find(|name| *name == header::IF_NONE_MATCH || is_unsupported(name.as_str()))
 }
 
 /// The header a request must be refused for (501, as S3 answers one it doesn't implement), if any.
+/// It may stand in the query too: that is where SDKs put `x-amz-*` headers in a presigned URL, and
+/// S3 heeds them there.
 /// Reads are left alone. `has_key`: the path names an object, not just a bucket.
 ///
 /// `If-None-Match` is supported as S3 has it: exactly one `*`, on what makes an object, a plain
 /// PUT or CompleteMultipartUpload.
-pub fn unsupported_write_header<'h>(
+pub fn unsupported_write_header(
     method: &Method,
     has_key: bool,
     query: &[(String, String)],
-    headers: &'h HeaderMap,
-) -> Option<&'h HeaderName> {
+    headers: &HeaderMap,
+) -> Option<String> {
     if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
         return None;
+    }
+    let in_query = query.iter().map(|(k, _)| k.to_ascii_lowercase());
+    let mut in_query = in_query.filter(|k| k == "if-none-match" || is_unsupported(k));
+    if let Some(name) = in_query.next() {
+        return Some(name);
     }
     let has = |name: &str| query.iter().any(|(k, _)| k == name);
     // As the handlers dispatch.
@@ -52,11 +58,12 @@ pub fn unsupported_write_header<'h>(
         };
     let mut values = headers.get_all(header::IF_NONE_MATCH).iter();
     let star = values.next().is_some_and(|v| v == "*") && values.next().is_none();
-    if makes_object && star {
-        headers.keys().find(|name| is_unsupported(name))
+    let name = if makes_object && star {
+        headers.keys().find(|name| is_unsupported(name.as_str()))
     } else {
         conditional_header(headers)
-    }
+    };
+    name.map(|name| name.to_string())
 }
 
 /// Whether the write is for a free name only. Past [`refuse_unsupported_writes`], the header says
@@ -72,7 +79,7 @@ pub(super) async fn refuse_unsupported_writes(req: Request, next: Next) -> Respo
     let path = req.uri().path().trim_start_matches('/');
     let has_key = path.split_once('/').is_some_and(|(_, key)| !key.is_empty());
     if let Some(name) = unsupported_write_header(req.method(), has_key, &query, req.headers()) {
-        return s3_error(ObjectError::NotImplemented(name.to_string()));
+        return s3_error(ObjectError::NotImplemented(name));
     }
     next.run(req).await
 }

@@ -94,7 +94,7 @@ impl ObjectStoreService {
             return s3_error(
                 StatusCode::NOT_IMPLEMENTED,
                 "NotImplemented",
-                &format!("the header {name} is not supported on this request"),
+                &format!("{name} is not supported on this request"),
             );
         }
 

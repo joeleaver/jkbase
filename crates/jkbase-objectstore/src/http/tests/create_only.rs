@@ -140,7 +140,8 @@ async fn conditions_not_supported_are_refused_on_writes() {
     let part = format!("/bkt/k?uploadId={uid}&partNumber=1");
     let upload = format!("/bkt/k?uploadId={uid}");
     let before = told.load(Ordering::SeqCst);
-    let refused: &[(&str, &str, &[(&str, &str)])] = &[
+    type Refused<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+    let refused: &[Refused] = &[
         ("PUT", "/bkt/k", &[("if-none-match", "\"abc\"")]),
         ("PUT", "/bkt/k", &[("if-none-match", "")]),
         ("PUT", "/bkt/k", &[STAR, STAR]),
@@ -148,6 +149,8 @@ async fn conditions_not_supported_are_refused_on_writes() {
         ("PUT", "/bkt/k", &[("if-match", "\"abc\"")]),
         ("PUT", "/bkt/k", &[("x-amz-copy-source", "/bkt/other")]),
         ("PUT", "/bkt/k", &[("x-amz-copy-source-if-match", "a")]),
+        ("PUT", "/bkt/k?X-Amz-Copy-Source=%2Fbkt%2Fother", &[]),
+        ("DELETE", "/bkt/k?x-amz-if-match-size=9", &[]),
         ("PUT", &part, &[STAR]),
         ("PUT", "/bkt2", &[STAR]),
         ("POST", "/bkt/k?uploads", &[STAR]),
