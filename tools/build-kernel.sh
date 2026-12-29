@@ -72,8 +72,10 @@ echo "[build-kernel] compiling vmlinux (-j$(nproc))"
 make -j"$(nproc)" vmlinux
 
 # Atomic publish: write a temp then rename, so an interrupted/short copy never
-# leaves a truncated-but-present vmlinux that a freshness check would trust.
-cp -f vmlinux "$OUT.tmp"
+# leaves a truncated-but-present vmlinux that a freshness check would trust. The mode is set here,
+# not left to the umask: a jailed VM refuses a kernel its group could write (`shared` in
+# crates/jkbase-orch/src/vm/jailed.rs).
+install -m 0755 vmlinux "$OUT.tmp"
 mv -f "$OUT.tmp" "$OUT"
 echo "[build-kernel] done: $OUT ($(du -h "$OUT" | cut -f1)), linux $KVER"
 echo "[build-kernel] to adopt: replace .firecracker/vmlinux.bin after the boot/snapshot revalidation gauntlet (WS0)."

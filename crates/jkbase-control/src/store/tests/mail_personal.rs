@@ -37,6 +37,7 @@ pub(super) fn ready() -> (tempfile::TempDir, Store, String) {
 fn streams(s: &Store, streams: &[Stream]) {
     let mut p = s.get_mail_provisioned(&mail_id(s)).unwrap().unwrap();
     p.streams = streams.to_vec();
+    p.provider_paused = streams.iter().map(|s| (*s, false)).collect();
     s.put_mail_provisioned(&p).unwrap();
 }
 

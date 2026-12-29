@@ -7,7 +7,8 @@
 //!   control store.
 //! - **Rows about the lost machine go** ([`Store::move_to_new_host`]): its VMs, their addresses and
 //!   snapshots, its deployments' files, its local database backups. Left in, they name things a
-//!   new machine doesn't have, or has under another meaning (P0-NEWHOST-1).
+//!   new machine doesn't have, or has under another meaning (P0-NEWHOST-1). So does each access
+//!   map, which may be older and wider than the last one in force.
 //! - **Nothing off-host is forgotten.** The catalogue, the delete queue, retire notes and what the
 //!   files limit counts stay: they are about the provider, which still holds it all.
 //! - **All of it or none**: one transaction, data keys included.
@@ -35,6 +36,9 @@ pub(super) const OF_THE_OLD_HOST: &[TableDefinition<&str, &[u8]>] = &[
     DB_BACKUPS,
     DB_BACKUPS_BY_PROJECT,
     DB_RESTORES,
+    // Who may read stored files: the copy may be from before a deploy that took something private
+    // again. Every project must be deployed here anyway, which sets it.
+    ACCESS_MAPS,
     // Sends in flight.
     BACKUP_RESERVED,
 ];

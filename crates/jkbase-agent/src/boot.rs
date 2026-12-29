@@ -90,7 +90,8 @@ pub(crate) fn mount_content_drive(target: &str) {
     }
 }
 
-pub(crate) fn mount_data_disk(device: Option<&str>) {
+/// The disk's root directory, or why it couldn't be mounted. `None`: this VM has no data disk.
+pub(crate) fn mount_data_disk(device: Option<&str>) -> Option<std::io::Result<std::fs::File>> {
     use std::ffi::CString;
     use std::ptr;
 
@@ -102,7 +103,7 @@ pub(crate) fn mount_data_disk(device: Option<&str>) {
     let target = "/mnt/data";
 
     if !std::path::Path::new(device).exists() {
-        return;
+        return None;
     }
 
     let _ = std::fs::create_dir_all(target);
@@ -111,6 +112,7 @@ pub(crate) fn mount_data_disk(device: Option<&str>) {
     let fst = CString::new("ext4").unwrap();
 
     let ret = unsafe { libc::mount(src.as_ptr(), tgt.as_ptr(), fst.as_ptr(), 0, ptr::null()) };
+    let failed = std::io::Error::last_os_error();
     if ret == 0 {
         // Off the boot path: a big grow zeroes new inode tables (~1.5% of the added size) and
         // must not stall agent readiness. ext4 online resize is safe under concurrent writers.
@@ -121,11 +123,10 @@ pub(crate) fn mount_data_disk(device: Option<&str>) {
             }
         });
         let _ = std::fs::create_dir_all("/mnt/data/volumes");
+        Some(std::fs::File::open(target))
     } else {
-        eprintln!(
-            "failed to mount {device} at {target}: {}",
-            std::io::Error::last_os_error()
-        );
+        eprintln!("failed to mount {device} at {target}: {failed}");
+        Some(Err(failed))
     }
 }
 

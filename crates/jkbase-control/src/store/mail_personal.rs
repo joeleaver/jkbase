@@ -1,7 +1,7 @@
 //! Managed mailboxes: the gate of the `personal` stream, mail people write from their mailboxes
 //! (docs/managed-mailboxes-design.md §6).
 //!
-//! **Off in every build:** the server names no mail VM to the edge while mailboxes are switched off
+//! **Off until the operator gives mail VMs memory:** the server names no mail VM to the edge while mailboxes are switched off
 //! (`mail/attest.rs`), and makes no project the stream's tenant at the provider
 //! (`mail/provision_personal.rs`), without which the gate refuses. A send record, a day's counts, a pause or a provisioned row that names `personal`
 //! can't be read by a build from before the stream, so nothing writes one before the switch.
@@ -245,6 +245,7 @@ impl Store {
             state: SendState::Authorized,
             outcomes: BTreeSet::new(),
             mailbox: Some(mailbox),
+            waiting: None,
         };
         Self::add_send_in(&txn, &rec)?;
         txn.commit()?;

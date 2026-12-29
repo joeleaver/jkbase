@@ -228,8 +228,20 @@ async fn pauses_reach_the_provider() {
     // untouched by the stream pause, is paused by it too.
     let m = mk_tenant(&store, "a");
     assert_eq!(rec.take(), vec![format!("set_paused {m} true")]);
+    // Lifted here, and the provider doesn't answer: whether it takes mail is unknown until it does.
     store.set_global_mail_pause(false, "", 15).unwrap();
+    *rec.fail.lock().unwrap() = Some("set_paused".into());
+    provision_pass(&store, &rec, false, 15).await.unwrap();
+    let row = || store.list_mail_provisioned().unwrap().pop().unwrap();
+    assert!(!row().takes(Stream::Transactional) && !row().takes(Stream::Marketing));
+    *rec.fail.lock().unwrap() = None;
     provision_pass(&store, &rec, false, 16).await.unwrap();
+    assert!(row().takes(Stream::Transactional) && row().takes(Stream::Marketing));
+    // When the provider took it, not when it was asked for; the identity is as old as it was.
+    assert_eq!(row().changed[&Stream::Transactional], 16);
+    provision_pass(&store, &rec, false, 17).await.unwrap();
+    assert_eq!(row().changed[&Stream::Transactional], 16);
+    assert_eq!(row().identities["a.example.com"].changed_unix, Some(10));
     assert_eq!(
         rec.take(),
         vec![

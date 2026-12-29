@@ -1219,17 +1219,26 @@ Then, on the server side (`provision.sh` prints these as it finishes):
    ACME_EMAIL=you@example.com
 
    # ACME_DNS_PROVIDER=cloudflare   (default)
-   CLOUDFLARE_API_TOKEN=...
+   CLOUDFLARE_API_TOKEN_FILE=/var/jkbase/secrets/cloudflare-api-token
    CLOUDFLARE_ZONE_ID=...
 
    # …or any RFC2136 (dynamic-update) DNS server — BIND/Knot/PowerDNS/etc:
    # ACME_DNS_PROVIDER=rfc2136
    # RFC2136_NAMESERVER=ns1.your-domain.com:53
    # RFC2136_TSIG_NAME=acme-key
-   # RFC2136_TSIG_SECRET=<base64>          # as in a BIND key file
+   # RFC2136_TSIG_SECRET_FILE=/var/jkbase/secrets/rfc2136-tsig   # holds base64, as in a BIND key file
    # RFC2136_TSIG_ALGORITHM=hmac-sha256    # or hmac-sha384 / hmac-sha512
    # RFC2136_ZONE=your-domain.com          # defaults to --domain
    ```
+   Each secret is a file, alone on one line, owned by root and mode 0600; the server refuses to start
+   on any other. Paste it in, so it reaches neither the shell's history nor `ps`:
+   ```bash
+   sudo sh -c 'umask 077 && cat > /var/jkbase/secrets/cloudflare-api-token'   # paste, Enter, Ctrl-D
+   ```
+   `JKBASE_ADMIN_TOKEN_FILE` gives the platform-operator admin token the same way. The values themselves
+   (`CLOUDFLARE_API_TOKEN=` and so on) still work, but never in the unit's `Environment=`: systemd shows
+   those to every local user ([docs/server-secret-files.md](docs/server-secret-files.md)).
+
    With RFC2136, the host must be able to reach the nameserver (UDP/53, the update target), and the
    zone you update must be the one Let's Encrypt resolves publicly. The same backend issues tenant
    [wildcard domains](#wildcard-domains)' certificates by writing TXT records under
@@ -1291,6 +1300,10 @@ A single `jkbase-server` process is the control plane, the reverse proxy, and th
   any branch), rollbacks, restarts, and database schema changes, restores, backups and queries are
   refused. The cap counts the traffic of all its VMs
   plus the mail it sent, the figure `jkbase usage` shows.
+- **Static files without the VM.** Where the operator has switched it on (`/static-edge`, per project or for
+  everyone), the proxy answers static requests itself from the live deployment, so a sleeping site needs no
+  wake. A page of a project that also has an app wakes it in the background. These bytes count towards the
+  bandwidth cap. Anything else, or over the proxy's limits, goes to the VM.
 - **Per-project microVM.** Each project boots its own kernel under Firecracker + the jailer with a
   content-addressed, layered read-only rootfs (shared Wolfi base + per-language runtime, page-cached
   across tenants) plus a thin app layer. An in-VM `jkbase-agent` mounts the layers, injects secrets,

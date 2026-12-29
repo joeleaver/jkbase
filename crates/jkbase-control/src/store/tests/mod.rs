@@ -2,6 +2,7 @@ use super::*;
 use crate::jose::{self, Claims, VerifyOptions};
 
 mod access_keys;
+mod access_map;
 mod auth_keys;
 mod backup_catalogue;
 mod backup_ledger;

@@ -13,8 +13,9 @@ pub(super) async fn rollback(
     Path(id): Path<String>,
     Json(req): Json<RollbackRequest>,
 ) -> impl IntoResponse {
-    let mut project = match state.store.get_project(&id) {
-        Ok(Some(p)) if p.tenant_id.as_deref() == Some(&tenant.id) => p,
+    // Before the lock too, so that another tenant's deploy never shows as a 409.
+    match state.store.get_project(&id) {
+        Ok(Some(p)) if p.tenant_id.as_deref() == Some(&tenant.id) => {}
         Ok(Some(_)) | Ok(None) => {
             return (
                 StatusCode::NOT_FOUND,
@@ -33,6 +34,15 @@ pub(super) async fn rollback(
             )
                 .into_response();
         }
+    }
+
+    // Reuse the deploy lock so a rollback can't race a concurrent deploy/build/
+    // rollback; the guard releases on drop, even if `do_rollback` unwinds.
+    // The version it is on, and what is left to go back to, are both read under it.
+    let (_guard, mut project) = match DeployLockGuard::try_acquire_project(&state, &id, &tenant.id)
+    {
+        Ok(held) => held,
+        Err(r) => return r.into_response(&id, "a deploy or rollback is already in progress"),
     };
 
     let target = req.version;
@@ -60,13 +70,6 @@ pub(super) async fn rollback(
             .into_response();
     }
 
-    // Reuse the deploy lock so a rollback can't race a concurrent deploy/build/
-    // rollback; the guard releases on drop, even if `do_rollback` unwinds.
-    let _guard = match DeployLockGuard::try_acquire(&state, &id, &tenant.id) {
-        Ok(g) => g,
-        Err(r) => return r.into_response(&id, "a deploy or rollback is already in progress"),
-    };
-
     let result = do_rollback(&state, &mut project, &deploy_path, target).await;
 
     match result {
@@ -93,21 +96,27 @@ pub(super) async fn do_rollback(
     // history, so a refusal leaves it in place.
     validate_deployment_tree(deploy_path)?;
     precheck_deployment(state, &project.id, deploy_path).await?;
+    let access = read_rollback_access(deploy_path)?;
 
     let proj_dir = state.deploy_dir.join(&project.id);
-    // A rollback leaves deploy-only state alone — schedules and the committed slow set.
+    // A rollback leaves deploy-only state alone — schedules and the committed slow set. The access
+    // map it may only narrow.
     let mut before =
         PreActivation::capture(state, project, &proj_dir.join("live"), false, false).await?;
     // Withdrawn before `live` moves, recorded again at the commit point (see `served.rs`).
     before.withdraw_served(state, &project.id)?;
+    if let Err(e) = state.store.stage_rollback_access(project, target, &access) {
+        before.reinstate_served(state, project);
+        return Err(e.context("stage the rollback's access map"));
+    }
+    before.staged_access = Some(target);
     if let Err(e) = swap_live(&proj_dir, deploy_path).await {
+        before.unstage_access(state, project);
         before.reinstate_served(state, project);
         return Err(e.into());
     }
 
-    project.current_version = Some(target);
-    project.state = crate::store::ProjectState::Active;
-    state.store.update_project(project)?;
+    *project = state.store.activate_version(project, target)?;
 
     info!(project_id = %project.id, version = target, "rolled back");
 

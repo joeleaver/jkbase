@@ -22,9 +22,8 @@ pub(super) const JO: &str = "jo@shop.example";
 
 pub(super) fn by() -> By<'static> {
     By {
-        tenant_id: "t1",
         platform_domain: "onbox.example",
-        operator: false,
+        ..jkbase_control::store::test_support::by("t1")
     }
 }
 
@@ -86,6 +85,10 @@ impl Accounts {
                     "account": m.vm_account_id,
                     "shut": self.store.mail_sign_in_shut(&plane.mbx_id).unwrap(),
                 })
+            }
+            ("undelete", address) => {
+                let back = self.store.restore_mailbox("shop", by(), address, now);
+                json!(back.unwrap().err().map(|e| format!("{e:?}")))
             }
             ("password", mailbox_id) => {
                 let what = PasswordRequest {

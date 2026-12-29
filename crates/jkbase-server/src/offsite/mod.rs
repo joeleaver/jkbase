@@ -34,6 +34,8 @@ pub(crate) mod files_send;
 pub(crate) mod keys;
 mod lanes;
 mod late_copies;
+#[cfg(test)]
+pub(crate) mod one_round;
 mod part_lists;
 mod queue;
 pub(crate) mod restore;

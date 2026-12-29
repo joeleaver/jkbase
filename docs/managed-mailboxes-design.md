@@ -96,6 +96,11 @@ and after 3 days (`inbound/dispatch.rs`) [R]. Releases can't be told apart by "h
   `platform-mail-domain` for the server alone. A need is added before the first
   row that depends on it (the first mailbox that may get a `250`; the grant of §9), and first of all to a plain file,
   `<data-dir>/needs`, which every server start writes again from the store (temporary file, sync, rename). Nothing removes one by itself.
+- **The first mailbox is an operator's to make** (`mailbox add --as-operator`), as no older build starts after it. Mail approval doesn't
+  say that: projects get it to send app mail. The server first asks the edge **that runs** what it can do (`GET /capabilities` on its
+  loopback listener, a `404` to whatever comes through the proxy). Can't, or no answer: no mailbox and no need. It asks again right
+  before the write. The need goes in with the mailbox, in one transaction. Until then switching a project's mailboxes on
+  (`mailboxes enable --as-operator`) is an operator's too: it takes memory and leaves a row that some older builds can't read.
 - **A build names what it can do:** `jkbase-server --capabilities` and `jkbase-mail --capabilities` print names and exit. A name is
   added by the PR that makes the thing *work*, not the one that adds its table.
 - **A check compares the two before every start**, as an `ExecStartPre=+` in a systemd drop-in of its own for both services. The `+` matters: the
@@ -618,7 +623,8 @@ As built (8b, second part, `mail/provision_personal.rs`):
   with now, and is asked about again every 6 hours. Before that SES refuses for good what it would take minutes later. No
   answer, a rotation or an older build's rewrite of the row means that letters wait; an answer that fails later changes nothing.
   A build from before this doesn't ask: after a rollback it hands a letter that waits here to SES, whose refusal is then final.
-- **Should SES still say "not verified"** to a letter, it stays in the spool; to an app's message that is final, as before.
+- **Should SES still say "not verified"**, the letter stays in the spool. An app's message does so only for minutes after its
+  domain's identity changed, and else fails (`managed-mail-design.md` §4(d)).
 
 ### 6.3 Bounces, complaints, suppression
 
@@ -856,6 +862,36 @@ first check of each four weeks and in any after a bad one.
   upgrade whose version had passed its checks, but not yet in the row, ends there as done: its copy is among the kept disks.
 - **Apps' disks don't wait for mail.** `restore-disk` without `--mail` looks at mailboxes in one place (`restore_disk::mail_left`), after its work and its
   exit code are settled, and that place can't fail. With `--mail`, what is wrong with one project is said of that one, and the others get their disks.
+- **Rehearsed** on 2026-12-28, on a test machine with real microVMs (`tools/mail-rehearsal.sh`, `mail_vm/onbox/rehearsal.rs`).
+  `restore-disk`, the keeper and the CLI were the real programs, as debug builds, the first two with one more feature of `reqwest`.
+  The server was the test's own process around the product's code. The disk of a running mail VM was copied, checked by the keeper
+  in a VM of its own, lost, and put back with `restore-disk`; the steps above were gone through, the server killed once among them. Then:
+  - letters, a folder, an event and a contact were there, and an app password from before the copy still worked; one revoked after it didn't;
+  - the letter that waited in the copy for the outside was on the owner's list and wasn't sent again, also not after a restart of the server;
+  - until the steps were through both client ports said "later", what came in waited, nothing went out. A round of the copy job, run by the test
+    in the hold, found a copy due and left the disk alone for the hold's sake, and no copy's snapshot was there; once the hold was over
+    the same round went on to freezing the disk, where the test stops it;
+  - a mailbox made after the copy was there again, without the letter it had got; one that was due to be purged could be undeleted, with its letter;
+  - mail went in and out, and the next nightly copy was made.
+
+  Two things were made to look older in the store, as nobody waits for them: the last copy's time, a day back, so that the next was due in
+  the hold; and that deletion, 40 days back, so that its purge was overdue.
+
+  From the start of `restore-disk` to a sign-in it took 134 s, 102 s of them `restore-disk`, for a nearly empty mailbox. That is the full run
+  that passed, on commit `b2b9e742`, before `restore-disk --replace` could end a VM. With the hold's guard in the copy job taken out on
+  purpose, a run failed at that round: a copy had begun in the hold.
+- **What that didn't show:**
+  - the server as it is shipped: what `main.rs` starts, in which order and with what, isn't covered, as the test's process starts the copy
+    job, the keeper of the VMs and the ports itself. The checks of senders and the delivery provider were stand-ins;
+  - a machine that really restarts. The run deleted the disk's file, and `restore-disk` rightly refused while the dead VM's loop device still
+    had it; the run let that go by hand (`losetup -d`). For a deleted disk the runbook says: save what is on it, then restart the machine.
+    The dead VM's network device, cgroup and rules stayed as well;
+  - `--mail --replace`, which does it without a restart when the disk's file is still there: its rehearsal is a separate PR;
+  - a provider's own bucket: the copies were in a stand-in on the same machine;
+  - a mailbox of real size, and how long that takes;
+  - a mail program that had the mail before the loss: that the numbers below change wasn't looked at, nor what a client does then;
+  - at which side of the cancelling the server was killed: only that the letter was on the list by then;
+  - the same copy restored twice.
 - **IMAP clients cache by number.** A restored mailbox would hand out numbers the client already used for other
   messages, and the client would show the wrong ones or none. The restore must change every folder's `UIDVALIDITY`
   before the gate opens. Stalwart draws it at random once per folder and keeps it [R], so this is a small
@@ -1023,7 +1059,7 @@ All under the project's usual authorisation; "admin" is the project's.
 
 | API (`/projects/{id}/mail/…`) | CLI (`jkbase mail …`) | Who |
 |---|---|---|
-| `POST plane` · `GET plane` | `mailboxes enable`, `status` | admin of an approved project |
+| `POST plane` · `GET plane` | `mailboxes enable`, `status` | admin of an approved project; until the platform's first mailbox `POST` takes the operator's token too (`--as-operator`) |
 | `GET`, `POST mailboxes` | `mailbox list`, `add <address> [--quota 2G]` | admin |
 | `PATCH`, `DELETE mailboxes/{addr}` · `POST …/restore` | `mailbox set`, `suspend`, `rm`, `undelete` | admin |
 | `GET`, `POST`, `DELETE mailboxes/{addr}/passwords` | `mailbox password add <address> --name <name>`, `list <address>`, `rm <address> <tag>` | admin |
@@ -1294,14 +1330,14 @@ else's.
 | 4 | **The `.mail` VM**: role, disk, jail and caps, fence, memory budget, wake and sleep, teardown, re-adoption | 1, 3 | test. Built, off; passed on a real VM |
 | 5a | **The VM follows the table**: management client, reconciler, header `From` script | 2, 4 | test. Built, off |
 | 5b | **People get in**: app passwords, setup link and its page, cutting sessions | 5a | test. Built, off |
-| 6 | **Inbound**: server's LMTP relay, header removal, room, probe, held and set-aside mail (§5.4). Switches PR 2's table on; server and edge can now do `mailboxes` | 5 | test |
+| 6 | **Inbound**: server's LMTP relay, header removal, room, probe, held and set-aside mail (§5.4). Switches PR 2's table on; server and edge can now do `mailboxes`. Built; off until the operator gives mail VMs memory ([mail-vm.md](mail-vm.md)) | 5 | test |
 | 7 | **Client ports**: sockets, TLS names and wildcard certificate, 587 prologue, PROXY, limits | 1; whole path with 4 | test. Built, off |
 | 8 | **`personal`**, in two PRs. 8a: the stream's reader, records and rules. 8b: admission by VM role, one submission, failure notices, ids both ways | 8a: 2. 8b: 4, 6, 8a | test |
 | 9 | **Platform-domain grant** and reserved labels. The server can now do `platform-mail-domain` | 2, 8a | test |
 | 10 | 10a: **DAV through the proxy**. Built, off. 10b: SRV checks, autoconfig, autodiscover, Apple profile. Built, off; not tried with real programs | 4, 7 | 10a: test. 10b: customers |
 | 11 | **Console** Mail section (§8.3). Built. Not yet: last good backup, blocked sign-ins (no API), operator actions (CLI only; §8.3) | 2, 5 | customers |
 | 12 | **Upgrade** with copy and way back | 4 | customers |
-| 13 | **Backups for `.mail`**: copy job and its status (built; waits for copies of jailed VMs' disks), keeper's check, restore, rehearsal | 4; disk-backups PRs 1, 2, 4, 5, 7 | customers |
+| 13 | **Backups for `.mail`**: copy job and its status, keeper's check, restore. Built; rehearsed once from end to end on a test machine (§7 has what that leaves open: a real restart of the machine, a provider's bucket, a mailbox of real size, mail programs with old state) | 4; disk-backups PRs 1, 2, 4, 5, 7 | customers |
 | 14 | **Export**, in three PRs. 14a: one mailbox read into a tar archive (`jkbase-mail-admin/src/export/`). Built. 14b: the job, its API and command. Built, off. 14c: calendars and contacts in it. Built, off | 5 | customers |
 | 15 | **Source archive** and its URL | 3 | customers |
 | 16 | Holiday replies | 8b | later |
@@ -1324,7 +1360,7 @@ A jailed VM isn't snapshotted into the host's RAM as other VMs are: Firecracker 
 writes to the disk itself (`snapshot_into_dir`), and until that is done the sleep can't be called off.
 
 **1, 2 and 3 can start now**, side by side. After 2: 8a, then 9. After 1: 7, against a scripted backend. After 4: 5, 10 and 12.
-Then 6, then 8b. Until 6 is in, PR 2's table is switched off and no mailbox address is accepted. The check of §3.1 must be installed on
+Then 6, then 8b. The check of §3.1 must be installed on
 the server before 6 or 9 is used.
 
 In rhypedb and the fork:

@@ -223,7 +223,7 @@ pub(crate) async fn metering_loop(
                     declined_unsure = st.declined.unsure,
                     declined_other = st.declined.other,
                     incomplete = st.incomplete, busy = st.busy,
-                    served = st.served, limited = st.limited,
+                    served = st.served, limited = st.limited, too_slow = st.too_slow,
                     "static edge counters (tick)"
                 );
             }
@@ -294,6 +294,7 @@ pub(crate) async fn metering_loop(
             Clients {
                 db_relays: db_registry.as_ref(),
                 mail: &mail_sessions,
+                static_edge: static_edge.as_ref(),
             },
             &store,
             &projects,

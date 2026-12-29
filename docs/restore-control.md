@@ -47,8 +47,8 @@ only copy**, on one disk ("If an owner can't be reached" below).
 - More than 1 GiB free where the data directory is, plus a few times the size of the control store; and room for every disk
   at its full size ("Disks").
 - **What no copy has, kept elsewhere or made again by hand:**
-  - The server's environment (`/var/jkbase/.env` and any other `EnvironmentFile`: DNS provider token, ACME email, admin token,
-    mail settings) and its unit drop-ins (`/etc/systemd/system/jkbase*.service.d/`).
+  - The server's environment (`/var/jkbase/.env` and any other `EnvironmentFile`: ACME email, mail
+    settings), the secret files it names (`/var/jkbase/secrets/`: DNS provider token, admin token) and its unit drop-ins (`/etc/systemd/system/jkbase*.service.d/`).
   - `/etc/jkbase*`: the backup and slow-tier configs above, with new keys, and the mail sender's key if mail is used.
   - With `--build-mirror`, the mirror's CA: make a new one with `tools/gen-build-ca.sh`, put its key in `<data-dir>/build-ca/`,
     then rebake the toolchains with it (`tools/rebake-toolchains.sh --ca <ca.crt>`): baked for the old CA, they can't fetch packages.
@@ -64,11 +64,15 @@ Run every command as the server's user (root in production).
    Why: once a day the server deletes slow-tier objects that no index on *its* disk names and that are more than
    24 hours old. If the old machine comes back with working credentials, the files this one has moved to the slow
    tier are such objects, and it **deletes the only copy of them**. It would also run every project a second time.
-2. Make sure nothing starts the server here meanwhile:
+2. Make sure nothing starts the server here meanwhile, and that no mail is judged against a store that is being replaced:
 
    ```bash
-   sudo systemctl stop jkbase-proxy-http.socket jkbase-proxy-https.socket jkbase.service
+   sudo systemctl stop jkbase-mail-smtp.socket jkbase-mail-submission.socket jkbase-mail.service   # the mail edge
+   sudo systemctl stop 'jkbase-proxy-*.socket' 'jkbase-mailbox-*.socket' jkbase.service
    ```
+
+   "Unit … not loaded" means that this machine has no mail edge: go on. Sending servers try again for days, so stopping it loses
+   nothing.
 3. List the copies, newest first. This changes nothing and needs no key.
 
    ```bash
@@ -174,7 +178,8 @@ Run every command as the server's user (root in production).
 9. Make sure the check before each start is there (`ls /usr/local/sbin/jkbase-start-check`; if not, run
     `sudo tools/install-start-check.sh`), and that the server and the mail edge are builds at least as new as the lost
     machine's: an older one can lose mail that the restored store promises, and the check refuses it (`docs/start-check.md`).
-    Start the server: `sudo systemctl start jkbase` (its sockets start with it).
+    Start the server: `sudo systemctl start jkbase` (its sockets start with it). Once it answers, start the mail
+    edge if this machine has one: `sudo systemctl start jkbase-mail-smtp.socket jkbase-mail-submission.socket jkbase-mail.service`.
 10. Have the listed projects deployed again. Their built images were on the lost disk. A database starts **empty**, and so does
     the disk of an app, unless `restore-disk` put it back: then the app starts as after a power cut when the copy was taken.
 
@@ -339,8 +344,8 @@ only this project's VM is ended for it. The machine isn't restarted:
    systemctl is-active jkbase.service                          # must not say "active": else stop it again
    ```
 
-   Stopping alone isn't enough: the mail edge runs on, and its unit starts the server whenever it starts anew itself, as would the mailbox
-   ports' sockets at a reboot. `disable` doesn't help against that, and `systemctl mask` refuses a unit whose file is in
+   Stopping alone isn't enough: the mailbox ports' sockets would start the server at a reboot, and so does a mail edge whose unit file
+   is from before PR 347 (`Wants=jkbase.service`) whenever it starts anew itself. `disable` doesn't help against that, and `systemctl mask` refuses a unit whose file is in
    `/etc/systemd/system`, where `tools/provision.sh` puts it. Until step 4 those sockets fail to start, which is as it should be.
 2. List the copies, choose, and replace. It asks for the project's id (`--yes` skips that). A database that shares the disk goes back
    with it.
