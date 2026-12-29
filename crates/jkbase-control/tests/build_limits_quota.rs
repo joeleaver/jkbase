@@ -100,6 +100,9 @@ async fn a_tenant_cannot_set_its_own_build_timeout_or_vcpus() {
             json!({ "build_seconds_per_month": 60, "build_timeout_secs": 3600 }),
             // Nor does asking to clear it, or a wrong admin token.
             json!({ "build_vcpus": 0 }),
+            // The files address's limits are the operator's too.
+            json!({ "files_requests_per_sec": 5000 }),
+            json!({ "files_downloads": 4096 }),
         ];
         for body in bodies {
             assert_eq!(set_quota(addr, &token, None, body.clone()).await, 403, "{body}");
@@ -111,6 +114,7 @@ async fn a_tenant_cannot_set_its_own_build_timeout_or_vcpus() {
         }
         let q = store.get_quota("app").unwrap();
         assert_eq!((q.build_timeout_secs, q.build_vcpus), (None, None));
+        assert_eq!((q.files_requests_per_sec, q.files_downloads), (None, None));
         assert_ne!(q.build_seconds_per_month, 60, "a refused body writes nothing");
 
         if admin_configured {
@@ -118,6 +122,10 @@ async fn a_tenant_cannot_set_its_own_build_timeout_or_vcpus() {
             assert_eq!(set_quota(addr, &token, Some(ADMIN), body).await, 200);
             let q = store.get_quota("app").unwrap();
             assert_eq!((q.build_timeout_secs, q.build_vcpus), (Some(3600), Some(8)));
+            let body = json!({ "files_requests_per_sec": 2000, "files_downloads": 4096 });
+            assert_eq!(set_quota(addr, &token, Some(ADMIN), body).await, 200);
+            let q = store.get_quota("app").unwrap();
+            assert_eq!((q.files_requests_per_sec, q.files_downloads), (Some(2000), Some(4096)));
         }
         let _ = std::fs::remove_dir_all(&base);
     }

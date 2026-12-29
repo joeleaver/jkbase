@@ -3,6 +3,7 @@
 
 use super::Planes;
 use crate::cli::{Args, StaticEdgeArg};
+use crate::files_limits;
 use crate::objectstore_service::ObjectStoreService;
 use crate::socket_activation;
 use crate::wake::{app_wake_callback, db_reach_wake_callback};
@@ -101,6 +102,8 @@ pub(crate) fn files_address(
         tracing::error!(error = %e, "files address off: bandwidth blocks not readable");
         return None;
     }
+    // Unreadable: the defaults, until the next tick of `files_limits::run`.
+    files_limits::tell(store, &address);
     if let Some(certs) = certs {
         certs.enable_files_cert();
     }

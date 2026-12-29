@@ -41,6 +41,7 @@ mod dns_forwarder;
 mod egress;
 mod egress_peers;
 mod fair_admission;
+mod files_limits;
 mod ha_lease;
 mod ha_placement;
 mod handoff;
