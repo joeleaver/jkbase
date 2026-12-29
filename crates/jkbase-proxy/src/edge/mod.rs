@@ -31,7 +31,7 @@ mod resolve;
 mod tests;
 
 pub use limits::ReadLimitsConfig;
-pub use meter::{EdgeMeter, EdgeStats, EdgeStatsSnapshot};
+pub use meter::{DeclinedSnapshot, EdgeMeter, EdgeStats, EdgeStatsSnapshot};
 
 use crate::body::ProxyBody;
 use crate::forward::{bad_gateway, forward_request};
@@ -228,8 +228,12 @@ impl EdgeInner {
             .pool
             .run(project_id, slot, Charge::Metadata, job)
             .await?;
-        let Resolved::Answer(answer) = resolved else {
-            return None;
+        let answer = match resolved {
+            Resolved::Answer(answer) => answer,
+            Resolved::Vm(why) => {
+                self.stats.declined.bump(why);
+                return None;
+            }
         };
         let head_bytes = response_head_bytes(&answer);
         let pid: Arc<str> = Arc::from(project_id);

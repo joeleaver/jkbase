@@ -6,6 +6,8 @@
 //! Only answers the edge actually sends are counted. In compare mode the VM answers, the TAP
 //! counts it as it always has, and nothing is added here.
 
+use super::resolve::Declined;
+use jkbase_routing::VmReason;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -34,7 +36,8 @@ impl EdgeMeter {
     }
 }
 
-/// Compare-mode outcomes since start (or the last [`EdgeStats::drain`]).
+/// What became of the requests the edge looked at, since start (or the last
+/// [`EdgeStats::drain`]).
 #[derive(Default)]
 pub struct EdgeStats {
     /// Requests sampled for comparison.
@@ -43,8 +46,9 @@ pub struct EdgeStats {
     pub(crate) matched: AtomicU64,
     /// It didn't (logged, with the fields that differ).
     pub(crate) mismatched: AtomicU64,
-    /// The edge would have left the request to the VM: nothing to compare.
-    pub(crate) declined: AtomicU64,
+    /// Requests the edge left to the VM, by why. Counted in both modes: for a sampled request
+    /// in compare mode (nothing to compare), for every one in serve mode.
+    pub(crate) declined: DeclineCounters,
     /// The VM's answer couldn't be observed whole (client gone, too slow, tap overflow).
     pub(crate) incomplete: AtomicU64,
     /// Not sampled because the comparison budget was in use.
@@ -55,13 +59,63 @@ pub struct EdgeStats {
     pub(crate) limited: AtomicU64,
 }
 
+/// [`Declined`], counted. The app's own requests (`server`, `function`) are the VM's by design;
+/// the others are static requests the edge couldn't answer.
+#[derive(Default)]
+pub(crate) struct DeclineCounters {
+    server: AtomicU64,
+    function: AtomicU64,
+    no_tree: AtomicU64,
+    tables: AtomicU64,
+    unsure: AtomicU64,
+    other: AtomicU64,
+}
+
+impl DeclineCounters {
+    pub(crate) fn bump(&self, why: Declined) {
+        EdgeStats::bump(match why {
+            Declined::Routing(VmReason::Server) => &self.server,
+            Declined::Routing(VmReason::Function) => &self.function,
+            Declined::NoTree => &self.no_tree,
+            Declined::Tables => &self.tables,
+            Declined::Unsure => &self.unsure,
+            Declined::Routing(VmReason::Platform | VmReason::Upgrade | VmReason::Method) => {
+                &self.other
+            }
+        });
+    }
+}
+
+/// A point-in-time copy of the decline counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeclinedSnapshot {
+    /// A server route: the project's app.
+    pub server: u64,
+    /// A function route.
+    pub function: u64,
+    /// No tree on the host for the served version.
+    pub no_tree: u64,
+    /// The routing tables were refused or unreadable.
+    pub tables: u64,
+    /// A symlink, a mount or an unusual entry.
+    pub unsure: u64,
+    /// A platform path, an upgrade or a method: normally never gets this far.
+    pub other: u64,
+}
+
+impl DeclinedSnapshot {
+    pub fn total(&self) -> u64 {
+        self.server + self.function + self.no_tree + self.tables + self.unsure + self.other
+    }
+}
+
 /// A point-in-time copy of [`EdgeStats`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EdgeStatsSnapshot {
     pub sampled: u64,
     pub matched: u64,
     pub mismatched: u64,
-    pub declined: u64,
+    pub declined: DeclinedSnapshot,
     pub incomplete: u64,
     pub busy: u64,
     pub served: u64,
@@ -84,7 +138,14 @@ impl EdgeStats {
             sampled: f(&self.sampled),
             matched: f(&self.matched),
             mismatched: f(&self.mismatched),
-            declined: f(&self.declined),
+            declined: DeclinedSnapshot {
+                server: f(&self.declined.server),
+                function: f(&self.declined.function),
+                no_tree: f(&self.declined.no_tree),
+                tables: f(&self.declined.tables),
+                unsure: f(&self.declined.unsure),
+                other: f(&self.declined.other),
+            },
             incomplete: f(&self.incomplete),
             busy: f(&self.busy),
             served: f(&self.served),

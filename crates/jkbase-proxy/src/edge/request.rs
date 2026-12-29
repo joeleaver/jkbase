@@ -77,14 +77,21 @@ impl EdgeRequest {
         matches!(self.method, Method::Get | Method::Head) && !self.upgrade
     }
 
-    /// This request without the headers that depend on validators. The edge's `ETag` and
-    /// `Last-Modified` differ from the VM's by design, so in comparison a VM 304 (or an
-    /// `If-Range` it honoured) would otherwise always look like a difference.
-    pub(crate) fn without_validators(&self) -> Self {
+    /// This request as the comparison resolves it: without the headers that depend on
+    /// validators. The edge's `ETag` and `Last-Modified` differ from the VM's by design, so a VM
+    /// 304 (or an `If-Range` it honoured) would otherwise always look like a difference.
+    ///
+    /// `vm_confirmed`: the VM answered 304. A validator that matches wins over a `Range` (RFC
+    /// 9110 §13.2.2), so the VM never looked at the range, and what it confirmed is the whole
+    /// file.
+    pub(crate) fn for_comparison(&self, vm_confirmed: bool) -> Self {
         let mut r = self.clone();
         r.conds.if_none_match = None;
         r.conds.if_modified_since = None;
         r.conds.if_range = None;
+        if vm_confirmed {
+            r.conds.range = None;
+        }
         r
     }
 }
