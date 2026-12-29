@@ -48,7 +48,7 @@ fn off_and_on_again_is_the_same_plane_with_all_it_had() {
     let (_d, s, jo) = one();
     on(&s);
     let list = s.list_mailboxes("a").unwrap();
-    accept(&s, "in-1", &to(&s, &jo, &[JO]));
+    accept(&s, "in_01", &to(&s, &jo, &[JO]));
     let was = plane(&s);
     let item = s.mail_disks().unwrap();
 
@@ -86,7 +86,7 @@ fn off_and_on_again_is_the_same_plane_with_all_it_had() {
         s.mailbox_rcpt(JO).unwrap(),
         MailboxRcpt::Take { .. }
     ));
-    ready(&s, &target(&s, &jo), "in-1");
+    ready(&s, &target(&s, &jo), "in_01");
 }
 
 /// From every state, and what was under way then finds nothing to write to.
@@ -180,7 +180,7 @@ fn deleting_the_mail_leaves_the_project_its_domain_and_its_limit() {
     on(&s);
     s.set_max_mailboxes("a", 3, NOW).unwrap();
     let t = target(&s, &jo);
-    accept(&s, "in-1", &to(&s, &jo, &[JO]));
+    accept(&s, "in_01", &to(&s, &jo, &[JO]));
     let was = plane(&s);
     assert_eq!(delete(&s), PlaneDelete::NotOff(PlaneState::On));
     assert_eq!(plane(&s), was, "nothing is written");
@@ -199,7 +199,7 @@ fn deleting_the_mail_leaves_the_project_its_domain_and_its_limit() {
     assert_eq!(off(&s), PlaneDisable::NotEnabled);
     // The edge may drop what it still has of it, and the disk isn't copied again.
     assert!(matches!(
-        s.mailbox_delivery(&t, "in-1").unwrap(),
+        s.mailbox_delivery(&t, "in_01").unwrap(),
         MailboxDelivery::Answer(DeliverResponse::Purged)
     ));
     assert!(s.mail_disks().unwrap().is_empty());
