@@ -129,10 +129,7 @@ pub(super) fn clean(dir: &Path, id: &str) {
     for d in ["data-disks", "snapshots"] {
         sh(&format!("umount {}/{d}", dir.display()));
     }
-    // The parent too, or the next test finds no free machine. It stays while another VM is in it.
-    for group in [&format!("jkbase-runtime/{id}"), "jkbase-runtime"] {
-        let _ = std::fs::remove_dir(Path::new("/sys/fs/cgroup").join(group));
-    }
+    let _ = std::fs::remove_dir(format!("/sys/fs/cgroup/jkbase-runtime/{id}"));
     let _ = std::fs::remove_dir_all(dir);
 }
 
