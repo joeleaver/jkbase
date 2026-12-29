@@ -287,7 +287,7 @@ async fn look() {
     // Frozen: each answer comes at once, and the wait grows.
     let first = began().await;
     assert_eq!((first.len(), &running().await), (1, &first));
-    app_does("fsfreeze -f /data").await;
+    app_does("fsfreeze --freeze /data").await;
     let open = health("?disk=8").await.unwrap().open.expect("it is open");
     assert_eq!(open.number, 8);
     let before = threads().await;
@@ -319,7 +319,7 @@ async fn look() {
     }
     // Others may have ended meanwhile.
     assert!(threads().await <= before + 1);
-    app_does("fsfreeze -u /data").await;
+    app_does("fsfreeze --unfreeze /data").await;
     let thawed = done(8).await;
     assert!(
         thawed.error.is_none() && thawed.took_ms >= waited,
