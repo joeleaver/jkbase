@@ -13,9 +13,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// How much of the end of `console.log` a report keeps.
-const CONSOLE_TAIL: u64 = 64 * 1024;
+pub(crate) const CONSOLE_TAIL: u64 = 64 * 1024;
 /// Reports kept per project; older ones are deleted.
-const KEEP_REPORTS: usize = 10;
+pub(crate) const KEEP_REPORTS: usize = 10;
 /// The gap between the two cgroup CPU samples.
 const CPU_SAMPLE: Duration = Duration::from_secs(1);
 
@@ -82,11 +82,11 @@ pub(crate) async fn record(dir: &Path, s: &Subject<'_>) -> std::io::Result<(Path
     std::fs::create_dir_all(&project_dir)?;
     let path = project_dir.join(format!("agent-hang-{}.txt", crate::platform::unix_now()));
     std::fs::write(&path, r)?;
-    prune(&project_dir);
+    prune(&project_dir, "agent-hang-");
     Ok((path, summary))
 }
 
-fn cpu_usage_usec(cgroup: &Path) -> Option<u64> {
+pub(crate) fn cpu_usage_usec(cgroup: &Path) -> Option<u64> {
     let stat = std::fs::read_to_string(cgroup.join("cpu.stat")).ok()?;
     stat.lines()
         .find_map(|l| l.strip_prefix("usage_usec "))
@@ -95,7 +95,7 @@ fn cpu_usage_usec(cgroup: &Path) -> Option<u64> {
 
 /// The Firecracker process's state, memory and each thread's name and scheduler state: vCPU
 /// threads in `S` with an idle cgroup mean the guest is blocked, not spinning.
-fn process_report(pid: u32) -> String {
+pub(crate) fn process_report(pid: u32) -> String {
     let base = PathBuf::from(format!("/proc/{pid}"));
     let Ok(status) = std::fs::read_to_string(base.join("status")) else {
         return format!("pid {pid}: not running\n");
@@ -187,7 +187,7 @@ pub(crate) fn count_sockets_to(table: &str, ip: Ipv4Addr, port: u16) -> SocketSt
 }
 
 /// The last [`CONSOLE_TAIL`] bytes of the console log, lossily decoded for the report.
-fn console_tail(path: &Path) -> String {
+pub(crate) fn console_tail(path: &Path) -> String {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut f) = std::fs::File::open(path) else {
         return "unavailable\n".to_string();
@@ -213,8 +213,9 @@ fn defang(text: &str) -> String {
     out
 }
 
-/// Keep the newest [`KEEP_REPORTS`] reports in `dir`.
-fn prune(dir: &Path) {
+/// Keep the newest [`KEEP_REPORTS`] reports in `dir` that are named `<kind><unix>.txt`: one kind never
+/// pushes out another's.
+pub(crate) fn prune(dir: &Path, kind: &str) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let mut reports: Vec<PathBuf> = rd
         .flatten()
@@ -222,14 +223,14 @@ fn prune(dir: &Path) {
         .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("agent-hang-") && n.ends_with(".txt"))
+                .is_some_and(|n| n.starts_with(kind) && n.ends_with(".txt"))
         })
         .collect();
-    // `agent-hang-<unix>.txt`: compare the numbers, not the strings.
+    // Compare the numbers, not the strings.
     reports.sort_by_key(|p| {
         p.file_stem()
             .and_then(|s| s.to_str())
-            .and_then(|s| s.strip_prefix("agent-hang-"))
+            .and_then(|s| s.strip_prefix(kind))
             .and_then(|n| n.parse::<u64>().ok())
             .unwrap_or(0)
     });
@@ -281,7 +282,7 @@ mod tests {
             std::fs::write(dir.join(format!("agent-hang-{n}.txt")), "").unwrap();
         }
         std::fs::write(dir.join("other.txt"), "").unwrap();
-        prune(&dir);
+        prune(&dir, "agent-hang-");
         let mut left: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .flatten()

@@ -24,8 +24,14 @@ use tracing::{error, info};
 pub(crate) struct AtSteps(Arc<Mutex<HashMap<String, u64>>>);
 
 impl AtSteps {
-    pub(super) fn of(&self, project: &str) -> Option<u64> {
+    pub(crate) fn of(&self, project: &str) -> Option<u64> {
         self.0.lock().unwrap().get(project).copied()
+    }
+
+    /// As if the steps went on, until it is dropped.
+    #[cfg(test)]
+    pub(crate) fn hold(&self, project: &str) -> impl Drop + use<> {
+        self.begin(project, 1).unwrap()
     }
 
     fn begin(&self, project: &str, restored_at: u64) -> Result<Steps> {
