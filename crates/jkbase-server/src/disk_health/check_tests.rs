@@ -10,6 +10,8 @@ type With = Box<dyn Fn(u32, &mut Signals)>;
 
 pub(in crate::disk_health) struct Fake {
     pub(in crate::disk_health) says: Says,
+    /// How long each answer takes, and each look at the signals.
+    pub(in crate::disk_health) takes: (Duration, Duration),
     pub(in crate::disk_health) asked: RefCell<Vec<u64>>,
     pub(in crate::disk_health) looked: Cell<u32>,
     pub(in crate::disk_health) signals: With,
@@ -32,6 +34,7 @@ impl Fake {
     pub(in crate::disk_health) fn new(says: impl Fn(u32) -> Answer + 'static) -> Self {
         Self {
             says: Box::new(says),
+            takes: Default::default(),
             asked: Default::default(),
             looked: Cell::new(0),
             signals: Box::new(|_, _| {}),
@@ -73,6 +76,7 @@ impl World for Fake {
         (self.unchanged)(self.began.elapsed())
     }
     async fn ask(&self, (): &(), number: u64) -> Answer {
+        tokio::time::sleep(self.takes.0).await;
         let mut asked = self.asked.borrow_mut();
         asked.push(number);
         (self.says)(asked.len() as u32)
@@ -83,6 +87,7 @@ impl World for Fake {
     async fn signals(&self, (): &()) -> Option<Signals> {
         let mut s = still(Instant::now());
         (self.signals)(self.looked.replace(self.looked.get() + 1), &mut s);
+        tokio::time::sleep(self.takes.1).await;
         Some(s)
     }
     fn own_disk(&self, since: Instant) -> OwnDisk {

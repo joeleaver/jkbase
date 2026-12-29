@@ -1,8 +1,9 @@
 //! What a move goes by, against a guest that does as the test says, on a paused clock.
 
 use super::super::check::tests::Fake;
-use super::super::judge::{Answer, OwnDisk};
+use super::super::judge::{Answer, OwnDisk, Signals};
 use super::super::moved::Refused;
+use super::super::moved::tests::counted;
 use super::*;
 use crate::adoption::proc_starttime;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -128,6 +129,41 @@ async fn what_counts_after_a_move() {
     }
 }
 
+/// Each look at the signals takes the 5 s it may, and each silence the 2 s an answer is waited for.
+#[tokio::test(start_paused = true)]
+async fn a_hang_is_told_while_its_copy_still_waits() {
+    let sec = Duration::from_secs;
+    for (says, answer) in [(Answer::Open, sec(0)), (Answer::Silent, sec(2))] {
+        for look in [sec(0), sec(5)] {
+            let a = says.clone();
+            let mut w = Fake::new(move |_| a.clone());
+            w.takes = (answer, look);
+            let began = Instant::now();
+            assert_eq!(seen(&w, Known::Well, None).await, Seen::Hangs);
+            let took = began.elapsed();
+            assert!(took < SETTLES, "{says:?}, looks of {look:?}: {took:?}");
+        }
+    }
+}
+
+/// The copy of such a one is void, but no move is blamed; nor is it taken for one that hung before.
+#[tokio::test(start_paused = true)]
+async fn a_vm_that_may_be_short_of_cpu_isnt_said_to_hang() {
+    for says in [Answer::Open, Answer::Silent] {
+        let starved = || {
+            let a = says.clone();
+            let mut w = Fake::new(move |_| a.clone());
+            w.signals = Box::new(|n, s: &mut Signals| {
+                s.cpu.as_mut().unwrap().waited += u64::from(n) * 6_000_000;
+            });
+            w
+        };
+        assert_eq!(before(&starved()).await, Err(NoBaseline::Late), "{says:?}");
+        let s = seen(&starved(), Known::Well, None).await;
+        assert_eq!(s, Seen::Not("still looking"), "{says:?}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_guest_that_says_it_wrote_and_didnt_isnt_believed() {
     let done = || Fake::new(|_| Answer::Done);
@@ -240,6 +276,10 @@ async fn a_copy_waits_for_its_guest_but_not_long() {
     assert!(seen.changed().await.is_err());
 }
 
+async fn checked(w: Fake) -> Outcome {
+    check(&w, "shop", &Before::default()).await
+}
+
 /// The five-minute check had the VM's turn, and its step healed the hang before the look saw it.
 #[tokio::test(start_paused = true)]
 async fn a_hang_that_was_healed_meanwhile_voids_the_copy() {
@@ -250,14 +290,60 @@ async fn a_hang_that_was_healed_meanwhile_voids_the_copy() {
     let healed = Arc::new(AtomicBool::new(true));
     let local = tokio::task::LocalSet::new();
     let run = local.run_until(async {
-        hangs_meanwhile(&shared.moves, "shop");
+        let hang = checked(Fake::new(|_| Answer::Open)).await;
+        hangs_meanwhile(&shared.moves, "shop", &hang);
         let look = hangs_until(&shared, "shop", fc, healed);
         assert!(!shared.moves.has_hung(&fc), "no move of it was known");
-        hangs_meanwhile(&shared.moves, "shop");
+        hangs_meanwhile(&shared.moves, "shop", &hang);
         assert!(look.was_well().await.unwrap_err().is::<NoAnswer>());
         assert_eq!(shared.moves.may_move(&fc), Err(Refused::Hung));
     });
     run.await;
+}
+
+/// The same after the way back, whose look finds a well guest too. Only a hang counts, and only until the
+/// look is over.
+#[tokio::test(start_paused = true)]
+async fn a_hang_that_was_healed_after_the_way_back_is_marked_and_counted() {
+    let starved = || {
+        let mut w = Fake::new(|_| Answer::Silent);
+        w.signals = Box::new(|n, s: &mut Signals| {
+            s.cpu.as_mut().unwrap().waited += u64::from(n) * 6_000_000;
+        });
+        w
+    };
+    let pid = std::process::id();
+    let starttime = proc_starttime(pid).unwrap();
+    let fc = FcProcess { pid, starttime };
+    for (guest, is_over, hangs) in [
+        (Fake::new(|_| Answer::Open), false, true),
+        (Fake::new(|_| Answer::Silent), false, true),
+        (starved(), false, false),
+        (Fake::new(|_| Answer::Open), true, false),
+    ] {
+        let (_dir, shared) = shared();
+        let moves = &shared.moves;
+        moves.moved("shop", &fc, Known::Well, "tenant t".into());
+        moves.told("shop", &fc, Way::There);
+        let back = moves.back("shop", &fc, "tenant t".into());
+        assert!(!back.in_doubt);
+        let after = After {
+            id: "shop",
+            before: Baseline {
+                incarnation: 1,
+                known: back.known,
+            },
+            arrived: None,
+        };
+        let healed = Fake::new(|_| Answer::Done);
+        if is_over {
+            look_back(&healed, &shared, &after, &fc).await;
+        }
+        hangs_meanwhile(moves, "shop", &checked(guest).await);
+        look_back(&healed, &shared, &after, &fc).await;
+        assert_eq!(moves.may_move(&fc).is_err(), hangs);
+        assert_eq!(counted(moves), usize::from(hangs));
+    }
 }
 
 #[tokio::test]

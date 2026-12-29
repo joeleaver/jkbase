@@ -6,7 +6,7 @@
 //! again under the VM's lock whether it is that VM still. Whatever doesn't fit ends it, and no step is made.
 
 use super::check::{Before, DOUBT, Outcome, World, check};
-use super::judge::{Answer, OwnDisk, Signals, Verdict, is_quiet};
+use super::judge::{Answer, OwnDisk, Signals, Verdict, fit_a_hang};
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 use tracing::{debug, error, info, warn};
@@ -75,13 +75,14 @@ pub(super) async fn run<H: Hands>(h: &H, id: &str, incarnation: u64, found: &Out
         return went;
     }
     let world = h.world();
-    let mut seen = found.last_signals().cloned();
+    // Of the whole check: the few seconds since say nothing of the VM's CPU.
+    let mut seen: Vec<Signals> = found.signals().cloned().collect();
     for step in [Step::PauseAndResume, Step::OffTheCopy] {
         let vm = match world.vm(id).await {
             Ok(vm) if world.incarnation(&vm) == incarnation => vm,
             _ => return ended(went, h, id, "the VM is changing").await,
         };
-        let on_copy = match still_hangs(world, &vm, seen.as_ref()).await {
+        let on_copy = match still_hangs(world, &vm, &seen).await {
             Ok(on_copy) => on_copy,
             Err(why) => return ended(went, h, id, why).await,
         };
@@ -114,7 +115,7 @@ pub(super) async fn run<H: Hands>(h: &H, id: &str, incarnation: u64, found: &Out
         sleep(TAKES_EFFECT).await;
         let before = Before {
             unless_busy: None,
-            signals: seen,
+            signals: seen.pop(),
         };
         let o = check(world, id, &before).await;
         // What another VM by that name says is no success.
@@ -122,7 +123,7 @@ pub(super) async fn run<H: Hands>(h: &H, id: &str, incarnation: u64, found: &Out
             return ended(went, h, id, "the VM is gone").await;
         }
         let verdict = o.verdict.clone();
-        seen = o.last_signals().cloned();
+        seen = o.signals().cloned().collect();
         went.last = Some(o);
         h.report(format!("{TAKES_EFFECT:?} later: {verdict:?}"))
             .await;
@@ -154,14 +155,14 @@ async fn ended<H: Hands>(went: Went, h: &H, id: &str, why: &str) -> Went {
     went
 }
 
-/// One more look: the guest answers but not for its disk, nothing moved since `seen`, and nothing is
-/// wrong with the host. Whether the disk is on a copy's device.
+/// One more look: the guest answers but not for its disk, and from the first of `seen`, the check's that led
+/// here, until now nothing moved, the VM had CPU to spare and nothing was wrong with the host. Whether the
+/// disk is on a copy's device.
 async fn still_hangs<W: World>(
     world: &W,
     vm: &W::Vm,
-    seen: Option<&Signals>,
+    seen: &[Signals],
 ) -> Result<bool, &'static str> {
-    let seen = seen.ok_or("no signals were seen")?;
     let number = world.number().ok_or("no number to ask with")?;
     let begun = Instant::now();
     // Our number was open then. Once is no hang: any write is, just begun.
@@ -185,8 +186,9 @@ async fn still_hangs<W: World>(
         sleep(ASK_AGAIN).await;
     }
     let now = world.signals(vm).await.ok_or("the host can't tell")?;
-    if !is_quiet(&[seen, &now]) {
-        return Err("something moves, or the host is at fault");
+    let all: Vec<&Signals> = seen.iter().chain([&now]).collect();
+    if !fit_a_hang(&all) {
+        return Err("something moves, the VM may be short of CPU, or the host is at fault");
     }
     if world.is_unchanged(vm).await != Some(true) {
         return Err("the VM is changing");

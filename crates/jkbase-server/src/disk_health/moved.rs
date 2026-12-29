@@ -4,7 +4,8 @@
 //!
 //! **No file is touched with the state locked, nor on a thread of the runtime's:** the looks and the way
 //! back need the one, everything else the other, and the data directory's disk may stall. A hang counts
-//! in memory at once ([`Moves::hung`]); its files follow ([`Moves::keep`]).
+//! in memory at once ([`Moves::hung`]); its files follow ([`Moves::keep`]). Only `/proc` is
+//! read anywhere, as it is on no disk.
 
 use crate::adoption::{proc_alive_at, proc_starttime};
 use jkbase_orch::vm::FcProcess;
@@ -119,6 +120,9 @@ struct State {
     hung: HashSet<Fc>,
     /// The last move of each VM that runs still.
     last: HashMap<String, Last>,
+    /// The looks after a move that go on, the last one last. One on a copy's device is in here until the VM
+    /// is back, if it isn't told before whether it is well there.
+    looks: Vec<Open>,
     night: Vec<Move>,
     is_alerted: bool,
     brake: Brake,
@@ -130,8 +134,13 @@ struct Last {
     fc: Fc,
     known: Known,
     owner: String,
-    /// It is on the copy's device, and whether it is well there isn't told yet.
-    is_open: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Open {
+    id: String,
+    fc: Fc,
+    way: Way,
 }
 
 struct Move {
@@ -189,6 +198,24 @@ impl State {
             hung,
             is_unseen: self.brake != Brake::Off,
         });
+    }
+
+    /// A look after a move begins, unless a hang wouldn't be the move's.
+    fn opens(&mut self, id: &str, fc: Fc, known: Known, way: Way) {
+        if way == Way::There {
+            self.no_more_there(id, fc);
+        }
+        if known.may_be_blamed() {
+            let id = id.into();
+            self.looks.push(Open { id, fc, way });
+        }
+    }
+
+    /// Whether the look after the move there of `id`'s VM went on.
+    fn no_more_there(&mut self, id: &str, fc: Fc) -> bool {
+        let all = self.looks.len();
+        (self.looks).retain(|l| (l.way, l.id.as_str(), l.fc) != (Way::There, id, fc));
+        self.looks.len() < all
     }
 
     /// The operator removed the file.
@@ -286,10 +313,10 @@ impl Moves {
             fc: key(fc),
             known,
             owner: owner.clone(),
-            is_open: known.may_be_blamed(),
         };
         let mut s = self.state();
         s.last.insert(id.into(), last);
+        s.opens(id, key(fc), known, Way::There);
         s.note(owner, false);
     }
 
@@ -297,11 +324,13 @@ impl Moves {
         let mut gone: HashSet<Fc> = {
             let s = self.state();
             let last = s.last.values().map(|l| l.fc);
-            last.chain(s.hung.iter().copied()).collect()
+            let looks = s.looks.iter().map(|l| l.fc);
+            last.chain(s.hung.iter().copied()).chain(looks).collect()
         };
         gone.retain(|(pid, began)| !proc_alive_at(*pid, *began));
         let mut s = self.state();
         s.last.retain(|_, l| !gone.contains(&l.fc));
+        s.looks.retain(|l| !gone.contains(&l.fc));
         s.hung.retain(|fc| !gone.contains(fc));
     }
 
@@ -311,11 +340,17 @@ impl Moves {
         s.last.get(id).filter(|l| l.fc == key(fc)).map(|l| l.known)
     }
 
-    /// The VM `id` that runs, if the look after its move there goes on.
-    pub(super) fn looked_at(&self, id: &str) -> Option<FcProcess> {
-        let (pid, starttime) = self.state().last.get(id).filter(|l| l.is_open)?.fc;
-        // Else another one has booted since.
-        proc_alive_at(pid, starttime).then_some(FcProcess { pid, starttime })
+    /// The VM `id` that runs, if a look after a move of it goes on, and after which.
+    pub(super) fn looked_at(&self, id: &str) -> Option<(FcProcess, Way)> {
+        let looks: Vec<(Fc, Way)> = {
+            let s = self.state();
+            let of = s.looks.iter().rev().filter(|l| l.id == id);
+            of.map(|l| (l.fc, l.way)).collect()
+        };
+        // Those of one before it, that another has booted since, may not have ended.
+        let mut looks = looks.into_iter();
+        let ((pid, starttime), way) = looks.find(|((pid, at), _)| proc_alive_at(*pid, *at))?;
+        Some((FcProcess { pid, starttime }, way))
     }
 
     /// Whether it hung since a move, as far as this server knows.
@@ -323,25 +358,30 @@ impl Moves {
         self.state().hung.contains(&key(fc))
     }
 
-    /// The look after `id`'s move there came to its end.
-    pub(super) fn told(&self, id: &str, fc: &FcProcess) {
+    /// A look after `id`'s move that `way` came to its end.
+    pub(super) fn told(&self, id: &str, fc: &FcProcess, way: Way) {
+        let (id, fc) = (id.to_string(), key(fc));
+        let ended = Open { id, fc, way };
         let mut s = self.state();
-        if let Some(l) = s.last.get_mut(id).filter(|l| l.fc == key(fc)) {
-            l.is_open = false;
+        // Only one: a way back in two tries has two.
+        if let Some(n) = s.looks.iter().position(|l| *l == ended) {
+            s.looks.remove(n);
         }
     }
 
-    /// The disk of `id`'s VM has left a copy's device, or may have.
+    /// The disk of `id`'s VM has left a copy's device, or may have. The look after that begins, until
+    /// [`Self::told`].
     pub(super) fn back(&self, id: &str, fc: &FcProcess, owner: String) -> Back {
         let mut s = self.state();
-        if let Some(l) = s.last.get_mut(id).filter(|l| l.fc == key(fc)) {
-            return Back {
-                known: l.known,
-                in_doubt: std::mem::take(&mut l.is_open),
-            };
+        let last = s.last.get(id).filter(|l| l.fc == key(fc));
+        // Else nobody asked it before.
+        let known = last.map_or(Known::Unsaid, |l| l.known);
+        let is_known = last.is_some();
+        let in_doubt = s.no_more_there(id, key(fc));
+        s.opens(id, key(fc), known, Way::Back);
+        if is_known {
+            return Back { known, in_doubt };
         }
-        // Nobody asked it before.
-        let known = Known::Unsaid;
         // Booted by this server, it woke on the copy's device. Else a server before this one moved it,
         // and nobody knows whether it was well then.
         if self.began.is_some_and(|began| fc.starttime >= began) {
@@ -349,15 +389,11 @@ impl Moves {
                 fc: key(fc),
                 known,
                 owner: owner.clone(),
-                is_open: false,
             };
             s.last.insert(id.into(), last);
             s.note(owner, false);
         }
-        Back {
-            known,
-            in_doubt: false,
-        }
+        Back { known, in_doubt }
     }
 
     /// `id` hangs since a move. It isn't moved again until it boots anew. `None` if that is known.

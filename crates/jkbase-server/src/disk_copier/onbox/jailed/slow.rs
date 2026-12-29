@@ -21,6 +21,15 @@ pub(crate) struct Slow {
     delay: Cell<u32>,
 }
 
+/// What it said, if it failed.
+fn works(cmd: &str) -> Result<(), String> {
+    let said = sh(&format!("({cmd}) && echo it-worked"));
+    match said.lines().any(|l| l == "it-worked") {
+        true => Ok(()),
+        false => Err(format!("{cmd}: {said}")),
+    }
+}
+
 impl Slow {
     /// A filesystem at `on`. Its writers wait for the device as soon as little is unwritten, as those of
     /// a busy host do, and not only once a share of the host's memory is.
@@ -59,43 +68,59 @@ impl Slow {
     }
 
     pub(crate) fn delay(&self, ms: u32) {
-        let (name, table) = (&self.name, self.table(ms));
-        let set = sh(&format!(
-            "dmsetup reload {name} --table '{table}' && dmsetup suspend --nolockfs {name} && dmsetup resume {name} && echo set"
-        ));
-        assert!(set.contains("set"), "{set}");
+        self.set_delay(ms).unwrap();
         self.delay.set(ms);
+    }
+
+    fn set_delay(&self, ms: u32) -> Result<(), String> {
+        let (name, table) = (&self.name, self.table(ms));
+        works(&format!(
+            "dmsetup reload {name} --table '{table}' && dmsetup suspend --nolockfs {name} && dmsetup resume {name}"
+        ))
     }
 
     /// Requests are taken and kept, until [`Self::goes_on`].
     pub(crate) fn hangs(&self) {
         let name = &self.name;
-        let said = sh(&format!(
-            "dmsetup suspend --nolockfs --noflush {name} && echo set"
-        ));
-        assert!(said.contains("set"), "{said}");
+        works(&format!("dmsetup suspend --nolockfs --noflush {name}")).unwrap();
     }
 
     pub(crate) fn goes_on(&self) {
-        let said = sh(&format!("dmsetup resume {} && echo set", self.name));
-        assert!(said.contains("set"), "{said}");
+        works(&format!("dmsetup resume {}", self.name)).unwrap();
     }
 }
 
+/// Every step is tried whatever became of the ones before. One that fails fails the test: a device left on
+/// the machine is in the way of all others.
 impl Drop for Slow {
     fn drop(&mut self) {
-        if self.delay.get() != 0 && !std::thread::panicking() {
-            self.delay(0);
+        let mut failed = vec![];
+        if self.delay.get() != 0 {
+            failed.extend(self.set_delay(0).err());
         }
-        let (name, lo) = (&self.name, &self.lo);
-        eprint!(
-            "{}",
-            sh(&format!(
-                "umount {0} || umount -l {0}; dmsetup remove --retry {name}; losetup -d {lo}; rm -f {1}; rmdir {0}",
-                self.on.display(),
-                self.file.display()
-            ))
+        let (name, lo, on) = (&self.name, &self.lo, self.on.display());
+        // Whoever looks at a new loop, as udev does, has its file open for a moment.
+        let unmount = format!(
+            "for n in 1 2 3 4 5; do umount {on} && exit; sleep 1; done; umount -l {on}; exit 1"
         );
+        for step in [
+            unmount,
+            format!("dmsetup remove --retry {name}"),
+            format!("losetup -d {lo}"),
+            format!("rm -f {}", self.file.display()),
+            format!("rmdir {on}"),
+        ] {
+            failed.extend(works(&step).err());
+        }
+        if failed.is_empty() {
+            return;
+        }
+        // A second panic would end the process, and the clean-up of others with it.
+        if std::thread::panicking() {
+            eprintln!("not cleaned up: {failed:?}");
+        } else {
+            panic!("not cleaned up: {failed:?}");
+        }
     }
 }
 

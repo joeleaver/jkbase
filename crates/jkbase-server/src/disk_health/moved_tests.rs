@@ -135,11 +135,39 @@ async fn one_that_came_back_untold_is_in_doubt_once() {
     m.moved("a", &fc, Known::Well, "t".into());
     assert!(is_in_doubt() && !is_in_doubt());
     m.moved("a", &fc, Known::Well, "t".into());
-    m.told("a", &fc);
+    m.told("a", &fc, Way::There);
     assert!(!is_in_doubt());
     // It hung before: nothing was to be told.
     m.moved("a", &fc, Known::Hung, "t".into());
     assert!(!is_in_doubt());
+}
+
+/// Each until its own end: a way back in two tries has two, and one there says nothing of the other way.
+#[tokio::test]
+async fn a_look_goes_on_until_it_is_told() {
+    let (dirs, fcs) = (Dirs::new(), Fcs::new(2));
+    let (m, fc) = (dirs.moves(), fcs.fc(0));
+    let goes_on = |id: &str| m.looked_at(id).map(|(_, way)| way);
+    m.moved("a", &fc, Known::Well, "t".into());
+    assert_eq!((goes_on("a"), goes_on("b")), (Some(Way::There), None));
+    m.back("a", &fc, "t".into());
+    m.back("a", &fc, "t".into());
+    m.told("a", &fc, Way::There);
+    m.told("a", &fc, Way::Back);
+    assert_eq!(goes_on("a"), Some(Way::Back));
+    m.told("a", &fc, Way::Back);
+    assert_eq!(goes_on("a"), None);
+    // No move is blamed for a hang before it.
+    m.moved("a", &fc, Known::Hung, "t".into());
+    m.back("a", &fc, "t".into());
+    assert_eq!(goes_on("a"), None);
+    // One that is gone hangs no more.
+    let gone = FcProcess {
+        starttime: fc.starttime + 1,
+        ..fc
+    };
+    m.back("a", &gone, "t".into());
+    assert_eq!(goes_on("a"), None);
 }
 
 /// The data directory's disk may stall: the brake is on before its file is, one thread writes that, and

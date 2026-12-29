@@ -108,7 +108,7 @@ fn text(id: &str, o: &Outcome, process: &str, console: &str) -> String {
             let _ = write!(
                 r,
                 "; cpu {:?} us; firecracker answers: {}; waits for a disk: {}; {:?}",
-                s.cpu_usec, s.firecracker_answers, s.waits_for_disk, s.device
+                s.cpu, s.firecracker_answers, s.waits_for_disk, s.device
             );
         }
         r.push('\n');

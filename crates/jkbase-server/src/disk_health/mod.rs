@@ -146,9 +146,7 @@ impl Checks {
                 };
                 let o = check::check(&*vms, &vm, &before).await;
                 let mut no_steps = None;
-                if matches!(o.verdict, Verdict::Guest | Verdict::Silent) {
-                    mover::hangs_meanwhile(&vms.moves, &vm);
-                }
+                mover::hangs_meanwhile(&vms.moves, &vm, &o);
                 match o.verdict {
                     Verdict::Guest => no_steps = vms.no_steps(&vm, incarnation).await,
                     Verdict::Well | Verdict::Failed(_) | Verdict::Busy => {

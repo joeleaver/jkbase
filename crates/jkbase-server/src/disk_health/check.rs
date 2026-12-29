@@ -1,6 +1,8 @@
 //! One check of one VM: ask, look, ask again, until the looks add up to a verdict.
 
-use super::judge::{Answer, Look, OWN_WRITES, OwnDisk, Signals, Verdict, Why, is_quiet, judge};
+use super::judge::{
+    Answer, Look, OWN_WRITES, OwnDisk, Signals, Verdict, Why, had_cpu, is_quiet, judge,
+};
 use jkbase_substrate::device_io::DeviceIo;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -76,8 +78,22 @@ impl Outcome {
         }
     }
 
+    /// The oldest first.
+    pub(super) fn signals(&self) -> impl DoubleEndedIterator<Item = &Signals> {
+        self.looks.iter().filter_map(|l| l.signals.as_ref())
+    }
+
     pub(super) fn last_signals(&self) -> Option<&Signals> {
-        self.looks.iter().rev().find_map(|l| l.signals.as_ref())
+        self.signals().next_back()
+    }
+
+    /// Whether the guest hangs, for whoever does something about it.
+    pub(super) fn hangs(&self) -> bool {
+        match self.verdict {
+            Verdict::Guest => true,
+            Verdict::Silent => had_cpu(&self.signals().collect::<Vec<_>>()),
+            _ => false,
+        }
     }
 }
 

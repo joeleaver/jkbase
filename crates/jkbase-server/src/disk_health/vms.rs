@@ -8,7 +8,7 @@ use super::aside::Aside;
 use super::ask;
 use super::check::{NotNow, World};
 use super::hands::VmHands;
-use super::judge::{Answer, OwnDisk, Signals};
+use super::judge::{Answer, CpuTime, OwnDisk, Signals};
 use super::ledger::Ledger;
 use super::moved::Moves;
 use super::own_disk::HostDisk;
@@ -26,7 +26,7 @@ use jkbase_orch::vm::FcProcess;
 use jkbase_substrate::DataDiskProvider;
 use jkbase_substrate::device_io::{self, DeviceIo};
 use std::ops::Deref;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, MutexGuard};
@@ -237,16 +237,16 @@ impl World for Vms {
             .aside
             .run(format!("signals {}", vm.id), READ_WAIT, move || {
                 let waits_for_disk = waits_for_a_disk(v.fc.pid);
-                let seen = (Instant::now(), device(&v), cpu_usage_usec(&v.cgroup));
+                let seen = (Instant::now(), device(&v), cpu(&v.cgroup));
                 // Or all of it may be another process's.
                 proc_alive_at(v.fc.pid, v.fc.starttime).then_some((waits_for_disk, seen))
             });
         let (answers, host) = tokio::join!(answers, host);
-        let (waits_for_disk, (at, device, cpu_usec)) = host??;
+        let (waits_for_disk, (at, device, cpu)) = host??;
         Some(Signals {
             at,
             device,
-            cpu_usec,
+            cpu,
             firecracker_answers: answers == Some(true),
             waits_for_disk,
         })
@@ -306,6 +306,17 @@ impl Vms {
             })
             .await
     }
+}
+
+/// A limit of the cgroup's own needs no look: whoever is held back by it has used all it allows.
+fn cpu(cgroup: &Path) -> Option<CpuTime> {
+    let pressure = std::fs::read_to_string(cgroup.join("cpu.pressure")).ok()?;
+    let some = pressure.lines().find_map(|l| l.strip_prefix("some "))?;
+    let waited = some.split(' ').find_map(|w| w.strip_prefix("total="))?;
+    Some(CpuTime {
+        used: cpu_usage_usec(cgroup)?,
+        waited: waited.parse().ok()?,
+    })
 }
 
 fn device(vm: &Vm) -> Option<DeviceIo> {

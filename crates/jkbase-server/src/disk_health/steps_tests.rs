@@ -51,22 +51,23 @@ impl Test {
         Did::Made(None)
     }
 
-    async fn after(&self, verdict: Verdict) -> Went {
-        let at = Instant::now();
-        let found = Outcome {
-            looks: vec![Look {
+    /// A look every five seconds, as a check has them.
+    async fn after(&self, verdict: Verdict, looks: usize) -> Went {
+        let mut found = Outcome::of(verdict);
+        for _ in 0..looks {
+            let at = Instant::now();
+            found.looks.push(Look {
                 at,
                 answer: Answer::Open,
                 signals: Some(still(at)),
-            }],
-            ..Outcome::of(verdict)
-        };
-        sleep(DOUBT).await;
+            });
+            sleep(Duration::from_secs(5)).await;
+        }
         run(self, "shop", 1, &found).await
     }
 
     async fn after_guest(&self) -> Went {
-        self.after(Verdict::Guest).await
+        self.after(Verdict::Guest, 6).await
     }
 }
 
@@ -116,7 +117,7 @@ async fn only_guest_leads_to_a_step() {
         Verdict::CantTell(Why::Unclear),
     ] {
         let t = Test::new(true, |_| Answer::Open);
-        assert!(t.after(verdict).await.last.is_none());
+        assert!(t.after(verdict, 6).await.last.is_none());
         assert!(t.did.borrow().is_empty() && t.world.asked.borrow().is_empty());
     }
 }
@@ -189,6 +190,13 @@ async fn the_last_look_can_end_it() {
     ends("firecracker", with(|s| s.firecracker_answers = false)).await;
     ends("host", with(|s| s.waits_for_disk = true)).await;
     ends("no device", with(|s| s.device = None)).await;
+    ends("no CPU count", with(|s| s.cpu = None)).await;
+    ends("spins", with(|s| s.cpu.as_mut().unwrap().used += 6_000_000)).await;
+    ends(
+        "waits for a CPU",
+        with(|s| s.cpu.as_mut().unwrap().waited += 6_000_000),
+    )
+    .await;
     let mut t = hangs();
     t.world.own = Box::new(OwnDisk::Waits);
     ends("the host's own", t).await;
@@ -203,6 +211,18 @@ async fn the_last_look_can_end_it() {
     let mut t = hangs();
     t.refuses = true;
     ends("refused", t).await;
+}
+
+/// What the last look adds is a few seconds: the check's own looks must say that the VM had CPU to spare.
+#[tokio::test(start_paused = true)]
+async fn the_whole_check_is_looked_at_and_an_app_that_serves_hangs_too() {
+    let t = Test::new(false, |_| Answer::Open);
+    assert!(t.after(Verdict::Guest, 1).await.steps.is_empty());
+    assert!(t.after(Verdict::Guest, 0).await.steps.is_empty());
+    // A quarter of a CPU or so, as for the verdict.
+    let mut t = Test::new(false, |_| Answer::Open);
+    t.world.signals = Box::new(|_, s| s.cpu.as_mut().unwrap().used += 2_000_000);
+    assert_eq!(t.after_guest().await.steps, FIRST);
 }
 
 /// The first step was made, and then the VM is another one or the verdict is: no second step.

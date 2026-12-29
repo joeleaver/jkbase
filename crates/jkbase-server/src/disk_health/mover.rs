@@ -8,7 +8,7 @@
 //! moved and copied, and only its silence after the move counts against it.
 
 use super::Shared;
-use super::check::{Before, NotNow, World, check};
+use super::check::{Before, NotNow, Outcome, World, check};
 use super::judge::{HANG, LONGEST, Verdict, Why};
 use super::moved::{Known, Moves, NoAnswer, SlowAnswer, Way};
 use super::vms::Vms;
@@ -31,8 +31,9 @@ const BASELINE: Duration = Duration::from_secs(3);
 const BASELINE_MAIL: Duration = LONGEST.saturating_add(Duration::from_secs(30));
 const AGAIN: Duration = Duration::from_secs(1);
 /// From the move, how long its copy and its way back wait at most for what the look finds. Only a guest
-/// that isn't well yet is waited for, and that it hangs is told by then, unless somebody was at work on the
-/// VM meanwhile: after [`HANG`], and a few seconds for the last question.
+/// that isn't well yet is waited for. That it hangs is told by then, after [`HANG`] and a few seconds for the
+/// last question and look, unless somebody was at work on the VM meanwhile, its device still completed
+/// earlier writes, or the host's signals came too late to tell. Then the copy is void all the same.
 pub(crate) const SETTLES: Duration = HANG.saturating_add(Duration::from_secs(10));
 /// How long a guest is looked at after the way back.
 const AFTERWARDS: Duration = Duration::from_secs(10 * 60);
@@ -85,15 +86,20 @@ pub(super) async fn baseline<W: World>(world: &W, id: &str) -> Result<Baseline, 
         }
     };
     let incarnation = world.incarnation(&vm);
-    let known = match check(world, id, &Before::default()).await.verdict {
+    let found = check(world, id, &Before::default()).await;
+    let hangs = found.hangs();
+    let known = match found.verdict {
         Verdict::Well => Known::Well,
         Verdict::Failed(_) => Known::Failed,
-        Verdict::Guest | Verdict::Silent => Known::Hung,
+        Verdict::Guest | Verdict::Silent if hangs => Known::Hung,
         Verdict::CantTell(Why::NoDisk | Why::Odd | Why::Untried(_)) => Known::Unsaid,
         Verdict::CantTell(Why::Changes) => return Err(NoBaseline::Changes),
-        Verdict::CantTell(Why::Unclear) | Verdict::Slow | Verdict::Busy | Verdict::Host { .. } => {
-            return Err(NoBaseline::Late);
-        }
+        Verdict::CantTell(Why::Unclear)
+        | Verdict::Slow
+        | Verdict::Busy
+        | Verdict::Host { .. }
+        | Verdict::Guest
+        | Verdict::Silent => return Err(NoBaseline::Late),
     };
     // Numbers only grow: the same after the answer as before it, it was that VM's.
     match world.current(id).await == Some(incarnation) {
@@ -110,16 +116,17 @@ async fn look<W: World>(world: &W, shared: &Shared, after: &After<'_>) -> Seen {
         return Seen::Counts;
     }
     loop {
-        let verdict = {
+        let found = {
             let _turn = shared.turns.take(after.id).await;
-            check(world, after.id, &Before::default()).await.verdict
+            check(world, after.id, &Before::default()).await
         };
         // First, as an answer of another VM says nothing.
         if world.current(after.id).await != Some(after.before.incarnation) {
             return Seen::Not("the VM that was moved is gone");
         }
-        match (known, verdict) {
-            (_, Verdict::Guest | Verdict::Silent) => return Seen::Hangs,
+        let hangs = found.hangs();
+        match (known, found.verdict) {
+            _ if hangs => return Seen::Hangs,
             (Well, Verdict::Well) => return has_written(after).await,
             (Failed | Unsaid, Verdict::Well | Verdict::Failed(_)) => return Seen::Counts,
             // The new device may be what fails it.
@@ -130,7 +137,7 @@ async fn look<W: World>(world: &W, shared: &Shared, after: &After<'_>) -> Seen {
                 return Seen::Counts;
             }
             (_, Verdict::Host { .. }) => return Seen::Not("the host's disk doesn't answer"),
-            // Slow, in somebody's hands, or no longer as before the move.
+            // Slow, silent for want of a CPU, in somebody's hands, or no longer as before the move.
             _ => sleep(AGAIN).await,
         }
     }
@@ -160,11 +167,15 @@ fn blame(moves: &Arc<Moves>, id: &str, fc: &FcProcess, way: Way) {
     spawn_blocking(move || moves.keep(news));
 }
 
-/// The five-minute check found that `id` hangs. If the look after its move there goes on, that is what this
-/// comes to. For whoever has the VM's turn, so that the look says nothing before.
-pub(super) fn hangs_meanwhile(moves: &Arc<Moves>, id: &str) {
-    if let Some(fc) = moves.looked_at(id) {
-        blame(moves, id, &fc, Way::There);
+/// The five-minute check came to `found` for `id`. If that is a hang and the look after a move of it goes
+/// on, either way, it is as if that had found it. For whoever has the VM's turn, so that the look says nothing
+/// before.
+pub(super) fn hangs_meanwhile(moves: &Arc<Moves>, id: &str, found: &Outcome) {
+    if !found.hangs() {
+        return;
+    }
+    if let Some((fc, way)) = moves.looked_at(id) {
+        blame(moves, id, &fc, way);
     }
 }
 
@@ -185,8 +196,27 @@ async fn look_there<W: World>(
     if found == Seen::Hangs {
         blame(&shared.moves, after.id, fc, Way::There);
     }
-    shared.moves.told(after.id, fc);
+    shared.moves.told(after.id, fc, Way::There);
     say.send_replace(Some(found));
+}
+
+/// The look after the way back, to its end. The five-minute check may have told of a hang meanwhile.
+async fn look_back<W: World>(world: &W, shared: &Shared, after: &After<'_>, fc: &FcProcess) {
+    let id = after.id;
+    // Nobody can ask one that is cut off, now or in ten minutes.
+    if !matches!(world.vm(id).await, Err(NotNow::CutOff(_))) {
+        match timeout(AFTERWARDS, look(world, shared, after)).await {
+            Ok(Seen::Hangs) => blame(&shared.moves, id, fc, Way::Back),
+            Ok(Seen::Counts) => {}
+            Ok(Seen::Not(why)) => {
+                tracing::debug!(vm = %id, why, "disk check: nothing is known after the way back");
+            }
+            Err(_) => {
+                warn!(vm = %id, "disk check: whether the VM's disk answers since it was moved back can't be told")
+            }
+        }
+    }
+    shared.moves.told(id, fc, Way::Back);
 }
 
 /// By whom hangs after moves are counted: the tenant, or the project if it has none.
@@ -268,26 +298,12 @@ impl Mover {
         let known = back.known;
         let (this, id) = (self.clone(), id.to_string());
         tokio::spawn(async move {
-            // Nobody can ask it, now or in ten minutes.
-            if let Err(NotNow::CutOff(_)) = this.vms.vm(&id).await {
-                return;
-            }
             let after = After {
                 id: &id,
                 before: Baseline { incarnation, known },
                 arrived: None,
             };
-            let found = timeout(AFTERWARDS, look(&*this.vms, &this.shared, &after)).await;
-            match found {
-                Ok(Seen::Hangs) => blame(&this.shared.moves, &id, &fc, Way::Back),
-                Ok(Seen::Counts) => {}
-                Ok(Seen::Not(why)) => {
-                    tracing::debug!(vm = %id, why, "disk check: nothing is known after the way back");
-                }
-                Err(_) => {
-                    warn!(vm = %id, "disk check: whether the VM's disk answers since it was moved back can't be told")
-                }
-            }
+            look_back(&*this.vms, &this.shared, &after, &fc).await;
         });
     }
 }
