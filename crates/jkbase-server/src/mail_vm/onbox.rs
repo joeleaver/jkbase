@@ -32,7 +32,8 @@
 //! `upgrade.rs` a third: the mail server's upgrades, forward and back; `letters.rs` letters on their way
 //! meanwhile; `guesses.rs` wrong passwords at the ports; `export.rs` a mailbox read into a bucket,
 //! `export_cut.rs` what cuts that short; `memory.rs` letters full of new words, which the search
-//! index takes in steps; `rehearsal.rs` the nightly copy of the disk, its check, its loss and the way back.
+//! index takes in steps; `first.rs` the first mailbox of a platform; `rehearsal.rs` the nightly copy of
+//! the disk, its check, its loss and the way back.
 //!
 //! Not covered: a client on another machine, space that comes back by
 //! Stalwart's own hourly cleanup, a power cut, a Firecracker upgrade.
@@ -56,6 +57,7 @@ mod edge;
 mod escaped;
 mod export;
 mod export_cut;
+mod first;
 mod guesses;
 mod letters;
 mod memory;
@@ -232,6 +234,7 @@ async fn server() {
                 edge = Some(edge::Edge::new(&keeper, store, &data, accounts).await);
                 Value::Null
             }
+            "first on" => json!(first::serve(&keeper, &accounts, &store, &data).await),
             "exports on" => {
                 let accounts = accounts.reconciler().clone();
                 exports = Some(export::Exports::new(store.clone(), &data, accounts).await);
