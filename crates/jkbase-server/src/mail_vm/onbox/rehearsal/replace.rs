@@ -61,29 +61,40 @@ fn ruin(disk: &Path) {
     file.sync_all().unwrap();
 }
 
-/// How much of `image` is the ruin, in percent: its VM wrote some more before its end.
+/// How many of `image`'s blocks are the ruin throughout, in percent: its VM wrote some more before its end.
 fn ruined(image: &Path) -> u64 {
+    const BLOCK: usize = 4096;
     let mut file = std::fs::File::open(image).unwrap();
-    let (mut block, mut is) = (vec![0; 1 << 20], 0);
+    let (mut some, mut is, mut all) = (vec![0; 256 * BLOCK], 0, 0);
     loop {
-        let n = file.read(&mut block).unwrap();
+        let n = file.read(&mut some).unwrap();
         if n == 0 {
-            return is * 100 / image.metadata().unwrap().len();
+            return is * 100 / all;
         }
-        is += block[..n].iter().filter(|b| **b == RUIN).count() as u64;
+        for block in some[..n].chunks(BLOCK) {
+            is += u64::from(block == &[RUIN; BLOCK][..block.len()]);
+            all += 1;
+        }
     }
 }
 
-/// Whether the VM `pid` of the project still runs once its copy is being fetched. Until the end of `over`.
-fn outlives(data: &Path, pid: u32, over: Arc<AtomicBool>) -> std::thread::JoinHandle<bool> {
+/// Until `over`: whether the VM `pid` of the project was ever gone with no whole copy there to take its disk's
+/// place. A copy gets its name in staging once it is fetched and checked, and changes that for the disk's in one
+/// step: with neither, there is none.
+fn ended_early(data: &Path, pid: u32, over: Arc<AtomicBool>) -> std::thread::JoinHandle<bool> {
     let fetched = data.join("disk-restore/.restore/disk.img");
+    let disk = disk_of(data, BLOG);
+    let inode = |of: &Path| of.metadata().unwrap().ino();
+    let was = inode(&disk);
+    assert!(!fetched.exists(), "a copy from before");
     std::thread::spawn(move || {
-        let mut outlived = false;
+        let mut early = false;
         while !over.load(Ordering::Relaxed) {
-            outlived |= fetched.exists() && vmm_of(BLOG) == Some(pid);
+            // In this order: the VM, the first name, the second.
+            early |= vmm_of(BLOG) != Some(pid) && !fetched.exists() && inode(&disk) == was;
             std::thread::sleep(Duration::from_millis(5));
         }
-        outlived
+        early
     })
 }
 
@@ -116,23 +127,25 @@ pub(super) fn under_its_vm<'a>(
     assert!(why.is_empty(), "the look says stop of a sound one: {why:?}");
 
     let was = disk.metadata().unwrap().ino();
-    ruin(&disk);
     // The runbook stops a unit, which there is none of here: the server is killed, which leaves the VMs as well.
+    // Before the ruin, so that neither the VMs' keeper nor the copy job meets that.
     drop(pass);
+    assert_eq!(vmm_of(BLOG), Some(its), "its VM went with the server");
+    ruin(&disk);
     assert_eq!(vmm_of(BLOG), Some(its), "its VM went before the command");
     assert_eq!(world::loops_on(&disk), on);
     assert!(ruined(&disk) >= 90);
     assert!(restore(&["--project", BLOG]).contains("checked good"));
 
     let over = Arc::new(AtomicBool::new(false));
-    let watch = outlives(data, its, over.clone());
+    let watch = ended_early(data, its, over.clone());
     let begun = Instant::now();
     let said = restore(&["--project", BLOG, "--newest", "--replace", "--yes"]);
     println!("TIME restore-disk --replace: {:.1?}", begun.elapsed());
     over.store(true, Ordering::Relaxed);
     assert!(
-        watch.join().unwrap(),
-        "it ended before the command ended it"
+        !watch.join().unwrap(),
+        "its VM was ended before there was a copy"
     );
 
     // Its VM is gone, and what was only that VM's. Its network device is the slot's, and the next start's.

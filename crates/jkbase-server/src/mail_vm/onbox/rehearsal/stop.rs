@@ -26,16 +26,16 @@ fn runbook() -> String {
     std::fs::read_to_string(book).unwrap()
 }
 
-/// Run `line` of the runbook, with what its placeholders stand for; returns all it said.
+/// Run `line` of the runbook, with what its placeholders stand for; returns what it printed, without errors and warnings.
 fn typed(line: &str, means: &[(&str, &str)]) -> String {
     assert!(runbook().contains(line), "not in the runbook: {line}");
     let line = means
         .iter()
         .fold(line.to_string(), |l, (a, b)| l.replace(a, b));
     let out = Command::new("bash").args(["-c", &line]).output().unwrap();
-    let said = [out.stdout, out.stderr].concat();
-    let said = String::from_utf8_lossy(&said).into_owned();
-    println!("[runbook] {line}\n{said}");
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    let errors = String::from_utf8_lossy(&out.stderr);
+    println!("[runbook] {line}\n{said}{errors}");
     said
 }
 
@@ -60,6 +60,8 @@ pub(super) fn look(project: &str, dev: &str) -> Vec<String> {
             why.push(format!("process {pid} doesn't have 7, {n} open"));
         }
     }
+    // Else its silence would be an error's.
+    assert!(Path::new(&format!("/sys/block/loop{n}/holders")).is_dir());
     let above = typed("ls /sys/block/loop<n>/holders", &[("<n>", n)]);
     if !above.is_empty() {
         why.push(format!("on top of the device: {}", above.trim()));
@@ -201,10 +203,16 @@ pub(super) fn a_copy_was_cut_short(data: &Path, bo: &User, refused: &dyn Fn(&[&s
     );
 }
 
-/// The run's own clean-up took the devices of the copy too.
+/// The run's own clean-up took the devices of the copy too. The kernel may let go of them a little later.
 pub(super) fn nothing_left(data: &Path) {
-    let (ok, devices) = output("dmsetup ls");
-    assert!(ok && !devices.contains(VM), "{devices}");
-    let loops = world::loops_on(data);
-    assert!(loops.is_empty(), "{loops:?}");
+    let begun = Instant::now();
+    loop {
+        let (ok, devices) = output("dmsetup ls");
+        let loops = world::loops_on(data);
+        if ok && !devices.contains(VM) && loops.is_empty() {
+            return;
+        }
+        assert!(begun.elapsed() < LONG, "left: {devices} {loops:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
