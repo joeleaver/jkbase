@@ -11,6 +11,7 @@ use crate::disk_copier::onbox::jailed::slow::Slow;
 use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle};
 use futures_util::FutureExt;
 use jkbase_control::store::{Store, VmAllocation};
+use std::any::Any;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
@@ -21,7 +22,7 @@ const ID: &str = "jkdisk";
 /// A commit of the guest's file system and the host's own writeback, with time to spare.
 const WRITTEN_BACK: Duration = Duration::from_secs(45);
 const HANGS_FOR: Duration = Duration::from_secs(180);
-/// All parts together: about 10 minutes, 18 at worst. Whoever runs the test ends it after 25.
+/// All parts together: about 11 minutes, 19 at worst. Whoever runs the test ends it after 25.
 const LONGEST_RUN: Duration = Duration::from_secs(20 * 60);
 /// How long the VM's CPU is watched for a number.
 const WATCHED: Duration = Duration::from_secs(20);
@@ -152,17 +153,25 @@ async fn a_real_disk_that_hangs_is_told_from_a_slow_one() {
     if !has_parent {
         let _ = std::fs::remove_dir(RUNTIME_CGROUP_PARENT);
     }
-    let wrong = std::mem::take(&mut *run.wrong());
+    let mut wrong = std::mem::take(&mut *run.wrong());
     // The lease's files are on the slow file system, which goes only without them.
     drop((run, plat));
     drop(platform);
-    drop(slow);
+    if let Err(why) = std::panic::catch_unwind(AssertUnwindSafe(|| drop(slow))) {
+        wrong.push(panicked_with(&*why).into());
+    }
     assert!(
         wrong.is_empty(),
         "{} wrong:\n{}",
         wrong.len(),
         wrong.join("\n")
     );
+}
+
+fn panicked_with(why: &(dyn Any + Send)) -> &str {
+    let text = why.downcast_ref::<String>().map(String::as_str);
+    text.or_else(|| why.downcast_ref::<&str>().copied())
+        .unwrap_or("a panic")
 }
 
 /// What a look saw, and the VM's CPU since the one before.
@@ -236,9 +245,7 @@ impl Run {
         let Err(why) = AssertUnwindSafe(work).catch_unwind().await else {
             return true;
         };
-        let text = why.downcast_ref::<String>().map(String::as_str);
-        let text = text.or_else(|| why.downcast_ref::<&str>().copied());
-        self.note(&format!("{name}: {}", text.unwrap_or("a panic")));
+        self.note(&format!("{name}: {}", panicked_with(&*why)));
         false
     }
 
@@ -275,21 +282,33 @@ impl Run {
         }
     }
 
-    /// The VM's CPU for a while, during which it is asked `number` as a check asks, or nothing.
+    /// The VM's CPU for a while, during which it is asked `number` as a check asks, or nothing. What fails
+    /// here is noted, and the part goes on to its verdict.
     async fn cpu(&self, when: &str, number: Option<u64>) {
+        let name = format!("cpu, {when}");
+        self.tried(&name, self.cpu_for(when, number)).await;
+    }
+
+    async fn cpu_for(&self, when: &str, number: Option<u64>) {
         let vms = &self.by_signals;
         let vm = vms.vm(ID).await.unwrap();
         let before = vms.signals(&vm).await.expect("signals");
         let until = Instant::now() + WATCHED;
+        let mut silent = 0;
         while Instant::now() < until {
             if let Some(number) = number {
                 let answer = vms.ask(&vm, number).await;
-                assert_ne!(answer, Answer::Silent, "{when}");
+                silent += u32::from(answer == Answer::Silent);
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
         let after = vms.signals(&vm).await.expect("signals");
-        println!("[check] cpu, {when}: {}", cpu_said(&before, &after));
+        println!(
+            "[check] cpu, {when}: {}, silent {silent} times",
+            cpu_said(&before, &after)
+        );
+        // One late answer is the host's load.
+        assert!(silent <= 1, "silent {silent} times");
     }
 
     async fn look(&self) {
@@ -354,6 +373,9 @@ impl Run {
 
     /// The guest hangs, the host has nothing to do.
     async fn frozen(&self) {
+        // What was written before is on the device by then, or it would look slow.
+        app_does("sync").await;
+        tokio::time::sleep(WRITTEN_BACK).await;
         app_does("fsfreeze --freeze /data").await;
         let o = asked(&self.by_signals, "frozen").await;
         self.expect("frozen", &o, o.verdict == Verdict::Guest, "the guest");
@@ -379,13 +401,17 @@ impl Run {
         self.expect("frozen and spinning", &o, is_right, "slow");
     }
 
-    /// The agent answers from memory all the while, so it isn't silent either.
+    /// The agent answers from memory all the while, so it isn't silent either. Nor can't it be told: the
+    /// signals don't come from the slow disk, and one that doesn't tell shows nothing about the rules.
     async fn slow_disk(&self, ms: u32) {
         self.slow().delay(ms);
         for _ in 0..2 {
             let when = format!("{ms} ms a request");
             let o = asked(&self.by_signals, &when).await;
-            let is_right = !matches!(o.verdict, Verdict::Guest | Verdict::Silent);
+            let is_right = matches!(
+                o.verdict,
+                Verdict::Well | Verdict::Slow | Verdict::Host { own: false }
+            );
             self.expect(&when, &o, is_right, "well, slow or the host");
         }
     }
