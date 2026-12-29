@@ -181,6 +181,7 @@ pub(crate) async fn proxy_to_server(
                 // In-VM hop inside the tenant's own container — no host idle tracker to
                 // re-stamp (the edge proxy owns wake-on-WS keep-warm, not the agent).
                 None,
+                None,
             ) {
                 UpgradeOutcome::Relayed => {
                     let mut builder = Response::builder().status(StatusCode::SWITCHING_PROTOCOLS);

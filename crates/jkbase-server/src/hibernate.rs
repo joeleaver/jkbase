@@ -333,6 +333,7 @@ async fn fall_asleep(
     // The VM is down (hibernate killed the FC). Its hold goes in the same breath as that check: a
     // fence after it finds no token.
     let hold = take_hold(&mut plat, vm);
+    plat.vm_ends.asleep(project_id);
     plat.vm_incarnations.retire(project_id);
     // Stamp the snapshot with what the restore will byte-depend on: the rootfs the VM was
     // ACTUALLY mapped against (NOT the process's current hash — a restored-then-rehibernated VM
