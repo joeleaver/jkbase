@@ -48,7 +48,7 @@ pub fn load_credentials(path: &Path) -> anyhow::Result<Credentials> {
     parse_credentials(&text).with_context(|| format!("in {}", path.display()))
 }
 
-/// Whether only its owner, and root, can read a file.
+/// Whether only root and one user, its owner or the one systemd let in, can read a file.
 ///
 /// `by_systemd`: it lies in the unit's `$CREDENTIALS_DIRECTORY`. There systemd leaves a
 /// `LoadCredential=` file to root:root and lets the unit's user read it by an ACL, whose mask is what

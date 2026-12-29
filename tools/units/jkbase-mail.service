@@ -4,10 +4,11 @@ Description=jkbase managed mail edge (sandboxed; docs/managed-mail-design.md §3
 # queue, so nothing outside can post them) and holds no tenant data: no store,
 # no DKIM keys, no tenant disks. Every policy decision goes over the policy socket that
 # jkbase-server owns, which admits only this unit's uid (SO_PEERCRED). The server creates the
-# socket, so start after it; Wants (not Requires) so a server restart doesn't bounce the edge:
-# spooled mail waits, and the edge's socket client reconnects.
+# socket, so start after it. After only, never Wants or Requires: a server restart doesn't bounce
+# the edge (spooled mail waits, and its client connects anew for each call), and the edge coming
+# back after a crash doesn't start a server someone stopped, say to restore its store.
 After=network-online.target jkbase.service jkbase-mail-smtp.socket jkbase-mail-submission.socket
-Wants=network-online.target jkbase.service
+Wants=network-online.target
 
 # Install (not done by provision.sh or deploy-server.sh yet; nothing here changes prod):
 #   useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin jkbase-mail
