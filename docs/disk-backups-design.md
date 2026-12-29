@@ -238,7 +238,7 @@ A sealed file over 1 GiB goes up in parts. The upload is given up when backups a
 
 Four rules decide everything here:
 
-- **An app without a device of a copy is started as if this feature didn't exist.** A copy pauses a VM only while its devices exist, so the names of the host's dm devices tell; nothing else is looked at, waited for or written.
+- **An app without a device of a copy is started as if this feature didn't exist.** A copy pauses a VM only while its devices exist, so the names of the host's dm devices tell; nothing else is looked at, waited for or written. The one exception is a VM that [the disk check](hung-guest-design.md#2-getting-out) took a step for: it is asked whether it is paused.
 - **No app is stopped because a disk is slow.** Nothing is written before a VM is adopted. One is stopped only if it stays paused, or if it is on a live device that can't be recognised.
 - **Only a live device somebody has open can delay or fail a boot,** as that may be a writer. A frozen view, its reader or a failing table can't.
 - **No confirmed write is lost, no failed one hidden, there are never two writers,** and the sweep leaves no VM paused.
