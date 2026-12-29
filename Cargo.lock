@@ -3244,6 +3244,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "jkbase-mail-disk"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "jkbase-common",
+ "jkbase-control",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "jkbase-objectstore"
 version = "0.1.0"
 dependencies = [
@@ -3284,6 +3296,43 @@ dependencies = [
  "reqwest",
  "thiserror 2.0.18",
  "tokio",
+]
+
+[[package]]
+name = "jkbase-offsite"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "chrono",
+ "clap",
+ "futures-util",
+ "jkbase-backup",
+ "jkbase-common",
+ "jkbase-control",
+ "jkbase-mail-disk",
+ "jkbase-objectstore",
+ "jkbase-pace",
+ "jkbase-s3",
+ "jkbase-seal",
+ "jkbase-secret-file",
+ "jkbase-storage",
+ "jkbase-substrate",
+ "jkbase-test-log",
+ "libc",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "toml 0.8.23",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
@@ -3434,7 +3483,9 @@ dependencies = [
  "jkbase-control",
  "jkbase-mail",
  "jkbase-mail-admin",
+ "jkbase-mail-disk",
  "jkbase-objectstore",
+ "jkbase-offsite",
  "jkbase-orch",
  "jkbase-pace",
  "jkbase-proxy",
@@ -3445,6 +3496,7 @@ dependencies = [
  "jkbase-storage",
  "jkbase-substrate",
  "jkbase-supervise",
+ "jkbase-test-log",
  "jkbase-wsproxy",
  "jkbuild-types",
  "libc",
@@ -3537,6 +3589,14 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "jkbase-test-log"
+version = "0.1.0"
+dependencies = [
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

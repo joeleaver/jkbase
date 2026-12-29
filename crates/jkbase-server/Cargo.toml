@@ -24,6 +24,8 @@ jkbase-pace = { workspace = true }
 jkbase-backup = { workspace = true }
 jkbase-mail-admin = { workspace = true }
 jkbase-storage = { workspace = true }
+jkbase-offsite = { workspace = true }
+jkbase-mail-disk = { workspace = true }
 jkbase-supervise = { workspace = true }
 jkbase-secret-file = { workspace = true }
 bytes = { workspace = true }
@@ -78,6 +80,8 @@ zeroize = "1"
 toml = { workspace = true }
 
 [dev-dependencies]
+jkbase-offsite = { workspace = true, features = ["test-support"] }
+jkbase-test-log = { workspace = true }
 jkbase-pace = { workspace = true, features = ["test-support"] }
 # Unlock these crates' test-only helpers for this crate's tests (never for its binary).
 jkbase-control = { workspace = true, features = ["test-support"] }

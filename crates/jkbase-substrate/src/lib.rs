@@ -29,6 +29,7 @@ pub mod device_io;
 pub mod disk_copy;
 mod dm;
 pub mod flock_lease;
+pub mod fs_room;
 pub mod localfs_blob;
 pub mod localloop_disk;
 mod loop_dev;

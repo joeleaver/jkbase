@@ -19,7 +19,8 @@
 //! isn't back yet. **A disk that is `proven` is never replaced**: a control store put back from a
 //! backup may be of the middle of an upgrade that went well long ago.
 
-use super::{places, stop};
+use super::places::{self, sync_parent};
+use super::stop;
 use crate::data_disk::end_copy_for_good;
 use crate::platform::PlatformState;
 use crate::vm_identity::{VmRole, vm_id};
@@ -238,16 +239,6 @@ pub(super) fn inode(path: &Path) -> Result<Option<u64>> {
         Ok(m) => Ok(Some(m.ino())),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("look at {}", path.display())),
-    }
-}
-
-/// A rename or deletion there is on the disk for good. No directory: nothing to lose in it.
-pub(super) fn sync_parent(path: &Path) -> Result<()> {
-    let dir = path.parent().context("a file is in a directory")?;
-    match std::fs::File::open(dir) {
-        Ok(dir) => dir.sync_all().context("sync a directory of mail VMs"),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e.into()),
     }
 }
 

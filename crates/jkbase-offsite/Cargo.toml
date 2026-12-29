@@ -1,0 +1,60 @@
+[package]
+name = "jkbase-offsite"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+# Off-host backups and the `restore-*` commands: docs/server-crates.md.
+[features]
+# The rigs of the server's on-box tests: stand-in devices, a lost machine, one round of the disk lane.
+# They add to the crate and change nothing in it. Enabled by dependents' dev-dependencies ONLY.
+test-support = [
+    "dep:jkbase-test-log",
+    "dep:tempfile",
+    "dep:tracing-subscriber",
+    "jkbase-storage/test-support",
+]
+
+[dependencies]
+jkbase-backup = { workspace = true }
+jkbase-common = { workspace = true }
+jkbase-control = { workspace = true }
+jkbase-mail-disk = { workspace = true }
+jkbase-objectstore = { workspace = true }
+jkbase-pace = { workspace = true }
+jkbase-s3 = { workspace = true }
+jkbase-seal = { workspace = true }
+jkbase-secret-file = { workspace = true }
+jkbase-storage = { workspace = true }
+jkbase-substrate = { workspace = true }
+jkbase-test-log = { workspace = true, optional = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+chrono = { workspace = true }
+clap = { workspace = true }
+futures-util = { workspace = true }
+libc = "0.2"
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tar = { workspace = true }
+tempfile = { version = "3", optional = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true, features = ["io-util"] }
+toml = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, optional = true }
+zeroize = "1"
+
+[dev-dependencies]
+jkbase-control = { workspace = true, features = ["test-support"] }
+jkbase-objectstore = { workspace = true, features = ["test-support"] }
+jkbase-pace = { workspace = true, features = ["test-support"] }
+jkbase-secret-file = { workspace = true, features = ["test-support"] }
+jkbase-storage = { workspace = true, features = ["test-support"] }
+jkbase-test-log = { workspace = true }
+axum = { workspace = true }
+tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber = { workspace = true }

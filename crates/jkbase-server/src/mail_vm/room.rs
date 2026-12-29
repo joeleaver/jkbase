@@ -1,7 +1,7 @@
 //! Whether the host has room for a mail disk.
 
 use super::places;
-use crate::build_disk_budget::statvfs_free_bytes;
+use jkbase_substrate::fs_room::statvfs_free_bytes;
 use anyhow::{Context, Result, ensure};
 use jkbase_common::storage;
 use std::collections::HashMap;

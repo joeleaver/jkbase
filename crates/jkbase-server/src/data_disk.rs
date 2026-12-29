@@ -21,9 +21,6 @@ mod sizing;
 pub(crate) use by_role::DisksByRole;
 pub(crate) use sizing::{DiskBudget, data_disk_mib, disk_cap_bytes};
 
-/// Data disk size (MiB) created on first use for projects that declare volumes.
-pub(crate) const DATA_DISK_MIB: u64 = 1024;
-
 /// How long a boot waits for the disk lease: the attach of one that panicked may still be ending.
 const LEASE_WAIT: Duration = Duration::from_secs(5);
 const LEASE_POLL: Duration = Duration::from_millis(20);

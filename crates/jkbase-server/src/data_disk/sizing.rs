@@ -1,7 +1,7 @@
 //! Sizing a data disk: the tenant's `[database].size`, floored at the platform default and
 //! capped project-wide at the storage quota, with the per-target build caches yielding to it.
 
-use super::DATA_DISK_MIB;
+use jkbase_common::storage::DATA_DISK_MIB;
 use crate::platform::PlatformState;
 use crate::project_facts::check_project_has_volumes;
 use crate::vm_identity;

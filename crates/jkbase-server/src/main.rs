@@ -20,12 +20,9 @@ mod db_admin;
 mod db_backup_check;
 mod db_backup_loop;
 mod db_backup_prune;
-mod db_backup_store;
-mod db_backup_tar;
 mod db_gateway;
 mod db_ops;
 mod db_restore;
-mod db_retention;
 mod db_vm;
 mod deploy;
 mod deploy_gate;
@@ -67,10 +64,10 @@ mod mail_vm;
 mod metering;
 mod metering_loop;
 mod mirror;
-mod offsite;
 mod orphan_allocs;
 mod platform;
 mod project_facts;
+mod restore_disk;
 mod rootfs_cas;
 mod routes;
 mod scheduler;
@@ -83,8 +80,6 @@ mod socket_activation;
 mod sparse;
 mod tap;
 mod teardown;
-#[cfg(test)]
-mod test_log;
 mod vm_identity;
 mod vm_launch;
 mod vm_lock;
@@ -115,6 +110,7 @@ use jkbase_control::logstore::LogStore;
 use jkbase_control::store::Store;
 use jkbase_proxy::{self, ActivityTracker, DomainMap, new_domain_map, new_routing_table};
 use jkbase_secret_file::{self as secret_file, key_pair as key_pair_file};
+use jkbase_offsite::{self as offsite, db_backup_store, db_retention};
 use jkbase_storage::{objectstore_service, slow_remote};
 use jkbase_substrate::{DataDiskProvider, FlockLease, Lease};
 use std::collections::HashMap;
@@ -165,7 +161,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
 
     // `jkbase-server restore-disk …`: apps' data disks, from their off-host copies.
     if std::env::args().nth(1).as_deref() == Some("restore-disk") {
-        std::process::exit(offsite::restore_disk::cli::run().await);
+        std::process::exit(restore_disk::run().await);
     }
 
     // `jkbase-server restore-control …`: the control store itself, onto a new machine.
@@ -500,7 +496,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
     // Makes, changes and removes the mail VMs; nothing while no project has mailboxes.
     let mail_keeper = mail_vm::keeper::Keeper::new(&planes, mailbox_ports.sessions.clone(), &args);
     let _ = (state.disk_users).set(|image| Ok(jkbase_substrate::loops_using(image)?));
-    let _ = (state.disk_on_hold).set(mail_vm::restore_mark::in_between);
+    let _ = (state.disk_on_hold).set(jkbase_mail_disk::restore_mark::in_between);
     let _ = state.mail_versions.set(mail_keeper.clone()); // set nowhere else
     let _ = state.mail_restores.set(mail_keeper.clone()); // set nowhere else
     tokio::spawn(mail_vm::keeper::run(mail_keeper));
