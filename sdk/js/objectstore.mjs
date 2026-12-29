@@ -98,6 +98,12 @@ export async function presign(method, host, path, accessKey, secret, region, exp
   return `${path}?${qs}`;
 }
 
+/** An empty key is refused: `/{bucket}/` is the bucket itself, and a delete would delete it. */
+function objectPath(bucket, key) {
+  if (!key) throw new Error("object key must not be empty");
+  return `/${bucket}/${key}`;
+}
+
 /** A signed object-store client bound to one set of credentials + endpoint. */
 export class ObjectClient {
   constructor(baseUrl, accessKey, secret, region = "us-east-1") {
@@ -132,15 +138,15 @@ export class ObjectClient {
     await this.#send("PUT", `/${bucket}`, [], null, "");
   }
   async putObject(bucket, key, body, contentType = "application/octet-stream") {
-    const r = await this.#send("PUT", `/${bucket}/${key}`, [], contentType, body);
+    const r = await this.#send("PUT", objectPath(bucket, key), [], contentType, body);
     return r.headers.get("etag");
   }
   async getObject(bucket, key) {
-    const r = await this.#send("GET", `/${bucket}/${key}`, [], null, null);
+    const r = await this.#send("GET", objectPath(bucket, key), [], null, null);
     return new Uint8Array(await r.arrayBuffer());
   }
   async deleteObject(bucket, key) {
-    await this.#send("DELETE", `/${bucket}/${key}`, [], null, null);
+    await this.#send("DELETE", objectPath(bucket, key), [], null, null);
   }
   async listObjects(bucket, prefix = "") {
     const query = prefix ? [["prefix", prefix]] : [];
@@ -148,7 +154,7 @@ export class ObjectClient {
     return [...xml.matchAll(/<Key>(.*?)<\/Key>/g)].map((m) => m[1]);
   }
   async presignedGet(bucket, key, expires = 900) {
-    const p = await presign("GET", this.host, `/${bucket}/${key}`, this.accessKey, this.secret, this.region, expires, Math.floor(Date.now() / 1000));
+    const p = await presign("GET", this.host, objectPath(bucket, key), this.accessKey, this.secret, this.region, expires, Math.floor(Date.now() / 1000));
     return this.baseUrl + p;
   }
 }

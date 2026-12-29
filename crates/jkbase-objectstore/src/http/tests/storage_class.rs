@@ -43,7 +43,7 @@ async fn storage_class_round_trips_over_http() {
     let (_, _, body) = send(&app, Request::get("/bkt/slow").body(Body::empty()).unwrap()).await;
     assert_eq!(body, "cold");
 
-    for uri in ["/bkt", "/bkt?delimiter=/"] {
+    for uri in ["/bkt", "/bkt/", "/bkt?delimiter=/"] {
         let (_, _, xml) = send(&app, Request::get(uri).body(Body::empty()).unwrap()).await;
         assert!(
             xml.contains("<Key>slow</Key><LastModified>")
@@ -65,7 +65,7 @@ async fn storage_class_round_trips_over_http() {
 async fn unknown_storage_class_is_refused() {
     let (s, dir) = store();
     let app = router(s.clone());
-    send(&app, put("/bkt", None, "")).await;
+    send(&app, put("/bkt/", None, "")).await;
     for class in ["GLACIER", "standard_ia", "ONEZONE_IA", ""] {
         let (st, _, xml) = send(&app, put("/bkt/k", Some(class), "data")).await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{class}");
