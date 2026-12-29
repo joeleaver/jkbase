@@ -30,9 +30,7 @@ pub enum ObjectError {
     #[error("content sha256 mismatch")]
     ContentSha256Mismatch,
     /// A bucket's PUT with content, as an upload with an empty key is.
-    #[error(
-        "the body is not a CreateBucketConfiguration; to upload an object, name it after the bucket"
-    )]
+    #[error("the body is not a CreateBucketConfiguration; an object needs a key: /bucket/key")]
     NotABucketConfig,
     /// CompleteMultipartUpload listed parts out of ascending order (or repeated one).
     #[error("parts must be listed in ascending order without repeats")]
