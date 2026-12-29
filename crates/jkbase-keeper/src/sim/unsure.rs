@@ -62,8 +62,9 @@ async fn a_copy_nobody_can_check_is_told_daily_until_given_up() {
 }
 
 /// As after going back to a server older than one of the control store's tables, for longer than
-/// copies are kept: every new copy is told, none is called good or bad, and the last good one
-/// stays. Only that one: those nobody could check go at their time.
+/// copies are kept: that is told every day, by the newest copy or, on the day a week an older one
+/// has its turn, the one before. None is called good or bad, and the last good one stays. Only that
+/// one: those nobody could check go at their time.
 #[tokio::test]
 async fn control_stores_nobody_can_check_are_told_and_cost_no_good_one() {
     let mut w = World::new().await;
@@ -75,7 +76,7 @@ async fn control_stores_nobody_can_check_are_told_and_cost_no_good_one() {
         w.tick(DAY);
         newer.push(w.control("late").await);
         let r = w.keep().await.report;
-        assert!(told(&r, newer.last().unwrap()), "day {day}");
+        assert!(newer.iter().rev().take(2).any(|c| told(&r, c)), "day {day}");
         assert!(newer.iter().all(|c| verdict(&r, c).is_none()), "day {day}");
         assert_eq!(verdict(&r, &good), Some(true), "day {day}");
         assert!(w.whole(&good), "day {day}");
