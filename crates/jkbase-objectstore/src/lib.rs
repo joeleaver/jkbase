@@ -31,7 +31,7 @@ mod legacy;
 pub mod segments;
 mod store;
 pub use cors::{CorsConfig, cors_config_to_xml, parse_cors_config_xml};
-pub use http::{SlowAllowance, router};
+pub use http::{SlowAllowance, conditional_header, router, unsupported_write_header};
 pub use index::{
     BackupCopyReader, CheckedCopy, CopyFault, PartListRow, PartsByFile, ReleaseCandidate, SegRef,
     check_backup_copy, judge_backup_copy,
@@ -40,11 +40,12 @@ pub use sigv4::{presign, sign_header, verify_header, verify_presigned};
 #[cfg(feature = "test-support")]
 pub use store::ReadFault;
 pub use store::{
-    Altered, BackupJob, BackupStanding, BackupView, GroupSent, GroupUpload, ListPage, ListV2Page,
-    LocalObject, MAX_NOT_BACKED_UP_LISTED, MarkOutcome, MoveJob, MultipartUpload, NamedObject,
-    NotBackedUp, ObjectBody, ObjectChange, ObjectChangedHook, ObjectError, ObjectMeta, ObjectStore,
-    OpenOptions, OverdueFiles, PendingSend, PutOptions, Readied, RemoteCopy, RemoteGarbage,
-    RemotePlacement, RemoteReader, RemoteRecord, RemoteRetiredHook, RemoteState, RestoreOutcome,
-    SentSegment, SettlePage, StorageClass, SwapOutcome, TierUsage, UnnamedSegment, ViewPart,
-    WaitingFile, WaitingFiles, WaitingPage, let_go, new_segment_id, ready_open_indexes,
+    Altered, BackupJob, BackupStanding, BackupView, CompleteOptions, GroupSent, GroupUpload,
+    ListPage, ListV2Page, LocalObject, MAX_NOT_BACKED_UP_LISTED, MarkOutcome, MoveJob,
+    MultipartUpload, NamedObject, NotBackedUp, ObjectBody, ObjectChange, ObjectChangedHook,
+    ObjectError, ObjectMeta, ObjectStore, OpenOptions, OverdueFiles, PendingSend, PutOptions,
+    Readied, RemoteCopy, RemoteGarbage, RemotePlacement, RemoteReader, RemoteRecord,
+    RemoteRetiredHook, RemoteState, RestoreOutcome, SentSegment, SettlePage, StorageClass,
+    SwapOutcome, TierUsage, UnnamedSegment, ViewPart, WaitingFile, WaitingFiles, WaitingPage,
+    let_go, new_segment_id, ready_open_indexes,
 };

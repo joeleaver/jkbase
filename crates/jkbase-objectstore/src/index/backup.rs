@@ -252,7 +252,7 @@ pub(super) fn track(
         set_state(w, k, prev, None)?;
         return unname_sent(w, k);
     };
-    let same = sent_row(w, k)?.is_some_and(|s| s.meta == *meta && s.manifest == segments);
+    let same = sent_row(w, k)?.is_some_and(|s| s.meta.same_version(meta) && s.manifest == segments);
     let remote = segments.iter().any(|s| s.remote.is_some());
     let mut state = KeyState::settled(prev.map_or(seq, |p| p.born), seq);
     if !same && !remote {
@@ -495,7 +495,7 @@ impl Index {
             let is_sent = sent
                 .get(k)?
                 .and_then(|v| parse::<SentRow>(v.value()))
-                .is_some_and(|s| s.meta == meta && s.manifest == segments);
+                .is_some_and(|s| s.meta.same_version(&meta) && s.manifest == segments);
             let waits = queueable(&meta, &segments) && !is_sent;
             let size = if waits { meta.size } else { 0 };
             let off_host = is_sent || segments.iter().any(|s| s.remote.is_some());

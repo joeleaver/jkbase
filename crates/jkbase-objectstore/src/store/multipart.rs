@@ -105,21 +105,22 @@ impl ObjectStore {
         if !self.inner.ix(move |ix| ix.upload_exists(&b, &u)).await? {
             return Err(ObjectError::NoSuchUpload(upload_id.to_string()));
         }
-        let (pending, size, md5) = self
+        let (pending, written) = self
             .write_segment(&mut reader, expected_sha256, declared_len)
             .await?;
         let row = PartRow {
             segment: pending.id().to_string(),
-            size,
-            md5: hex(&md5),
+            size: written.size,
+            md5: hex(&written.md5),
         };
+        let etag = row.md5.clone();
         let (b, u) = (bucket.to_string(), upload_id.to_string());
         // Aborted (or completed) while the part streamed: the segment is let go.
         self.commit_with(pending, move |ix| {
             Ok(((), ix.commit_part(&b, &u, part_number, &row, now_secs())?))
         })
         .await?;
-        Ok(hex(&md5))
+        Ok(etag)
     }
 
     /// Complete a multipart upload. The object is the listed parts' segments in order —
@@ -133,22 +134,24 @@ impl ObjectStore {
         upload_id: &str,
         part_numbers: &[u32],
     ) -> Result<ObjectMeta> {
-        self.complete_multipart_within(bucket, key, upload_id, part_numbers, None)
+        let opts = CompleteOptions::default();
+        self.complete_multipart_with(bucket, key, upload_id, part_numbers, opts)
             .await
     }
 
-    /// [`complete_multipart`](Self::complete_multipart), refusing
-    /// ([`ObjectError::SlowAllowanceExceeded`]) a slow-class upload whose object would be
-    /// larger than `slow_allowance` bytes — what the embedding server charged the request
-    /// against its slow budget. Checked inside the commit, so no part landing after the
-    /// server's read can add uncharged bytes. `None`: no limit (the engine on its own).
-    pub async fn complete_multipart_within(
+    /// [`complete_multipart`](Self::complete_multipart) under conditions, all checked inside the
+    /// commit: no part landing after the server's read can add uncharged bytes, and no name taken
+    /// meanwhile is replaced.
+    ///
+    /// The object has no SHA-256 yet: the parts' don't add up to the whole's, and reading it all
+    /// back here would hold the client for as long. [`hash_later`](Self::hash_later) records it.
+    pub async fn complete_multipart_with(
         &self,
         bucket: &str,
         key: &str,
         upload_id: &str,
         part_numbers: &[u32],
-        slow_allowance: Option<u64>,
+        opts: CompleteOptions,
     ) -> Result<ObjectMeta> {
         validate_key(key)?;
         self.check_names(bucket, None, Some(upload_id)).await?;
@@ -158,8 +161,12 @@ impl ObjectStore {
         let (meta, retired) = self
             .inner
             .ixw(move |ix| {
+                if opts.create_only {
+                    // As for a PUT: refused before the server hears of a change.
+                    ix.refuse_existing(&b, &k)?;
+                }
                 inner.changing(&b, &k, || {
-                    ix.complete_upload(&b, &k, &u, &pns, slow_allowance, now_secs())
+                    ix.complete_upload(&b, &k, &u, &pns, opts, now_secs())
                 })
             })
             .await?;

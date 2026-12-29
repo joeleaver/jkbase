@@ -412,3 +412,44 @@ fn a_walk_overtaken_by_an_invalidation_is_adopted_but_stays_stale() {
     u.adopt_walk(7, 1, 1, 1);
     assert_eq!(u.base_bytes, 9 << 30);
 }
+
+/// A create-only write refused for its name charges nothing, however often it is asked for.
+#[tokio::test]
+async fn a_refused_create_only_write_charges_nothing() {
+    let dir = tmp("createonly");
+    let store = store_at(&dir);
+    mk_project(&store, "proj", "tenant-x");
+    let a = store.create_access_key("proj", "tenant-x", "").unwrap();
+    let mut q = DEFAULT_QUOTA;
+    q.storage_bytes_max = 4 << 20;
+    store.set_quota("proj", &q).unwrap();
+    let svc = Arc::new(ObjectStoreService::new(
+        dir.join("data"),
+        store,
+        "storage.test".to_string(),
+        Default::default(),
+    ));
+    let app = svc.into_router();
+    let put = |path: &str, body: &str, condition: Option<(&'static str, &'static str)>| {
+        let mut req = signed("PUT", path, &a.access_key_id, &a.secret_key, body);
+        if let Some((name, value)) = condition {
+            req.headers_mut()
+                .insert(name, HeaderValue::from_static(value));
+        }
+        let app = app.clone();
+        async move { app.oneshot(req).await.unwrap().status() }
+    };
+    let new = Some(("if-none-match", "*"));
+    let most = "x".repeat(3 << 19);
+    assert_eq!(put("/bkt", "", None).await, StatusCode::OK);
+    assert_eq!(put("/bkt/k", "x", new).await, StatusCode::OK);
+    for _ in 0..3 {
+        let st = put("/bkt/k", &most, new).await;
+        assert_eq!(st, StatusCode::PRECONDITION_FAILED);
+        let st = put("/bkt/k", &most, Some(("if-match", "*"))).await;
+        assert_eq!(st, StatusCode::NOT_IMPLEMENTED);
+    }
+    // Only fits if none of those left its reservation behind.
+    assert_eq!(put("/bkt/other", &most, new).await, StatusCode::OK);
+    let _ = std::fs::remove_dir_all(&dir);
+}

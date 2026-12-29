@@ -10,7 +10,7 @@ use axum::{
 };
 use futures_util::TryStreamExt;
 use jkbase_control::store::DEFAULT_QUOTA;
-use jkbase_objectstore::{ObjectError, PutOptions};
+use jkbase_objectstore::{ObjectError, PutOptions, conditional_header};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -352,6 +352,13 @@ pub(super) async fn console_get_object(
     }
 }
 
+/// This API has no conditional writes, and one ignored would replace what its client meant to keep.
+fn refuse_conditional(headers: &HeaderMap) -> Option<Response> {
+    let name = conditional_header(headers)?;
+    let why = format!("the header {name} is not supported here");
+    Some(json_error(StatusCode::NOT_IMPLEMENTED, &why))
+}
+
 pub(super) async fn console_put_object(
     State(svc): State<Arc<ObjectStoreService>>,
     Path((id, bucket)): Path<(String, String)>,
@@ -361,6 +368,9 @@ pub(super) async fn console_put_object(
         Ok(e) => e,
         Err(r) => return r,
     };
+    if let Some(refusal) = refuse_conditional(req.headers()) {
+        return refusal;
+    }
     let key = match parse_query(req.uri().query().unwrap_or(""))
         .into_iter()
         .find(|(k, _)| k == "key")
@@ -433,6 +443,7 @@ pub(super) async fn console_put_object(
         expected_sha256: None,
         declared_len: Some(len),
         storage_class: class,
+        create_only: false,
     };
     let put = entry.store.put_object_with(&bucket, &key, reader, opts);
     let put = tokio::select! {
@@ -476,6 +487,9 @@ pub(super) async fn console_delete_object(
         Ok(e) => e,
         Err(r) => return r,
     };
+    if let Some(refusal) = refuse_conditional(&headers) {
+        return refusal;
+    }
     let key = match q.get("key").map(String::as_str).filter(|s| !s.is_empty()) {
         Some(k) => k,
         None => return json_error(StatusCode::BAD_REQUEST, "missing key"),

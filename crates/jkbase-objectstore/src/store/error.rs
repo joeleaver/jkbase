@@ -6,6 +6,9 @@ pub enum ObjectError {
     NoSuchBucket(String),
     #[error("no such key: {0}")]
     NoSuchKey(String),
+    /// A create-only write whose name is taken.
+    #[error("{0} already exists, and the request asked for a new object (If-None-Match: *)")]
+    AlreadyExists(String),
     #[error("bucket already exists: {0}")]
     BucketAlreadyExists(String),
     #[error("bucket not empty: {0}")]
@@ -44,6 +47,9 @@ pub enum ObjectError {
         "completing this upload would add {size} bytes to the slow tier; {allowed} were reserved"
     )]
     SlowAllowanceExceeded { size: u64, allowed: u64 },
+    /// A header that asks for what jkbase doesn't do, where ignoring it would do harm.
+    #[error("the header {0} is not supported on this request")]
+    NotImplemented(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }

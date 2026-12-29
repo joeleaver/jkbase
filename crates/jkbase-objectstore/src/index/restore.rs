@@ -201,6 +201,13 @@ fn check_objects(r: &ReadTransaction, buckets: &HashSet<String>) -> Result<(Chec
         {
             return Err(bad("metadata is not this key's"));
         }
+        // Vouched for as the rest of the row is, by the copy's own hash: here only its form.
+        let sha = meta.sha256.as_deref();
+        if sha.is_some_and(|h| {
+            h.len() != 64 || !h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        }) {
+            return Err(bad("its SHA-256 is not one"));
+        }
         let manifest = manifests.get(k)?;
         let segments: Vec<SegRef> =
             parsed(manifest.as_ref().map(|v| v.value()), || bad("no manifest"))?;
@@ -247,7 +254,10 @@ fn check_objects(r: &ReadTransaction, buckets: &HashSet<String>) -> Result<(Chec
         }
         let sent = sent_rows.get(k)?;
         let sent: SentRow = parsed(sent.as_ref().map(|v| v.value()), || bad("no sent version"))?;
-        if sent.meta != meta || sent.manifest != segments || sent.change != state.change {
+        if !sent.meta.same_version(&meta)
+            || sent.manifest != segments
+            || sent.change != state.change
+        {
             return Err(bad("not its sent version"));
         }
         for (pos, s) in segments.iter().enumerate() {

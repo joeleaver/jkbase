@@ -22,6 +22,7 @@ mod backup_view;
 mod backup_view_refusals;
 mod backup_waiting;
 mod basic;
+mod content_hash;
 mod copy_check;
 mod lifecycle;
 mod listing;
@@ -103,6 +104,7 @@ pub(super) fn legacy_object(dir: &Path, bucket: &str, key: &str, body: &[u8]) {
         last_modified: 1,
         cache_control: Some("max-age=60".into()),
         storage_class: StorageClass::Standard,
+        sha256: None,
     };
     std::fs::write(
         b.join(format!("{stem}.meta")),
