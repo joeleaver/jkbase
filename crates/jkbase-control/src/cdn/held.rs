@@ -8,8 +8,9 @@
 //! restore had it open, which is newer than the copy. It is purged first: what was deleted since
 //! the copy isn't known. A zone found blocked stays blocked, as why isn't known either.
 //!
-//! Everything else that is surely ours is stopped, and visitors are led back to jkbase. What isn't
-//! surely ours is left alone, reported, and in the way of the resume.
+//! Everything else that is surely ours is stopped, and visitors are led back to jkbase; so is a zone
+//! of which any of this **can't be told or done** ([`Cdn::fit`]): it would serve what was deleted, or
+//! unmetered. What isn't surely ours is left alone, reported, and in the way of the resume.
 //!
 //! **What bounds the spending.** A zone's cap is always set to the budget less what the month took
 //! elsewhere (fetched from us, or delivered by an earlier zone), and the copy knows of no more
@@ -115,9 +116,12 @@ impl Cdn {
         if let Some(read) = &read
             && a.phase != CdnPhase::Off
             && !held.is_some_and(|h| h.away)
-            && self.is_right(a, read).await?
         {
-            return self.go_on(zone, a, read, line, now).await;
+            match self.fit(zone, a, read, line, now).await {
+                Ok(Some(a)) => return self.go_on(zone, &a, now).await,
+                Ok(None) => {}
+                Err(e) => tracing::error!(%zone, "cdn: a zone can't be kept while held: {e}"),
+            }
         }
         lock(&self.kept).remove(&zone.get());
         match read {
@@ -136,12 +140,11 @@ impl Cdn {
         };
         let host = match &a.hostname {
             Some(h) => h.clone(),
-            // Not stopped for that: its cap holds, and origin doesn't feed it yet.
             None => match self.files.hostname(&a.owner.project_id).await {
-                Ok((host, _)) => host,
+                Ok(host) => host,
                 Err(e) => {
                     return failed(format!(
-                        "whether the zone's hostname is the project's can't be told: {e}"
+                        "whether its hostname is the project's can't be told: {e}"
                     ));
                 }
             },
@@ -149,20 +152,27 @@ impl Cdn {
         Ok(only.name.eq_ignore_ascii_case(&host))
     }
 
-    async fn go_on(
+    /// Everything that a zone needs to stay in service: it is right, there is a budget to hold it to,
+    /// and what was deleted is out of it. `None`: it isn't right. **After an error too it is
+    /// stopped**, so whatever may fail before it is metered belongs in here.
+    async fn fit(
         &self,
         zone: ZoneId,
         a: &CdnAssignment,
         read: &Zone,
         line: u64,
         now: u64,
-    ) -> Step {
-        let known = a.held.filter(|h| h.line == line).and_then(|h| h.budget);
-        let budget = match known {
-            Some(b) => b,
-            None => self.shown_budget(zone, a, read, now)?,
+    ) -> Step<Option<CdnAssignment>> {
+        if !self.is_right(a, read).await? {
+            return Ok(None);
+        }
+        let left = self.left(zone, a, now)?;
+        let budget = match a.held.filter(|h| h.line == line).and_then(|h| h.budget) {
+            // Lower for good if it was set lower: the cap goes down with it, and not up again.
+            Some(_) => left.budget,
+            None => self.shown_budget(zone, a, read, left.elsewhere)?,
         };
-        let a = &self.change(zone, &a.owner, |a| {
+        let a = self.change(zone, &a.owner, |a| {
             a.hostname = read.hostnames.first().map(|h| h.name.clone());
             if matches!(a.phase, CdnPhase::Taken | CdnPhase::SettingUp) {
                 a.phase = CdnPhase::Ready;
@@ -175,18 +185,22 @@ impl Cdn {
                 away: a.held.is_some_and(|h| h.line == line && h.away),
             });
         })?;
-        // Before origin feeds it again. One that fails keeps nobody from metering it.
-        let purged = self.settle_purges(zone).await;
-        if purged.is_ok() {
+        // Before origin feeds it again. Later ones go out, and are repeated, as ever.
+        if !lock(&self.kept).contains(&zone.get()) {
+            self.settle_purges(zone).await?;
             lock(&self.kept).insert(zone.get());
         }
+        Ok(Some(a))
+    }
+
+    /// A zone that is [`Self::fit`].
+    async fn go_on(&self, zone: ZoneId, a: &CdnAssignment, now: u64) -> Step {
         match a.phase {
             CdnPhase::Leaving { dns_clear_unix } => {
                 self.leave(zone, a, dns_clear_unix, now).await?
             }
             _ => self.keep(zone, a, now).await?,
         }
-        purged?;
         match a.phase {
             // DNS may not lead there yet, and isn't led there now.
             CdnPhase::Ready => self.may_give(),
@@ -195,14 +209,20 @@ impl Cdn {
     }
 
     /// See the module's comment.
-    fn shown_budget(&self, zone: ZoneId, a: &CdnAssignment, read: &Zone, now: u64) -> Step<u64> {
+    fn shown_budget(
+        &self,
+        zone: ZoneId,
+        a: &CdnAssignment,
+        read: &Zone,
+        elsewhere: u64,
+    ) -> Step<u64> {
         let on_record = self.store.cdn_budget(&a.owner)?.map_or(0, |b| b.bytes);
         if read.cap == 0 {
             tracing::error!(%zone, "cdn: ALARM: a zone had no limit at all when the records were \
                 restored; it gets that of the restored budget");
             return Ok(on_record);
         }
-        let shown = (self.left(zone, a, now)?.elsewhere).saturating_add(read.cap);
+        let shown = elsewhere.saturating_add(read.cap);
         if shown > on_record {
             tracing::error!(%zone, project_id = %a.owner.project_id, on_record, shown,
                 "cdn: ALARM: a zone's cap is above the restored budget, so that was raised since, or \
@@ -223,24 +243,15 @@ impl Cdn {
     ) -> Step {
         let open = read.as_ref().is_some_and(|z| !z.serves_nobody());
         let ours = read.as_ref().is_some_and(|z| z.has_key);
-        // Stopped at its budget, it is only waiting to be opened: nothing else is wrong with it.
-        if !open && a.over_budget && ours && a.phase == CdnPhase::Serving {
-            let as_stopped = self.wanted(zone, a, true)?;
-            let read = self.provider.read(zone, Some(&as_stopped)).await?;
-            if read.differences.is_empty() {
-                self.count(zone, now).await;
-                return Ok(());
-            }
-        }
         let mut host = a.hostname.clone();
         if let (None, Some(read)) = (&host, &read)
             && !read.hostnames.is_empty()
-            && let Ok((name, _)) = self.files.hostname(&a.owner.project_id).await
+            && let Ok(name) = self.files.hostname(&a.owner.project_id).await
         {
             host = read.host(&name).map(|_| name);
         }
         // On record before it is stopped, or a crash between would leave DNS pointing there.
-        let a = &self.change(zone, &a.owner, |a| {
+        let noted = self.change(zone, &a.owner, |a| {
             a.hostname = host;
             if open {
                 a.held = Some(CdnHeld {
@@ -253,12 +264,14 @@ impl Cdn {
             if !matches!(a.phase, CdnPhase::Leaving { .. } | CdnPhase::Off) {
                 a.phase = CdnPhase::SettingUp;
             }
-        })?;
+        });
+        // Also if that couldn't be recorded: a zone that serves unwatched is worse.
         if open {
             tracing::error!(%zone, "cdn: a zone was open that can't be kept while the CDN is held; stopping it");
             let cap = read.as_ref().map_or(0, |z| z.cap);
             self.stop(zone, Cap::at_most(cap)).await?;
         }
+        let a = &noted?;
         if ours {
             self.count(zone, now).await;
         }

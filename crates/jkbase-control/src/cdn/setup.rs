@@ -90,8 +90,15 @@ impl Cdn {
 
     /// The files hostname and its certificate, now.
     pub(super) async fn files_host(&self, a: &CdnAssignment) -> Step<(String, Certificate)> {
-        let id = &a.owner.project_id;
-        let (host, cert) = (self.files.hostname(id).await).map_err(CdnTrouble::Waiting)?;
+        let host = self.files_name(a).await?;
+        let cert = self.files.certificate(&a.owner.project_id).await;
+        Ok((host, cert.map_err(CdnTrouble::Waiting)?))
+    }
+
+    /// The files hostname, now.
+    pub(super) async fn files_name(&self, a: &CdnAssignment) -> Step<String> {
+        let host = self.files.hostname(&a.owner.project_id).await;
+        let host = host.map_err(CdnTrouble::Waiting)?;
         if a.hostname.as_ref().is_some_and(|had| *had != host) {
             return failed(
                 "the project's files address has another name now: switch the CDN off and on again",
@@ -100,7 +107,7 @@ impl Cdn {
         if host.eq_ignore_ascii_case(&self.origin_host) {
             return failed("the project's files address is the one the CDN fetches from");
         }
-        Ok((host, cert))
+        Ok(host)
     }
 
     /// Put `host` and its certificate on, where `read` hasn't them, and record the certificate.

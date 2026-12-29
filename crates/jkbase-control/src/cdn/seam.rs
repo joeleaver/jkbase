@@ -11,9 +11,13 @@ use jkbase_cdn::Certificate;
 /// What attaching a project's files address to its zone takes. Every call may be repeated.
 #[async_trait]
 pub trait FilesAddress: Send + Sync {
-    /// The project's files hostname, lowercase, and the certificate to serve it with now. Asked
-    /// often: a renewed certificate is uploaded on the next pass.
-    async fn hostname(&self, project_id: &str) -> Result<(String, Certificate), String>;
+    /// The project's files hostname, lowercase. Apart from its certificate, which may be lost with a
+    /// disk: whether a zone is the project's is told by the name.
+    async fn hostname(&self, project_id: &str) -> Result<String, String>;
+
+    /// The certificate to serve that name with now. Asked often: a renewed one is uploaded on the
+    /// next pass.
+    async fn certificate(&self, project_id: &str) -> Result<Certificate, String>;
 
     /// Make `host`'s one public DNS record a CNAME to `cname`, with a TTL of 5 minutes at most.
     async fn point_at_zone(&self, host: &str, cname: &str) -> Result<(), String>;
@@ -33,7 +37,11 @@ const NOT_YET: &str = "this server has no files address yet, so the zone has not
 
 #[async_trait]
 impl FilesAddress for NoFilesAddress {
-    async fn hostname(&self, _: &str) -> Result<(String, Certificate), String> {
+    async fn hostname(&self, _: &str) -> Result<String, String> {
+        Err(NOT_YET.into())
+    }
+
+    async fn certificate(&self, _: &str) -> Result<Certificate, String> {
         Err(NOT_YET.into())
     }
 

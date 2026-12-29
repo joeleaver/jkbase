@@ -256,8 +256,8 @@ pub(super) async fn delete_project(
             at.saturating_sub(auth::timestamp()).div_ceil(60).max(1)
         ),
         Reaped::Held => format!(
-            "project '{id}' is deleted, and the CDN serves nothing of it. The name can't be used \
-             again before the platform operator has checked the CDN's records"
+            "project '{id}' is deleted. The name can't be used again before the platform operator \
+             has checked the CDN's records, which were restored from a copy"
         ),
         Reaped::Failed => {
             format!("project '{id}' is deleted; some of its cleanup failed and is being retried")

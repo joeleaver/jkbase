@@ -87,7 +87,7 @@ impl Cdn {
         let Some(read) = read.filter(|z| !z.hostnames.is_empty()) else {
             return Ok(a.clone());
         };
-        let (host, _) = self.files_host(a).await?;
+        let host = self.files_name(a).await?;
         self.change(zone, &a.owner, |a| {
             a.hostname = read.host(&host).map(|_| host.clone())
         })
@@ -99,6 +99,11 @@ impl Cdn {
         if !t.checked {
             let note = "taken for a project that was deleted before the zone was used";
             self.store.cdn_park(zone.get(), Some(note), now)?;
+            // It may be in use, since this record was made or by somebody else (P0-CDN-10): said
+            // now, not at the next pass. The delete has nothing to wait for in it.
+            if let Err(e) = self.parked(zone).await {
+                tracing::error!(%zone, "cdn: {e}");
+            }
             return Ok(());
         }
         // Its own key stays: should this break off, it still tells that the zone is ours. The

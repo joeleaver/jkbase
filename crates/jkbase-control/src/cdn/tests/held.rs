@@ -64,7 +64,8 @@ async fn nothing_opens_until_the_resume() {
     w.check();
 }
 
-/// An honest project goes on through a hold: purged first, and stopped at its budget.
+/// An honest project goes on through a hold: purged first, and stopped at its budget. One of which
+/// that can't be told or done is stopped, by a look and by a budget of 0.
 #[tokio::test]
 async fn a_serving_project_goes_on_purged_and_is_stopped_at_its_budget() {
     let w = World::held("serving", "serving").await;
@@ -72,9 +73,28 @@ async fn a_serving_project_goes_on_purged_and_is_stopped_at_its_budget() {
     w.cdn.pass(LATER).await;
     assert!(w.fed() && !w.zone(11).blocked && w.zone(11).cap == 2 * TB);
     assert!(w.bunny.calls().contains(&"purge 11".into()));
+    // The cap isn't raised again, so neither is what they may spend.
+    assert!(w.budget("a", TB + 1).await && w.zone(11).cap == TB + 1);
+    assert!(!w.budget("a", 2 * TB).await && w.zone(11).cap == TB + 1);
     w.delivered(11, 2 * TB);
     w.cdn.pass(LATER + 60).await;
     assert!(w.zone(11).blocked && !w.fed());
+
+    for (nameless, look) in [(true, true), (true, false), (false, true), (false, false)] {
+        let w = World::held("setting up", "serving").await;
+        assert!(!w.zone(11).blocked);
+        match nameless {
+            true => w.files.missing.store(true, Ordering::Relaxed),
+            // After the read: the purge.
+            false => w.bunny.fail_in(1, false),
+        }
+        match look {
+            true => w.cdn.pass(LATER).await,
+            false => assert!(w.budget("a", 0).await),
+        }
+        assert!(!w.bunny.still_to_fail());
+        assert!(w.zone(11).blocked && !w.fed(), "{nameless}, {look}");
+    }
 }
 
 /// The zone holds another project's key by now: neither kept, nor stopped, by a look, a stop or a

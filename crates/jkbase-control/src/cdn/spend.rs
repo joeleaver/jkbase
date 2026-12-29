@@ -403,10 +403,12 @@ impl Cdn {
             };
             // Else it was parked, and that trouble isn't this project's: on with what it has now.
             if let Some((_, a)) = its(self.store.cdn_zone_of(project_id)?) {
+                let on = !matches!(a.phase, CdnPhase::Off | CdnPhase::Leaving { .. });
+                // One that isn't open is opened, and given its cap, by the resume.
                 let open = matches!(a.phase, CdnPhase::Ready | CdnPhase::Serving);
-                let short = a.over_budget || self.budget(&a)? < bytes;
+                let short = !open || a.over_budget || self.budget(&a)? < bytes;
                 let used = self.store.cdn_spent(owner, now)?.used_bytes();
-                let waits = held && open && short && bytes > used;
+                let waits = held && on && short && bytes > used;
                 return Ok(problem.or_else(|| why.filter(|_| waits).map(raise_waits)));
             }
         }

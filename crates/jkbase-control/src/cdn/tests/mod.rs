@@ -36,15 +36,18 @@ impl Files {
 
 #[async_trait]
 impl FilesAddress for Files {
-    async fn hostname(&self, id: &str) -> Result<(String, Certificate), String> {
-        if self.missing.load(Ordering::Relaxed) {
-            return Err("no files address".into());
+    async fn hostname(&self, id: &str) -> Result<String, String> {
+        match self.missing.load(Ordering::Relaxed) {
+            true => Err("no files address".into()),
+            false => Ok(format!("{id}.files.test")),
         }
-        let cert = Certificate {
+    }
+
+    async fn certificate(&self, _: &str) -> Result<Certificate, String> {
+        Ok(Certificate {
             chain_pem: self.cert.lock().unwrap().clone(),
             key_pem: Secret::new("k"),
-        };
-        Ok((format!("{id}.files.test"), cert))
+        })
     }
 
     async fn point_at_zone(&self, host: &str, cname: &str) -> Result<(), String> {
