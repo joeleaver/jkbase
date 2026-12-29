@@ -16,9 +16,10 @@
 //! debits it when it has run, so at most [`ReadLimitsConfig::reads_per_project`] jobs pass the
 //! wait before the first one's debit lands. For file data that is 4 × [`SLOW_CHUNK`] (1 MiB,
 //! files are opened `POSIX_FADV_RANDOM` so there is no readahead), about 30 ms of the default
-//! budget. A resolution is not bounded that tightly: it reads the deployment's tables and looks
-//! up each site its `_sites.json` names before it is debited, so 4 cold ones can owe seconds
-//! (still paid, by the project alone; bounding a resolution's own work is a separate card). The fast path reads the disk only if a page is evicted between `cachestat`
+//! budget. A resolution is not bounded that tightly: the first ones of a deployment read its
+//! tables and look up each site its `_sites.json` names before they are debited, so 4 cold ones
+//! can owe seconds (still paid, by the project alone). The tables are then kept
+//! ([`super::tables`]), and each later one looks up a file or a few. The fast path reads the disk only if a page is evicted between `cachestat`
 //! and the copy (or carries another reader's readahead mark), each time at most a [`CHUNK`]
 //! plus a readahead window, charged at once, and only past a check that the project is out of
 //! debt: so at most one such read per runtime thread at a time.
