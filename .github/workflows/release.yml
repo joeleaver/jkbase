@@ -108,6 +108,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+          # Those of a few PRs would push develop's kept build out of the repository's 10 GB.
+          save-if: ${{ github.event_name != 'pull_request' }}
 
       - name: Build
         run: cargo build -p jkbase-cli --release --locked --target ${{ matrix.target }}
