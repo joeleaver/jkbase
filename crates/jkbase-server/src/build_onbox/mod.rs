@@ -2,8 +2,8 @@
 //! The builds, and the tests that need nothing of the server, are in `jkbase_build::onbox`.
 
 use jkbase_build::onbox::*;
+use jkbase_control::store::Store;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
 mod mail_submission;

@@ -3063,12 +3063,14 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "socket2",
  "tar",
  "tempfile",
  "tokio",
  "tokio-util",
  "toml 0.8.23",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -3189,6 +3191,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "socket2",
  "time",
  "tokio",
  "tokio-rustls 0.26.4",

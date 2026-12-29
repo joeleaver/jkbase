@@ -5,6 +5,10 @@ edition = "2024"
 license.workspace = true
 
 # A build VM's way out: the proxies, the package mirror and its CA: docs/server-crates.md.
+[features]
+# One look at a guest's connections, for dependents' tests. Enabled by their dev-dependencies ONLY.
+test-support = []
+
 [dependencies]
 jkbase-common = { workspace = true }
 jkbase-proxy = { workspace = true }
@@ -20,6 +24,7 @@ tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
+socket2 = { version = "0.6", features = ["all"] }
 time = "0.3"
 
 [dev-dependencies]

@@ -34,6 +34,7 @@ libc = "0.2"
 tempfile = { version = "3", optional = true }
 
 [dev-dependencies]
+jkbase-egress = { workspace = true, features = ["test-support"] }
 jkbase-layer-plan = { workspace = true, features = ["test-support"] }
 jkbase-control = { workspace = true, features = ["test-support"] }
 jkbase-orch = { workspace = true, features = ["test-support"] }
@@ -41,3 +42,5 @@ jkbase-proxy = { workspace = true }
 reqwest = { workspace = true }
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
+socket2 = { version = "0.6", features = ["all"] }
+tracing-subscriber = { workspace = true }

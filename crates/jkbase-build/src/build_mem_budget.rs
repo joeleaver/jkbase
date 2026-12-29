@@ -37,7 +37,7 @@ impl BuildMemBudget {
 
     /// A budget no test build can exhaust (1 TiB, waits up to an hour), for harnesses that
     /// exercise everything but the budget itself.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn unlimited() -> Self {
         Self::new(1 << 20, Duration::from_secs(3600))
     }

@@ -175,7 +175,7 @@ impl BuildDiskBudget {
     }
 
     /// A budget no test build can exhaust (an EiB free, no reserve).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn unlimited() -> Self {
         Self::new(
             Arc::new(FixedProbe(Ok(DiskSample {
@@ -298,10 +298,10 @@ impl BuildDiskBudget {
 }
 
 /// A probe that always answers the same.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub struct FixedProbe(pub std::result::Result<DiskSample, std::io::ErrorKind>);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl DiskProbe for FixedProbe {
     fn sample(&self) -> std::io::Result<DiskSample> {
         self.0.map_err(std::io::Error::from)
