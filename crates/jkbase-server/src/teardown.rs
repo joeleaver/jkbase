@@ -84,6 +84,7 @@ async fn reap_vm(vm: &VmGuard, platform: &Arc<Mutex<PlatformState>>) -> Result<V
     }
     // A Firecracker that somehow survived must not be re-adopted on a later start.
     handoff::remove(&vm_paths::run(&data_dir, id), id);
+    platform.lock().await.vm_ends.over(id);
     Ok(free_vm(vm, platform, errors).await)
 }
 

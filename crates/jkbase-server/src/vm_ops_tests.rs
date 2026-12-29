@@ -351,3 +351,25 @@ async fn a_deploy_syncs_the_old_vms() {
         assert!(!h.plat().await.vms.contains_key(id));
     }
 }
+
+/// The visits a VM was handed end once it is dead, whatever ends it, and those of the next one don't.
+#[tokio::test]
+async fn visits_end_with_their_vm() {
+    for op in ["deploy", "delete"] {
+        let h = Host::new();
+        let child = h.run_vm("vmops-a").await;
+        let ends = h.plat().await.vm_ends.clone();
+        let (visits, others) = (ends.life("vmops-a"), ends.life("vmops-b"));
+        let ended = match op {
+            "deploy" => tokio::spawn(h.deploy("vmops-a")),
+            _ => tokio::spawn(h.teardown("vmops-a")),
+        };
+        h.stopping("vmops-a").await;
+        tokio::time::sleep(SOON).await;
+        assert!(!visits.has_stopped(), "{op}: it isn't dead yet");
+        drop(child);
+        let _ = ended.await.unwrap();
+        assert!(visits.has_stopped() && visits.over().is_cancelled(), "{op}");
+        assert!(!ends.life("vmops-a").has_stopped() && !others.has_stopped());
+    }
+}

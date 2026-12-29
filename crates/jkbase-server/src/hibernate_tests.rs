@@ -34,10 +34,14 @@ async fn a_hibernation_leaves_a_snapshot_and_holds_nothing() {
     for id in [A, "vmops-a.db"] {
         let reaper = h.run_vm(id).await.dies_when_killed();
         let guest = h.guest(id, &[SNAPSHOT]).await;
+        let visits = h.plat().await.vm_ends.life(id);
         let asleep = h.hibernating(id).await;
         assert!(!h.routed(id).await);
+        assert!(!visits.has_stopped(), "it may still be called off");
         guest.let_go();
         assert!(asleep.await.unwrap());
+        // What has begun is in the snapshot.
+        assert!(visits.has_stopped() && !visits.over().is_cancelled());
         h.assert_settled(id).await;
         let plat = h.plat().await;
         let meta = plat.store.get_snapshot_meta(id).unwrap().unwrap();

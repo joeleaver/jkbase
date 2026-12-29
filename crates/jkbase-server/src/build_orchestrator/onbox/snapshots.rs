@@ -330,6 +330,7 @@ async fn wake_on_ws_restamp_e2e() {
         db_max_per_project: 64,
         static_edge: None,
         mail_setup: false,
+        vm_ends: Default::default(),
         mail_dav: None,
     };
     let shutdown = tokio_util::sync::CancellationToken::new();

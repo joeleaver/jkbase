@@ -14,6 +14,7 @@ use jkbase_common::config::{L4Proto, PlatformEgress};
 use jkbase_common::served_deployment::ServedDeployments;
 use jkbase_control::store::{PortAllocation, Project, ProjectState, Store, VmAllocation};
 use jkbase_orch::vm::{FcProcess, VmInstance};
+use jkbase_proxy::VmEnds;
 use jkbase_substrate::{DataDiskProvider, FenceToken, Lease};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -86,6 +87,8 @@ pub(crate) async fn settle_failed_deploy(
         return;
     }
     drop_routes(routing, id).await;
+    // Who came while it was deployed is still connecting to nobody: they may look again.
+    plat.vm_ends.over(id);
     plat.vm_states
         .insert(id.to_string(), VmLifecycle::Hibernated);
     tracing::warn!(project = %id, "no VM after a failed deploy; the next request boots it");
@@ -163,6 +166,8 @@ pub(crate) struct PlatformState {
     pub(crate) closing: bool,
     /// See [`Deploying`].
     pub(crate) deploying: Deploying,
+    /// Told of every VM that ends, for the visits the proxy has handed it.
+    pub(crate) vm_ends: VmEnds,
     pub(crate) store: Store,
     pub(crate) firecracker_bin: PathBuf,
     pub(crate) kernel_path: PathBuf,
@@ -226,6 +231,7 @@ impl PlatformState {
             closing: false,
             sleeps: Sleeps::default(),
             deploying: Deploying::default(),
+            vm_ends: VmEnds::default(),
             vm_rootfs_hashes: HashMap::new(),
             wake_failures: HashMap::new(),
             store,
