@@ -116,9 +116,7 @@ pub(super) async fn do_rollback(
         return Err(e.into());
     }
 
-    project.current_version = Some(target);
-    project.state = crate::store::ProjectState::Active;
-    state.store.update_project(project)?;
+    *project = state.store.activate_version(project, target)?;
 
     info!(project_id = %project.id, version = target, "rolled back");
 

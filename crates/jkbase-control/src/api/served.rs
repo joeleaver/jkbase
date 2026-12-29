@@ -93,11 +93,12 @@ pub(super) async fn run_deploy_callback(
     CallbackOutcome { result, committed }
 }
 
-/// The commit point: put the version's staged access map in force, then persist `project`'s new
-/// served deployment and apply it to the table, off the async executor
-/// (a synchronous redb write). If the write fails, the project's entry is dropped from the table
-/// and (best effort) the store, so neither keeps pointing at the version just torn down: no entry
-/// is always safe (the VM answers), a stale one is not.
+/// The commit point: persist `project`'s new served deployment, and with it the version's access
+/// map, then apply the entry to the table, off the async executor (a synchronous redb write). If
+/// the write fails, the project's entry is dropped from the table and (best effort) the store, so
+/// neither keeps pointing at the version just torn down: no entry is always safe (the VM answers),
+/// a stale one is not. The access map then stays the narrower of the old and the new until the next
+/// deploy (`store::access_map`); the activation can't be undone from here.
 async fn commit_served(state: &AppState, project: &Project, version: u64) {
     let (store, table, project) = (
         state.store.clone(),
@@ -106,19 +107,12 @@ async fn commit_served(state: &AppState, project: &Project, version: u64) {
     );
     let id = project.id.clone();
     let recorded = tokio::task::spawn_blocking(move || {
-        // Failed, the staged map stays in force only where the previous one agrees: too narrow
-        // until the next deploy, never too wide. The activation can't be undone from here.
-        if let Err(e) = store.commit_access(&project, version) {
-            tracing::error!(project_id = %project.id, version, error = format!("{e:#}"),
-                "committing the access map failed; files this version opens stay private \
-                 until the next deploy");
-        }
         let recorded = table.sync(&project.id, || {
             store.record_served_deployment(&project, version).map(Some)
         });
         if recorded.is_err() {
             let _ = table.sync(&project.id, || {
-                store.remove_served_deployment(&project.id).map(|_| None)
+                store.withdraw_served_deployment(&project.id).map(|_| None)
             });
         }
         recorded
@@ -128,12 +122,13 @@ async fn commit_served(state: &AppState, project: &Project, version: u64) {
     match recorded {
         Ok(()) => info!(project_id = %id, version, "served deployment committed"),
         Err(e) => tracing::error!(project_id = %id, version, error = %e,
-            "recording the served deployment failed; the project takes the VM path"),
+            "recording the served deployment failed; the project takes the VM path, and stored \
+             files this version opens stay private until the next deploy"),
     }
 }
 
-/// Remove `project_id`'s entry from the store and the table BEFORE an activation swaps `live`,
-/// returning it so a refusal can put it back. An `Err` means the stored row may still be there
+/// Withdraw `project_id`'s entry from the store and the table BEFORE an activation swaps `live`,
+/// returning it so a refusal can put it back. An `Err` means the stored entry may still be there
 /// (the table's copy is gone either way): the caller must not swap, or a restart before the
 /// commit point would rebuild an entry for the version `live` just left.
 pub(super) fn withdraw_served(
@@ -142,7 +137,7 @@ pub(super) fn withdraw_served(
 ) -> anyhow::Result<Option<ServedDeployment>> {
     let mut withdrawn = None;
     state.served_deployments.sync(project_id, || {
-        withdrawn = state.store.remove_served_deployment(project_id)?;
+        withdrawn = state.store.withdraw_served_deployment(project_id)?;
         anyhow::Ok(None)
     })?;
     Ok(withdrawn)

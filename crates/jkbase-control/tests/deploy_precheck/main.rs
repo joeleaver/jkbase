@@ -28,6 +28,8 @@ const REFUSE: &str = "REFUSE";
 const CB_REFUSE: &str = "CB_REFUSE";
 /// Marker making it refuse for a host without a free slot.
 const CB_FULL: &str = "CB_FULL";
+/// Marker making it refuse, and the slow set's writes fail from then on.
+const CB_REFUSE_SLOW_FAULT: &str = "CB_REFUSE_SLOW_FAULT";
 /// Marker making the fake deploy callback FAIL past teardown (a boot failure).
 const CB_FAIL: &str = "CB_FAIL";
 
@@ -110,10 +112,15 @@ async fn spawn(tag: &str) -> Harness {
         move |_id: String, version: u64, commit: DeployCommit| {
             let dc = dc.clone();
             let live = live.clone();
+            let store = reads.clone();
             *seen.lock().unwrap() = reads.project_access_map("app").unwrap();
             Box::pin(async move {
                 // Like `handle_deploy`, the callback reads the tree through `live`.
                 if live.join(CB_REFUSE).exists() {
+                    return Err(DeployRefused("owner host changed (test)".to_string()).into());
+                }
+                if live.join(CB_REFUSE_SLOW_FAULT).exists() {
+                    store.fail_slow_set_writes(true);
                     return Err(DeployRefused("owner host changed (test)".to_string()).into());
                 }
                 if live.join(CB_FULL).exists() {

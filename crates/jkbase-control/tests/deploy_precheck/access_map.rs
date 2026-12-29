@@ -1,6 +1,6 @@
 //! Who may read a project's stored files (`[storage.public]` and its siblings, via the
 //! `_access.json` sidecar): a deploy widens it only at its commit point, a refused deploy leaves
-//! it, a rollback only narrows it, and a commit that can't be written leaves it narrow.
+//! it, a rollback only narrows it, and a write that fails on the way leaves it narrow.
 
 use super::*;
 use jkbase_common::config::AccessClass;
@@ -99,11 +99,11 @@ async fn a_failed_commit_leaves_the_narrower_map_even_after_a_schema_push() {
         .await)
     .await;
 
-    h.store.fail_access_commits(true);
+    h.store.fail_activation_commits(true);
     ok(h.deploy(&[("index.html", "v2"), db, ("_access.json", &v2)])
         .await)
     .await;
-    h.store.fail_access_commits(false);
+    h.store.fail_activation_commits(false);
     assert_eq!(h.current_version(), Some(2));
     assert_eq!(open(&h), "b");
 
@@ -123,6 +123,64 @@ async fn a_failed_commit_leaves_the_narrower_map_even_after_a_schema_push() {
         .await)
     .await;
     assert_eq!(open(&h), "bc");
+}
+
+/// `live` is on the new tree and `current_version` could not follow, as after a crash between the
+/// two: the old, wider map must not stand over it, nor come back with a restart or a refusal.
+#[tokio::test]
+async fn a_failed_version_write_after_the_swap_leaves_the_narrower_map() {
+    let h = spawn("access-map-version-fail").await;
+    let (v1, v2) = (public(&["a/", "b/"]), public(&["b/", "c/"]));
+    ok(h.deploy(&[("index.html", "v1"), ("_access.json", &v1)])
+        .await)
+    .await;
+
+    h.store.fail_version_writes(true);
+    let r = h
+        .deploy(&[("index.html", "v2"), ("_access.json", &v2)])
+        .await;
+    h.store.fail_version_writes(false);
+    assert_eq!(r.status().as_u16(), 500);
+    assert_eq!(h.current_version(), Some(1));
+    assert!(same(&h.live_target(), &h.version_dir(2)), "live moved");
+    assert_eq!(open(&h), "b");
+
+    h.store.prune_stale_served_deployments().unwrap();
+    assert_eq!(open(&h), "b", "after a restart");
+    let r = h
+        .deploy(&[("index.html", "no"), ("_access.json", &v1), (CB_REFUSE, "")])
+        .await;
+    assert_eq!(r.status().as_u16(), 409);
+    assert_eq!(open(&h), "b", "after a refusal");
+    ok(h.deploy(&[("index.html", "v4"), ("_access.json", &v2)])
+        .await)
+    .await;
+    assert_eq!(open(&h), "bc");
+}
+
+/// A refused deploy made slow what the old map has public, and the slow set can't be put back: the
+/// old map must not come back over it.
+#[tokio::test]
+async fn an_undo_never_leaves_a_prefix_slow_and_public() {
+    let h = spawn("access-map-undo-slow").await;
+    let v1 = public(&["a/", "b/"]);
+    ok(h.deploy(&[("index.html", "v1"), ("_access.json", &v1)])
+        .await)
+    .await;
+    let r = h
+        .deploy(&[
+            ("index.html", "v2"),
+            ("_access.json", &public(&["b/"])),
+            ("_slow.json", r#"{"buckets":{"assets":["a/"]}}"#),
+            (CB_REFUSE_SLOW_FAULT, ""),
+        ])
+        .await;
+    h.store.fail_slow_set_writes(false);
+    assert_eq!(r.status().as_u16(), 409);
+    assert_eq!(h.current_version(), Some(1));
+    let slow = h.store.project_slow_set("app").unwrap();
+    assert!(slow.is_slow("assets", "a/key"));
+    assert_eq!(open(&h), "b");
 }
 
 /// A raw artifact writes its own sidecar: whatever is wrong with it refuses the deploy.

@@ -143,8 +143,9 @@ pub(super) async fn activate_deployment(
         let _ = tokio::fs::remove_dir_all(&deploy_path).await;
         return Err(e);
     }
-    // The access map goes before `live` too, so that no failure from here on can widen it
-    // (`store::access_map`). One that can't be staged refuses the deploy, nothing swapped.
+    // The access map narrows before `live` moves, so that no failure from here on leaves the old,
+    // wider one over the new tree (`store::access_map`). One that can't be staged refuses the
+    // deploy, nothing swapped.
     let staged = match &access {
         Some(map) => state.store.stage_access(project, version, map),
         None => state.store.stage_same_access(project, version),
@@ -162,9 +163,7 @@ pub(super) async fn activate_deployment(
         return Err(e.into());
     }
 
-    project.current_version = Some(version);
-    project.state = crate::store::ProjectState::Active;
-    state.store.update_project(project)?;
+    *project = state.store.activate_version(project, version)?;
 
     // Reconcile domains declared in the deploy into the registry (subdomains we
     // own go Active; custom domains start Pending until DNS-TXT verified). Never
@@ -366,8 +365,8 @@ pub(super) struct PreActivation {
     /// rollback or a schema push). Raw, so a stored row that no longer decodes neither blocks the
     /// deploy that replaces it nor stops its undo from putting it back.
     slow_set: Option<crate::store::SlowSetRow>,
-    /// The version whose access map the caller staged: dropped once `current_version` is off it.
-    /// What was in force before it needs no putting back, as staging leaves that in place.
+    /// The version whose access map the caller staged. Dropping that puts the old map back, so it
+    /// comes after everything the staged one narrowed for: `live`, `current_version`, the slow set.
     pub(super) staged_access: Option<u64>,
 }
 
@@ -421,15 +420,14 @@ impl PreActivation {
         }
     }
 
-    /// Drop the staged access map (the swap didn't happen, or was undone). A failure is harmless:
-    /// it is in force only while the project is on its version, and a rollback to that version
-    /// stages it anew.
+    /// Drop the staged access map (the swap didn't happen, or was undone). If that fails, the map
+    /// stays narrowed by it until the next deploy.
     pub(super) fn unstage_access(&mut self, state: &AppState, project: &Project) {
         if let Some(version) = self.staged_access.take()
             && let Err(e) = state.store.unstage_access(project, version)
         {
             tracing::warn!(project_id = %project.id, version, error = format!("{e:#}"),
-                "refused deploy: its staged access map stays stored, not in force");
+                "refused deploy: stored files stay as private as it asked until the next deploy");
         }
     }
 
@@ -437,8 +435,10 @@ impl PreActivation {
     /// deployment back. Returns false — leaving the store as-is, consistent with the
     /// still-swapped `live`, and the project with no served entry — when `live` can't be
     /// restored. The served entry comes back only once `current_version` is stored on its version
-    /// again, so every moment of the undo keeps it absent or matching `live`. Re-reads the project FRESH: a wake/hibernate may have written
-    /// its state since the swap, and only the swap's own `Active` is reverted.
+    /// again, so every moment of the undo keeps it absent or matching `live`. The old access map
+    /// comes back only once the old slow set has: the refused version's set may take a prefix that
+    /// map has public, and no key may be slow and public at once. Only the swap's own `Active` is
+    /// reverted: a wake/hibernate may have written the state since.
     pub(super) async fn restore(mut self, state: &AppState, project: &mut Project) -> bool {
         let proj_dir = state.deploy_dir.join(&project.id);
         let restored = match &self.live {
@@ -453,16 +453,24 @@ impl PreActivation {
                 "refused deploy: failed to restore `live` — the refused version stays live");
             return false;
         }
-        if let Ok(Some(fresh)) = state.store.get_project(&project.id) {
-            *project = fresh;
-        }
-        project.current_version = self.version;
-        if project.state == crate::store::ProjectState::Active {
-            project.state = self.state;
-        }
-        match state.store.update_project(project) {
-            Ok(()) => {
-                self.unstage_access(state, project);
+        let slow_restored = match &self.slow_set {
+            None => true,
+            Some(prev) => match state.store.restore_project_slow_set_row(&project.id, prev) {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::error!(project_id = %project.id, error = %e,
+                        "refused deploy: failed to restore the slow set; stored files stay as \
+                         private as it asked until the next deploy");
+                    false
+                }
+            },
+        };
+        match (state.store).undo_activation(project, self.version, self.state) {
+            Ok(fresh) => {
+                *project = fresh;
+                if slow_restored {
+                    self.unstage_access(state, project);
+                }
                 self.reinstate_served(state, project);
             }
             Err(e) => tracing::error!(project_id = %project.id, error = %e,
@@ -479,12 +487,6 @@ impl PreActivation {
             for rec in &prev {
                 let _ = state.store.save_schedule(rec);
             }
-        }
-        if let Some(prev) = &self.slow_set
-            && let Err(e) = state.store.restore_project_slow_set_row(&project.id, prev)
-        {
-            tracing::error!(project_id = %project.id, error = %e,
-                "refused deploy: failed to restore the slow set");
         }
         true
     }

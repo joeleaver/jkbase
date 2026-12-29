@@ -39,7 +39,7 @@ fn the_index_follows_create_and_both_deletes() {
 }
 
 #[test]
-fn update_project_refuses_to_change_the_owner() {
+fn no_write_changes_the_owner() {
     let (s, _d) = store();
     project(&s, "alpha", "t");
     let g = s.project_generation("alpha").unwrap().unwrap();
@@ -47,18 +47,14 @@ fn update_project_refuses_to_change_the_owner() {
     let mut moved = s.get_project("alpha").unwrap().unwrap();
     for to in [Some("u".to_string()), None] {
         moved.tenant_id = to;
-        let err = s.update_project(&moved).unwrap_err();
-        assert!(!is_project_write_conflict(&err), "{err}");
+        s.activate_version(&moved, 2).unwrap();
     }
     let row = s.get_project("alpha").unwrap().unwrap();
     assert_eq!(row.tenant_id.as_deref(), Some("t"));
     assert_eq!(index(&s), ["t:t\0alpha"]);
     let usage = s.backup_usage(LedgerOwner::Tenant("t"), 0).unwrap();
     assert_eq!(usage.named, Usage { bytes: 7, files: 1 });
-    // Any other field still writes.
-    let mut p = row;
-    p.current_version = Some(2);
-    s.update_project(&p).unwrap();
+    assert_eq!(row.current_version, Some(2));
 }
 
 #[test]

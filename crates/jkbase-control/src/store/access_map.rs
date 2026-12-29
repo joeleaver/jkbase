@@ -1,20 +1,27 @@
 //! Each project's access map in force: who may read its stored files
 //! (docs/static-edge-cdn-design.md Part B, "When the map changes").
 //!
-//! **Invariant: no failure widens it.** Every activation settles the map BEFORE `live` and
-//! `current_version` move, so the row says what holds on either side of that move:
+//! **Invariant: no failure widens it, and neither does a rollback.** The row says what holds on
+//! either side of every step of an activation:
 //!
-//! - [`Store::stage_access`] puts the new version's map beside the one in force. While the project
-//!   is on that version, and until [`Store::commit_access`] at the commit point, a key has a class
-//!   only where BOTH give it. So a narrowing holds as soon as the version moves and a widening only
-//!   from the commit point; a crash in between, or a commit that can't be written, leaves the
-//!   narrower of the two.
+//! - [`Store::stage_access`], before `live` moves, puts the new version's map beside the one in
+//!   force. From then on a key has a class only where BOTH give it, whichever of the two versions
+//!   the project is on. `live` and `current_version` can't move together, so narrowing any later
+//!   would leave the old, wider map over the new tree if the server died between the two.
+//! - [`Store::record_served_deployment`], at the commit point, puts the new map alone in force, in
+//!   the transaction that records the activation. Until then, whatever fails leaves the narrower.
+//! - [`Store::unstage_access`], once a refused activation is undone, gives the old map back.
 //! - A rollback stages only what the map in force already allows ([`Store::stage_rollback_access`]).
-//! - An activation that brings no map of its own (a schema push) still moves the version, so it
-//!   stages the map in force for the new one ([`Store::stage_same_access`]).
-//! - Each map names the version it is for, and **a version the row doesn't name is all private**. So
-//!   an older server, which moves versions without touching the row, can't leave a map in force over
-//!   a deploy that may have closed some of it. Its next deploy by this server says the map again.
+//! - An activation that brings no map of its own (a schema push) stages the one in force for its
+//!   version ([`Store::stage_same_access`]).
+//!
+//! **A map is bound to the activation that set it**, by the id in the project's served-deployment
+//! row (`served_deployments`), not only to its version. An older server moves versions without
+//! touching this row, and can come back to one named here after a deploy that closed files. But each
+//! of its activations replaces that id, and one it didn't finish removes it. So the map is in force
+//! only while the stored id is the one it names, **never on none**: after an older server, a
+//! project it activated is private until this server deploys it. Hence too a map can't come back
+//! with a version alone; a version the row doesn't name is private besides.
 //!
 //! The row is bound to the project's generation, so a recreated slug starts private. No row: every
 //! key is private.
@@ -27,6 +34,9 @@ use jkbase_common::config::AccessMap;
 #[serde(deny_unknown_fields)]
 struct AccessRow {
     generation: String,
+    /// The served-deployment row's id when this was written: of the activation that committed
+    /// `current`, or whatever was there at the first staging.
+    activation: String,
     /// The version `current` is for: committed at it, or in force at it when `next` was staged.
     version: Option<u64>,
     current: AccessMap,
@@ -46,35 +56,24 @@ impl AccessRow {
         serde_json::from_slice(bytes).with_context(|| format!("stored access map of {project_id}"))
     }
 
-    /// What holds for `project`, read in the transaction this row was.
-    fn in_force(self, project: &Project) -> AccessMap {
-        if project.generation.as_ref() != Some(&self.generation) {
+    /// Whether this row speaks for `project`, whose served-deployment row carries `activation`;
+    /// both read in the transaction this row was.
+    fn holds(&self, project: &Project, activation: Option<&str>) -> bool {
+        project.generation.as_ref() == Some(&self.generation)
+            && activation == Some(self.activation.as_str())
+            && (project.current_version == self.version
+                || (self.next.as_ref()).is_some_and(|n| project.current_version == Some(n.version)))
+    }
+
+    fn in_force(self, project: &Project, activation: Option<&str>) -> AccessMap {
+        if !self.holds(project, activation) {
             return AccessMap::default();
         }
         match self.next {
-            Some(n) if project.current_version == Some(n.version) => self.current.narrow(&n.map),
-            _ if project.current_version == self.version => self.current,
-            _ => AccessMap::default(),
+            Some(n) => self.current.narrow(&n.map),
+            None => self.current,
         }
     }
-}
-
-/// The stored project, if it is still the incarnation `caller` holds.
-fn same_project(txn: &WriteTxn, caller: &Project) -> Result<(Project, String)> {
-    let projects = txn.open_table(PROJECTS)?;
-    let id = caller.id.clone();
-    let stored: Project = match projects.get(id.as_str())? {
-        Some(v) => serde_json::from_slice(v.value())?,
-        None => return Err(ProjectWriteConflict::Deleted { id }.into()),
-    };
-    if stored.generation != caller.generation {
-        return Err(ProjectWriteConflict::Superseded { id }.into());
-    }
-    let generation = stored
-        .generation
-        .clone()
-        .with_context(|| format!("project {id} has no generation"))?;
-    Ok((stored, generation))
 }
 
 /// Write `row`, or none if it can't make any key readable.
@@ -95,6 +94,30 @@ fn stored_row(txn: &WriteTxn, project_id: &str) -> Result<Option<Vec<u8>>> {
     Ok(table.get(project_id)?.map(|v| v.value().to_vec()))
 }
 
+/// `project` commits `entry`, whose id replaces the one now stored: put the map staged for it in
+/// force under the new id. Anything else the row says stays under the old id, and so ends here.
+pub(super) fn commit_in(txn: &WriteTxn, project: &Project, entry: &ServedDeployment) -> Result<()> {
+    let Some(bytes) = stored_row(txn, &project.id)? else {
+        return Ok(());
+    };
+    let row = AccessRow::decode(&bytes, &project.id)?;
+    let activation = served_deployments::id_in(txn, &project.id)?;
+    if !row.holds(project, activation.as_deref()) {
+        return Ok(());
+    }
+    let Some(next) = row.next.filter(|n| n.version == entry.version) else {
+        return Ok(());
+    };
+    let row = AccessRow {
+        generation: row.generation,
+        activation: entry.deployment_id.clone(),
+        version: Some(next.version),
+        current: next.map,
+        next: None,
+    };
+    put(txn, &project.id, &row)
+}
+
 impl Store {
     /// The project's access map in force; all private when it has none or is gone. **On an error
     /// serve nothing**: a row that can't be read says nothing about who may read what.
@@ -106,13 +129,17 @@ impl Store {
             None => return Ok(AccessMap::default()),
         };
         match txn.open_table(ACCESS_MAPS)?.get(project_id)? {
-            Some(v) => Ok(AccessRow::decode(v.value(), project_id)?.in_force(&project)),
+            Some(v) => {
+                let activation = served_deployments::id_in(&txn, project_id)?;
+                let row = AccessRow::decode(v.value(), project_id)?;
+                Ok(row.in_force(&project, activation.as_deref()))
+            }
             None => Ok(AccessMap::default()),
         }
     }
 
-    /// Before a deploy moves the project to `version`: stage that version's `map`. An error must
-    /// refuse the deploy.
+    /// Before a deploy moves `live` to `version`: stage that version's `map`, which narrows the one
+    /// in force from here on. An error must refuse the deploy.
     pub fn stage_access(&self, project: &Project, version: u64, map: &AccessMap) -> Result<()> {
         self.stage(project, version, |_| map.clone())
     }
@@ -135,11 +162,14 @@ impl Store {
         next: impl FnOnce(&AccessMap) -> AccessMap,
     ) -> Result<()> {
         let txn = self.db.begin_write()?;
-        let (stored, generation) = same_project(&txn, project)?;
+        let stored = project_writes::stored_in(&txn, project)?;
+        let generation = (stored.generation.clone())
+            .with_context(|| format!("project {} has no generation", project.id))?;
+        let activation = served_deployments::id_in(&txn, &project.id)?;
         let current = match stored_row(&txn, &project.id)? {
             None => AccessMap::default(),
             Some(bytes) => match AccessRow::decode(&bytes, &project.id) {
-                Ok(row) => row.in_force(&stored),
+                Ok(row) => row.in_force(&stored, activation.as_deref()),
                 // Nothing was served under it, so private is what it was; and a deploy must be
                 // able to replace it.
                 Err(e) => {
@@ -150,8 +180,11 @@ impl Store {
             },
         };
         let map = next(&current);
+        // The first activation has no id yet, and one an older server removed is not to be reused.
+        let activation = served_deployments::ensure_id_in(&txn, &project.id)?;
         let row = AccessRow {
             generation,
+            activation,
             version: stored.current_version,
             current,
             next: Some(Staged { version, map }),
@@ -166,52 +199,21 @@ impl Store {
         self.stage(project, version, AccessMap::clone)
     }
 
-    /// The activation of `version` is past its commit point: its staged map alone is in force.
-    /// Nothing staged for it: nothing to do.
-    pub fn commit_access(&self, project: &Project, version: u64) -> Result<()> {
-        #[cfg(any(test, feature = "test-support"))]
-        if self
-            .access_commit_fault
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            anyhow::bail!("injected access-map commit failure");
-        }
-        self.end_stage(project, version, |_, staged| {
-            (Some(staged.version), staged.map)
-        })
-    }
-
-    /// The activation of `version` was refused and the project is back on its old version: drop
-    /// the map staged for it. Best effort, as the version already keeps it out of force.
+    /// The activation of `version` was refused, and `live`, the version and the slow set are back:
+    /// drop the map staged for it, which gives the old one back. Failed, the narrower of the two
+    /// stays until the next deploy.
     pub fn unstage_access(&self, project: &Project, version: u64) -> Result<()> {
-        self.end_stage(project, version, |current, _| current)
-    }
-
-    fn end_stage(
-        &self,
-        project: &Project,
-        version: u64,
-        keep: impl FnOnce((Option<u64>, AccessMap), Staged) -> (Option<u64>, AccessMap),
-    ) -> Result<()> {
         let txn = self.db.begin_write()?;
-        let (_, generation) = same_project(&txn, project)?;
+        let stored = project_writes::stored_in(&txn, project)?;
         let Some(bytes) = stored_row(&txn, &project.id)? else {
             return Ok(());
         };
-        let row = AccessRow::decode(&bytes, &project.id)?;
-        if row.generation != generation {
+        let mut row = AccessRow::decode(&bytes, &project.id)?;
+        if stored.generation.as_ref() != Some(&row.generation)
+            || row.next.take_if(|n| n.version == version).is_none()
+        {
             return Ok(());
         }
-        let Some(next) = row.next.filter(|n| n.version == version) else {
-            return Ok(());
-        };
-        let (version, current) = keep((row.version, row.current), next);
-        let row = AccessRow {
-            generation,
-            version,
-            current,
-            next: None,
-        };
         put(&txn, &project.id, &row)?;
         txn.commit()
     }
@@ -222,13 +224,6 @@ impl Store {
         let existed = txn.open_table(ACCESS_MAPS)?.remove(project_id)?.is_some();
         txn.commit()?;
         Ok(existed)
-    }
-
-    /// Test-only: while `on`, [`Self::commit_access`] fails.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn fail_access_commits(&self, on: bool) {
-        self.access_commit_fault
-            .store(on, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Test-only: the row as stored.

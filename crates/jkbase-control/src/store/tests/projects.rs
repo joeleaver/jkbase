@@ -82,16 +82,18 @@ fn update_of_the_same_incarnation_lands() {
     let (store, _p) = tmp_db();
     project(&store, "foo", "t");
     let g = store.project_generation("foo").unwrap().unwrap();
-    let mut p = store.get_project("foo").unwrap().unwrap();
-    p.current_version = Some(3);
-    p.state = ProjectState::Active;
-    store.update_project(&p).unwrap();
-    // The same copy can be written again (no hidden version bump).
-    p.state = ProjectState::Hibernated;
-    store.update_project(&p).unwrap();
+    let p = store.get_project("foo").unwrap().unwrap();
+    store.activate_version(&p, 3).unwrap();
+    // The same copy names the row again (no hidden version bump), and puts nothing of itself back.
+    let hosts = vec!["docs.example.com".to_string()];
+    store.set_project_domains(&p, hosts.clone()).unwrap();
+    store
+        .set_project_state(&p, ProjectState::Hibernated)
+        .unwrap();
     let back = store.get_project("foo").unwrap().unwrap();
     assert_eq!(back.current_version, Some(3));
     assert_eq!(back.state, ProjectState::Hibernated);
+    assert_eq!(back.domains, hosts);
     assert_eq!(back.generation.as_deref(), Some(g.as_str()), "unchanged by updates");
 }
 
@@ -99,10 +101,11 @@ fn update_of_the_same_incarnation_lands() {
 fn stale_update_after_delete_is_refused_and_does_not_resurrect() {
     let (store, _p) = tmp_db();
     project(&store, "foo", "tenant-a");
-    let mut stale = store.get_project("foo").unwrap().unwrap();
+    let stale = store.get_project("foo").unwrap().unwrap();
     store.delete_project("foo").unwrap();
-    stale.state = ProjectState::Hibernated;
-    let err = store.update_project(&stale).unwrap_err();
+    let err = store
+        .set_project_state(&stale, ProjectState::Hibernated)
+        .unwrap_err();
     assert!(is_project_write_conflict(&err));
     assert_eq!(
         err.downcast_ref::<ProjectWriteConflict>(),
@@ -115,13 +118,13 @@ fn stale_update_after_delete_is_refused_and_does_not_resurrect() {
 fn stale_update_after_delete_and_recreate_is_refused() {
     let (store, _p) = tmp_db();
     project(&store, "foo", "tenant-a");
-    let mut stale = store.get_project("foo").unwrap().unwrap();
+    let stale = store.get_project("foo").unwrap().unwrap();
     store.delete_project("foo").unwrap();
     project(&store, "foo", "tenant-b");
     let g_b = store.project_generation("foo").unwrap().unwrap();
-    // A whole-row write of A's copy would restore A's tenant onto B's slug.
-    stale.state = ProjectState::Hibernated;
-    let err = store.update_project(&stale).unwrap_err();
+    let err = store
+        .set_project_state(&stale, ProjectState::Hibernated)
+        .unwrap_err();
     assert_eq!(
         err.downcast_ref::<ProjectWriteConflict>(),
         Some(&ProjectWriteConflict::Superseded { id: "foo".into() })
@@ -137,10 +140,9 @@ fn update_with_a_missing_or_forged_generation_is_refused() {
     let (store, _p) = tmp_db();
     project(&store, "foo", "t");
     let mut p = store.get_project("foo").unwrap().unwrap();
-    p.current_version = Some(9);
     for forged in [None, Some("forged".to_string())] {
         p.generation = forged;
-        let err = store.update_project(&p).unwrap_err();
+        let err = store.activate_version(&p, 9).unwrap_err();
         assert!(is_project_write_conflict(&err));
     }
     assert_eq!(store.get_project("foo").unwrap().unwrap().current_version, None);
@@ -160,12 +162,13 @@ fn open_backfills_legacy_generations_so_copies_can_update() {
     }
     drop(store);
     let store = Store::open(&path).unwrap();
-    let mut p = store.get_project("old").unwrap().unwrap();
+    let p = store.get_project("old").unwrap().unwrap();
     let g = p.generation.clone().expect("backfilled at open");
     assert_eq!(store.project_generation("old").unwrap().as_deref(), Some(g.as_str()));
     assert_eq!(p.current_version, Some(4), "rest of the row untouched");
-    p.state = ProjectState::Hibernated;
-    store.update_project(&p).unwrap();
+    store
+        .set_project_state(&p, ProjectState::Hibernated)
+        .unwrap();
     // Re-opening doesn't re-mint.
     drop(store);
     let store = Store::open(&path).unwrap();
@@ -296,12 +299,13 @@ fn tombstoning_a_missing_project_writes_nothing() {
 fn stale_update_across_a_tombstoned_delete_is_refused() {
     let (store, path) = tmp_db();
     store.create_project(&new_project("app", "t1")).unwrap();
-    let mut stale = store.get_project("app").unwrap().unwrap();
+    let stale = store.get_project("app").unwrap().unwrap();
     let g1 = stale.generation.clone().expect("minted at create");
     store.tombstone_project("app").unwrap().unwrap();
 
-    stale.state = ProjectState::Hibernated;
-    let err = store.update_project(&stale).unwrap_err();
+    let err = store
+        .set_project_state(&stale, ProjectState::Hibernated)
+        .unwrap_err();
     assert_eq!(
         err.downcast_ref::<ProjectWriteConflict>(),
         Some(&ProjectWriteConflict::Deleted { id: "app".into() })
@@ -320,7 +324,9 @@ fn stale_update_across_a_tombstoned_delete_is_refused() {
     store.create_project(&new_project("app", "t2")).unwrap();
     let g2 = store.project_generation("app").unwrap().unwrap();
     assert_ne!(g1, g2, "a re-registered slug gets a fresh generation");
-    let err = store.update_project(&stale).unwrap_err();
+    let err = store
+        .set_project_state(&stale, ProjectState::Hibernated)
+        .unwrap_err();
     assert_eq!(
         err.downcast_ref::<ProjectWriteConflict>(),
         Some(&ProjectWriteConflict::Superseded { id: "app".into() })
