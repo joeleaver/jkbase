@@ -22,6 +22,31 @@ const HANGS_FOR: Duration = Duration::from_secs(180);
 /// Writes until told to stop, more than the host lets anybody leave unwritten.
 const WRITER: &str = "rm -f /data/stop; (while ! test -e /data/stop; do dd if=/dev/zero of=/data/f bs=1M count=64 conv=fsync; done) </dev/null >/dev/null 2>&1 &";
 
+/// The VM's loop takes little that is unwritten, as the disk below it does (`Slow::mount`): its writers
+/// would else go on in the host's memory, of which the whole image is a small part. Until it is dropped,
+/// as the loop is the next one's too.
+struct TakesLittle(PathBuf);
+
+impl TakesLittle {
+    fn of(disk: &Path) -> Self {
+        let bdi = Path::new("/sys/block").join(disk.file_name().unwrap());
+        let takes = Self(bdi.join("bdi"));
+        std::fs::write(takes.0.join("strict_limit"), "1").unwrap();
+        std::fs::write(takes.0.join("max_bytes"), (16 << 20).to_string()).unwrap();
+        takes
+    }
+}
+
+impl Drop for TakesLittle {
+    fn drop(&mut self) {
+        for (what, usual) in [("strict_limit", "0"), ("max_ratio", "100")] {
+            if let Err(e) = std::fs::write(self.0.join(what), usual) {
+                eprintln!("{what} of {}: {e}", self.0.display());
+            }
+        }
+    }
+}
+
 /// Decides whether the steps that a verdict may lead to can be built on it, or the rules need another
 /// signal first: a host's disk that stops gives "host", a slow one never "guest", a guest that hangs on a
 /// host with nothing to do "guest"; the check's own write stays within what is allowed for it. And that
@@ -64,7 +89,7 @@ async fn a_real_disk_that_hangs_is_told_from_a_slow_one() {
     let vm = boot(
         dir.path(),
         ID,
-        disk.path,
+        disk.path.clone(),
         Some(PathBuf::from(RUNTIME_CGROUP_PARENT)),
     )
     .await;
@@ -78,7 +103,14 @@ async fn a_real_disk_that_hangs_is_told_from_a_slow_one() {
 
     let slow = Arc::new(StdMutex::new(slow));
     // Its own task, so that the VM is stopped whatever fails.
-    let looked = tokio::spawn(look(platform.clone(), slow.clone(), dir.path().into(), on)).await;
+    let looked = look(
+        platform.clone(),
+        slow.clone(),
+        dir.path().into(),
+        on,
+        disk.path,
+    );
+    let looked = tokio::spawn(looked).await;
     {
         let slow = slow.lock().unwrap_or_else(|e| e.into_inner());
         slow.goes_on();
@@ -119,6 +151,7 @@ async fn look(
     slow: Arc<StdMutex<Slow>>,
     sound: PathBuf,
     on: PathBuf,
+    disk: PathBuf,
 ) {
     up().await;
     // Its own writes go to a disk that is well, so that only the VM's own signals tell.
@@ -153,6 +186,7 @@ async fn look(
     is_well_again(vms, "the thaw").await;
 
     // Slow, under a steady writer.
+    let _little = TakesLittle::of(&disk);
     app_does(WRITER).await;
     for ms in [50, 500, 3000] {
         slow.lock().unwrap().delay(ms);
