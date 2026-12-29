@@ -41,6 +41,14 @@ only copy**, on one disk ("If an owner can't be reached" below).
 - A `jkbase-server` **at least as new as** the server that sent the copies. The records of newer copies say whose
   they are, and an older build refuses such a record as one it can't read. The copy is fine: use a newer build.
   This goes for `restore-disk`, `restore-db` and `restore-files`.
+- **For the control store itself, at least as new as the newest server that ever ran on it,** which may be newer than the one that made
+  the copy: after going back, the older server copies tables it doesn't know and marks the copy. `restore-control` refuses
+  a copy with a table it doesn't know, or knows as another kind, names the table and writes nothing: what is in it may be about the
+  lost machine, and leaving it out would lose it. No option overrides that. The copy is fine: use a newer build. (A build from before copies
+  were marked says "use the version that made it" instead; that one may be too old as well.) With a build that knows
+  them all, it says how many tables the copy's maker didn't know.
+- **Such copies may not have been checked,** and only the last good one is kept longer than 30 days ([keeper.md](keeper.md),
+  "After going back to an older server").
 - What the server needs to run projects, which no copy has and any new server gets: `base-rootfs.ext4`, `baselayers/` and
   `toolchains/` in the data directory, and the kernel and Firecracker in `--fc-dir`.
 - The data directory on one filesystem, `objectstore/` in it included: things are put in place by renames.
