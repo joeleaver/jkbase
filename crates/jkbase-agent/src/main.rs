@@ -5,6 +5,7 @@ mod console;
 mod db_engine;
 mod db_reach;
 mod db_restore;
+mod disk_check;
 use db_reach::{DB_LEG_MAX_CONNS, RHYPEDB_HTTP_PORT, RHYPEDB_TCP_PORT, db_leg_loopback_proxy};
 mod container_supervisor;
 mod dmverity;
@@ -50,6 +51,8 @@ struct AgentState {
     log_sink: Arc<LogSink>,
     /// This deployment's routes and static sites; `jkbase_routing` decides with them.
     tables: jkbase_routing::Tables,
+    /// Whether this VM's data disk still takes a write, for a host that asks.
+    disk: disk_check::DiskCheck,
     /// Host→agent managed-DB reach-plane splice secret ([R3]), read from the host-authored
     /// `_db_reach.json`. `Some` only for a project with a managed DB; the `/_jkbase/db`
     /// handler verifies it before splicing (a `None`/mismatch fails closed).
@@ -110,6 +113,7 @@ async fn main() -> Result<()> {
     let servers_dir = serve_dir.join("_servers");
 
     let mut mounted = MountedLayers::default();
+    let mut data_disk = None;
     if is_pid1() {
         mount_content_drive(serve_dir.to_str().unwrap_or("/srv/www"));
         // The metadata image carries _layers.json describing this boot's device
@@ -120,7 +124,7 @@ async fn main() -> Result<()> {
                 // (the fixed /dev/vdc slot is now a layer, not a data disk), then
                 // compose the erofs layer stack.
                 if let Some(dev) = rl.data_device.as_deref() {
-                    mount_data_disk(Some(dev));
+                    data_disk = mount_data_disk(Some(dev));
                 }
                 // Fail-closed on a newer-than-known contract: an image whose schema
                 // exceeds what this agent understands may carry integrity semantics
@@ -140,7 +144,7 @@ async fn main() -> Result<()> {
             }
             None => {
                 // Legacy flat content image: data disk at the fixed /dev/vdc slot.
-                mount_data_disk(None);
+                data_disk = mount_data_disk(None);
             }
         }
     }
@@ -380,6 +384,7 @@ async fn main() -> Result<()> {
         containers,
         log_sink,
         tables,
+        disk: disk_check::DiskCheck::new(data_disk),
         db_splice_secret,
         db_admin_token,
     });
