@@ -6,7 +6,8 @@
 //!       timeout -k 5 300 <test-bin> --ignored --nocapture --test-threads 1 disk_moves
 //!
 //! Most use a stand-in for Firecracker ([`Guest`]), which knows at each pause what every block must
-//! hold; `real_vm` needs the two variables and KVM.
+//! hold; `real_vm` needs the two variables and KVM. A guest whose writes stop fails its test and leaves
+//! `/var/tmp/<prefix>silent-…`: its console, and what it and the machine were at. The panic names it.
 
 mod guest;
 mod ops;

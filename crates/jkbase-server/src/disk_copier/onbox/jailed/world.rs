@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::data_disk::DisksByRole;
-use crate::disk_moves::onbox::real_vm::make;
+use crate::disk_moves::onbox::real_vm::{make, silence::jailed_firecracker_in};
 use crate::disk_recovery::loop_of;
 use crate::tap::slot_identity;
 use crate::vm_launch::{Launcher, mail_uid};
@@ -17,17 +17,12 @@ const PARENT: &str = "/sys/fs/cgroup/jkbase-mail";
 
 pub(super) type Platform = Arc<Mutex<PlatformState>>;
 
-fn firecracker() -> PathBuf {
-    let release = std::env::var("JKB_FC_RELEASE").unwrap();
-    PathBuf::from(release).join("firecracker-v1.15.1-x86_64")
-}
-
 /// A server over `dir`, whose mail disks are under `mail/`, that has settled what is there.
 pub(super) async fn server(dir: &Path) -> Platform {
     let store = Store::open(&dir.join("control.redb")).unwrap();
     let mut plat = PlatformState::for_test(dir, store);
     plat.data_disk = Arc::new(DisksByRole::named(dir, prefix()).unwrap());
-    plat.firecracker_bin = firecracker();
+    plat.firecracker_bin = jailed_firecracker_in(dir);
     let platform = Arc::new(Mutex::new(plat));
     settle(&platform).await;
     platform
@@ -283,7 +278,7 @@ impl Jailed {
             let guard = fence_data_disk(&disks, &lease, &host, &id, (LEN / MB) as u64);
             let guard = guard.await.unwrap();
             let config = VmConfig {
-                firecracker_bin: firecracker(),
+                firecracker_bin: jailed_firecracker_in(&self.dir),
                 kernel_path: self.dir.join("vmlinux"),
                 rootfs_path: self.dir.join("rootfs.ext4"),
                 metadata_image_path: None,

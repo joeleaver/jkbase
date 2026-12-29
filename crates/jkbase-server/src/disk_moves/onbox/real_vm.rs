@@ -1,7 +1,10 @@
 //! The same with a real Firecracker, whose guest is a static busybox: no network, no layers.
 
+pub(crate) mod silence;
+
 use super::*;
 use jkbase_orch::vm::{VmConfig, VmInstance};
+use silence::Silent;
 
 /// Files the guest writes in turn.
 const FILES: usize = 40;
@@ -79,12 +82,33 @@ pub(crate) fn confirmed(log: &Path) -> usize {
 }
 
 pub(crate) fn wait_for(log: &Path, n: usize) {
-    let until = Instant::now() + Duration::from_secs(60);
-    while confirmed(log) < n {
-        let tail = || String::from_utf8_lossy(&std::fs::read(log).unwrap()).into_owned();
-        assert!(Instant::now() < until, "the guest is silent:\n{}", tail());
-        std::thread::sleep(Duration::from_millis(5));
+    if let Err(s) = heard_within(log, n, Duration::from_secs(60)) {
+        let (said, dir) = (&s.said, s.dir.display());
+        panic!("the guest is silent: {said}. What was seen of it is in {dir}");
     }
+}
+
+/// Until `n` is confirmed, or what is kept of the guest otherwise.
+pub(crate) fn heard_within(log: &Path, n: usize, time: Duration) -> Result<(), Silent> {
+    let until = Instant::now() + time;
+    let mut last = (confirmed(log), Instant::now());
+    while last.0 < n {
+        if Instant::now() >= until {
+            let mut s = Silent::kept(log, last.0);
+            let quiet = last.1.elapsed();
+            s.said = format!(
+                "{} of {n} confirmed, the last {quiet:.1?} ago; {}",
+                last.0, s.said
+            );
+            return Err(s);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        let now = confirmed(log);
+        if now > last.0 {
+            last = (now, Instant::now());
+        }
+    }
+    Ok(())
 }
 
 /// `img`, as after a power cut, is a sound filesystem with everything confirmed by `n`. It is this
@@ -177,7 +201,7 @@ pub(crate) fn boot(tag: &str) -> Option<Real> {
 pub(crate) async fn start(s: &Scratch, on: &Path, run: &str) -> VmInstance {
     let var = |k: &str| PathBuf::from(std::env::var(k).unwrap());
     let config = VmConfig {
-        firecracker_bin: var("JKB_FC_RELEASE").join("firecracker-v1.15.1-x86_64"),
+        firecracker_bin: silence::firecracker_in(&s.dir),
         kernel_path: var("JKB_DATA").join("vmlinux.bin"),
         rootfs_path: s.dir.join("rootfs.ext4"),
         metadata_image_path: None,
