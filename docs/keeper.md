@@ -282,11 +282,18 @@ The control store then has tables the older server doesn't know. It copies them 
 - **A check VM as old as that server can't judge such copies.** The report says every day that the newest one tried "couldn't be
   checked: it has a table …", and none of them counts as good. The last good copy stays however long that lasts. **The newer ones don't: with a good copy there, they
   go at their time, 30 days after their upload (2 days in the hourly bucket).** So after a long time on the older server the only copy
-  sure to stay is the one from before the table.
+  sure to stay is the last one found good. If that one was checked while the newer server ran, it has the table too, and only
+  a server that knows it restores it.
 
 So **leave the newer keeper and check VM in place when going back:** they know the tables, and check the copies as always.
 `tools/deploy-server.sh` installs those of the commit it deploys, also an older one: afterwards run `tools/install-keeper-check.sh` from a
-checkout of the newer one. If the older server then refuses the newer keeper's reports, it says so, and the older keeper must do.
+checkout of the newer one.
+
+- **Will the older server take the newer keeper's reports?** Surely if `git diff <older> <newer> -- crates/jkbase-backup/src/report.rs` is
+  empty. If it refuses them, it says so, no copy is lost or called good by that, and the older keeper must do.
+- **Between the two installs the older keeper may start a run that was due.** The second install then changes nothing and exits 75:
+  repeat it once that run is over. If the older keeper couldn't read the newer one's notes, it has set them aside as
+  `notes.damaged` and checks every copy again, deleting nothing meanwhile. That looks alarming, but is safe.
 
 **Disk:** while a copy is checked, `/var/lib/jkbase-keeper/work` holds the copy and the VM's scratch disk: three times the copy and
 512 MiB for a database, its full size (holes included) and 16 MiB for an app's disk, one and a quarter of a mail VM's and 1 GiB, and one and a quarter of it and 256 MiB for the others. Without that much above `keep_free_gib` the copy isn't checked.
