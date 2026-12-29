@@ -173,7 +173,7 @@ async fn look(
     assert!((1..=OWN_WRITES).contains(&cost), "{cost}");
 
     // The guest hangs, the host has nothing to do.
-    app_does("fsfreeze -f /data").await;
+    app_does("fsfreeze --freeze /data").await;
     let o = asked(vms, "frozen").await;
     assert_eq!(o.verdict, Verdict::Guest);
     assert!(o.is_quiet);
@@ -182,7 +182,7 @@ async fn look(
     let mut reports = std::fs::read_dir(on.join("diagnostics").join(ID)).unwrap();
     let report = std::fs::read_to_string(reports.next().unwrap().unwrap().path()).unwrap();
     println!("{}", &report[..report.len().min(4000)]);
-    app_does("fsfreeze -u /data").await;
+    app_does("fsfreeze --unfreeze /data").await;
     is_well_again(vms, "the thaw").await;
 
     // Slow, under a steady writer.
