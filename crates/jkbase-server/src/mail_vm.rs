@@ -23,6 +23,7 @@ pub(crate) mod reconcile;
 pub(crate) mod restore_mark;
 pub(crate) mod restored;
 mod room;
+pub(crate) mod source;
 mod stop;
 mod upgrade;
 mod versions;

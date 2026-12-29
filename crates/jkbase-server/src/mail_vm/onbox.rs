@@ -119,7 +119,12 @@ async fn server() {
         &data,
         Platform {
             domain: "onbox.example".into(),
-            source_url: std::env::var("JKB_ONBOX_SOURCE").ok(),
+            source: super::source::SourceOffer {
+                published: None,
+                unpublished: std::env::var("JKB_ONBOX_SOURCE")
+                    .ok()
+                    .map(|address| format!("shop={address}")),
+            },
         },
     );
     crate::tap::ensure_runtime_source_guard_chain()

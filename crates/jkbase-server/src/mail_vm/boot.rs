@@ -5,15 +5,15 @@
 
 use super::{
     HEALTH_NAME, holds_queue, keeper::Keeper, mail_server_up, may_run, places, room::Reserved,
-    stop, watch,
+    source::SourceOffer, stop, watch,
 };
 use crate::agent_client::agent_health;
-use crate::layer_plan;
+use crate::layer_plan::{self, LayerPlan};
 use crate::platform::PlatformState;
 use crate::vm_identity::{VmRole, vm_id};
 use crate::vm_lock::VmGuard;
 use crate::vm_ops::wake_locked;
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Result, anyhow, bail, ensure};
 use jkbase_common::mailbox::MailboxFacts;
 use jkbase_common::vm_paths;
 use jkbase_control::store::{MailboxPlane, Store};
@@ -29,21 +29,37 @@ const SERVER_POLL: Duration = Duration::from_secs(1);
 #[derive(Clone)]
 pub(crate) struct Platform {
     pub(crate) domain: String,
-    pub(crate) source_url: Option<String>,
+    pub(crate) source: SourceOffer,
 }
 
 impl Platform {
-    pub(super) fn facts(&self, store: &Store, plane: &MailboxPlane) -> Result<MailboxFacts> {
-        let source_url = self
-            .source_url
-            .clone()
-            .context("the server has no --mail-source-url")?;
+    /// For its VM with the layers of `plan`. `kept`: what its image says, if it has those layers.
+    pub(super) fn facts(
+        &self,
+        store: &Store,
+        plane: &MailboxPlane,
+        plan: &LayerPlan,
+        kept: Option<&MailboxFacts>,
+    ) -> Result<MailboxFacts> {
         let secret = store.mail_management_secret(&plane.project_id, &plane.mbx_id)?;
+        self.facts_with(secret.expose(), plane, plan, kept)
+    }
+
+    fn facts_with(
+        &self,
+        admin_secret: &str,
+        plane: &MailboxPlane,
+        plan: &LayerPlan,
+        kept: Option<&MailboxFacts>,
+    ) -> Result<MailboxFacts> {
+        let source_url =
+            self.source
+                .address_or(plan, &plane.project_id, kept.map(|f| f.source_url.as_str()))?;
         Ok(MailboxFacts {
             // The name its clients connect to.
             hostname: format!("{}.mail.{}", plane.mbx_id, self.domain),
             source_url,
-            admin_secret: secret.expose().to_string(),
+            admin_secret: admin_secret.to_string(),
             // Stays when the restore is through, or the VM would start once more for it.
             restored_at: plane.restore.as_ref().map(|r| r.restored_at),
             hold_queue: plane.in_restore(),
@@ -145,7 +161,8 @@ async fn prepare(
         let steps = plat.mail_steps.of(&plane.project_id);
         (plat.store.clone(), plat.data_dir.clone(), steps)
     };
-    let facts = k.about.facts(&store, plane)?;
+    // While its plane is there: one deleted from here on is for the end of the boot to find.
+    let secret = store.mail_management_secret(&plane.project_id, &plane.mbx_id)?;
     let recorded = store.record_mail_vm(plane)?;
     places::claim(&data_dir, &recorded.plane, recorded.first)?;
     places::check_for(&data_dir, &recorded.plane, steps)?;
@@ -158,13 +175,20 @@ async fn prepare(
         }
     };
     let image = vm_paths::metadata_image(&data_dir, vm.id());
-    let layers = data_dir.join("baselayers");
+    let (source, layers, has) = (
+        k.about.source.clone(),
+        data_dir.join("baselayers"),
+        image.clone(),
+    );
+    let (project, restored) = (plane.project_id.clone(), plane.in_restore());
+    let read = move || {
+        let (plan, kept) = source.layers(&layers, &has, &project, restored)?;
+        anyhow::Ok((vm, plan, kept))
+    };
+    let (vm, plan, kept) = tokio::task::spawn_blocking(read).await??;
+    let facts = (k.about).facts_with(secret.expose(), plane, &plan, kept.as_ref())?;
     let vm = tokio::task::spawn_blocking(move || {
-        let write = match facts.hold_queue {
-            true => layer_plan::write_newest_mail_image,
-            false => layer_plan::write_mail_image,
-        };
-        write(&layers, &facts, &image).map(|()| vm)
+        layer_plan::write_mail_image(&plan, &facts, &image).map(|()| vm)
     })
     .await??;
     k.platform.lock().await.allocate_vm(vm.id())?;
@@ -195,8 +219,13 @@ mod tests {
         let layers = r.dir.path().join("baselayers");
         let image = vm_paths::metadata_image(r.dir.path(), "shop.mail");
         layer_store(&layers, b"base", Some(b"one"), true);
-        let facts = r.keeper.about.facts(&r.store, &r.plane()).unwrap();
-        layer_plan::write_mail_image(&layers, &facts, &image).unwrap();
+        let plan = layer_plan::mail_plan(&layers, &image, false).unwrap();
+        let facts = r
+            .keeper
+            .about
+            .facts(&r.store, &r.plane(), &plan, None)
+            .unwrap();
+        layer_plan::write_mail_image(&plan, &facts, &image).unwrap();
         layer_store(&layers, b"base", Some(b"two"), true);
         assert!(newer_mail_layers(&layers, &image).unwrap().is_some());
         let prepared = async || {
@@ -207,6 +236,20 @@ mod tests {
             facts.hold_queue
         };
         let steps = r.permit().await.unwrap();
+        // One this project may not run: it boots with those it has.
+        let newest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(layers.join("platform.json")).unwrap()).unwrap();
+        let newest = newest["runtimes"]["stalwart"]["file"].as_str().unwrap();
+        let record = layers.join(newest).with_extension("source.json");
+        let published = r#"{"version": "1.3.1", "commit": "", "published": true}"#;
+        std::fs::write(&record, published).unwrap();
+        let vm = stop::lock(&r.keeper.platform, "shop").await.unwrap();
+        drop(prepare(&r.keeper, &r.plane(), vm).await.unwrap());
+        assert!(newer_mail_layers(&layers, &image).unwrap().is_some());
+        let held = layer_plan::mail_facts_of(&image).unwrap().unwrap();
+        assert!(held.hold_queue && held.source_url == facts.source_url);
+        std::fs::remove_file(&record).unwrap();
+
         assert!(prepared().await);
         crate::mail_vm::restored::finish(&r.keeper, &r.plane(), steps)
             .await

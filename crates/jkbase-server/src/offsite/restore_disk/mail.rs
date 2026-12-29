@@ -499,6 +499,9 @@ impl Placer<'_> {
         let vm = vm_id(pid, VmRole::Mail);
         let replace = replace && here == Here::Disk;
         self.ensure_can_be_freed(&vm, &p.live, replace)?;
+        if replace {
+            self.ensure_could_boot(&plane, &p)?;
+        }
         owner::claim(&p.own, pid, generation)?;
         p.tidy()?;
         let root = self.directories()?;
@@ -570,6 +573,25 @@ impl Placer<'_> {
             bytes: image.len(),
             already: None,
         })
+    }
+
+    /// The disk that is here serves, so it gives way to none whose mail server couldn't start. A lost one is
+    /// put back all the same: its layers may come later.
+    fn ensure_could_boot(&self, plane: &MailboxPlane, p: &MailPlaces) -> Result<()> {
+        let (half, _, fit) = self.before(plane, &p.live, Here::Disk)?;
+        let old = vm_paths::kept(&p.image);
+        // As [`MailPlaces::end_upgrade`] leaves it.
+        let image = match half && !fit && old.try_exists()? {
+            true => &old,
+            false => &p.image,
+        };
+        let layers = self.data.join("baselayers");
+        let may = self.source.may_restore(&layers, image, &plane.project_id);
+        may.context(
+            "its mail server couldn't start on the copy, so the disk that is here stays. Ship a mail layer \
+             it may run, or give this command the server's JKBASE_MAIL_SOURCE_TEMPLATE and \
+             JKBASE_MAIL_UNPUBLISHED_SOURCE",
+        )
     }
 
     /// Whether the disk that is here is half upgraded, which file it is, and whether it is fit to serve on.
