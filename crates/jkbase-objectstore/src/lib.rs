@@ -15,6 +15,7 @@
 //! a sidecar. A name never contains `/` or starts with `.`, so traversal (`..`,
 //! absolute paths) is structurally impossible.
 
+pub mod aws_chunked;
 pub mod cors;
 mod http;
 /// SigV4 lives in the `jkbase-sigv4` leaf crate (re-exported via `jkbase-common`) so the
@@ -31,7 +32,7 @@ mod legacy;
 pub mod segments;
 mod store;
 pub use cors::{CorsConfig, cors_config_to_xml, parse_cors_config_xml};
-pub use http::{SlowAllowance, conditional_header, router, unsupported_write_header};
+pub use http::{SlowAllowance, conditional_header, is_framed, router, unsupported_write_header};
 pub use index::{
     BackupCopyReader, CheckedCopy, CopyFault, PartListRow, PartsByFile, ReleaseCandidate, SegRef,
     check_backup_copy, judge_backup_copy,
