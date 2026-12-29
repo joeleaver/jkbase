@@ -2,7 +2,6 @@
 //! `m.{domain}` (M1, docs/managed-mail-design.md §4(c), D7), the provider provisioner (M2, §4(e)),
 //! the send-ledger GC, and the mail edge's policy socket (§3, D4).
 
-use super::supervise::spawn_supervised;
 use crate::cli::Args;
 use crate::mail_dns_cloudflare::CloudflareDns;
 use crate::mail_ses::SesProvisioner;
@@ -16,6 +15,7 @@ use jkbase_control::mail::mailbox_notices::mailbox_age_loop;
 use jkbase_control::mail::edge_marketing::digest_loop;
 use jkbase_control::mail::provision::{LocalProvider, MailProvider, provision_loop};
 use jkbase_control::mail::reconcile::{MailSettings, reconcile_loop};
+use jkbase_supervise::spawn_supervised;
 use std::sync::Arc;
 use tokio::net::UnixListener;
 

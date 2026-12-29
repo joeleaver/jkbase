@@ -3,7 +3,7 @@
 
 use super::tests::{PROJECT, Rig, TENANT, rig};
 use super::*;
-use crate::offsite::files_ledger::tests::three_segments;
+use crate::offsite::files_ledger_tests::three_segments;
 use crate::offsite::send_version::{MAX_RETRIES, RETRY_SECS, unread};
 use jkbase_control::api::{FilesBackup, ObjectStoreHooks};
 use jkbase_control::store::DEFAULT_QUOTA;
