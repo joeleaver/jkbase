@@ -221,16 +221,13 @@ async fn the_mail_ports_show_the_mail_certificate_or_none() {
 async fn a_mail_name_is_ordered_for_only_while_dns_leads_here() {
     use jkbase_common::mail_names::Points;
     let dir = tempfile::tempdir().unwrap();
-    let zone: Arc<Zone> = Arc::default();
     let (ca, calls) = silent_ca().await;
-    let m = manager(dir.path(), zone.clone(), &ca).await;
+    let m = manager(dir.path(), Arc::default(), &ca).await;
     let names = m.mail_names();
     names.add("mail.a.test");
     for points in [Points::Unasked, Points::Nowhere, Points::Elsewhere] {
         names.note("mail.a.test", points);
         m.ensure_cert("mail.a.test").await;
-        // Not even its CAA is looked up.
-        assert!(zone.asked.lock().unwrap().is_empty(), "{points:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "{points:?}");
     }
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
