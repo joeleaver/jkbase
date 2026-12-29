@@ -8,7 +8,8 @@
 //! Most use a stand-in for Firecracker ([`Guest`]), which knows at each pause what every block must
 //! hold; `real_vm` needs the two variables and KVM. A guest whose writes stop fails its test and leaves
 //! `/var/tmp/<prefix>silent-…`: its console, and what it and the machine were at. The panic names it.
-//! That takes up to 210 s, which the timeout has room for.
+//! That takes up to 210 s, which the timeout has room for. A jailed VM's disk that isn't right at the end
+//! leaves `/var/tmp/<prefix>end-…`: up to three sparse copies of 256 MiB, and what was found in each.
 
 mod guest;
 mod ops;

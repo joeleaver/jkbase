@@ -140,7 +140,15 @@ fn what_a_silent_guest_leaves() {
     std::fs::remove_dir_all(&s.dir).unwrap();
 
     d.drop_frozen().unwrap();
-    while trip.back(&d, &|_| {}).on != On::New {}
+    loop {
+        let before = confirmed(&j.log);
+        let on = trip.back(&d, &|_| {}).on;
+        let after = confirmed(&j.log);
+        eprintln!("[jailed] back, on {on:?}: {before} confirmed right before, {after} right after");
+        if on == On::New {
+            break;
+        }
+    }
     drop(d);
     trip.sweep_clear();
     wait_for(&j.log, confirmed(&j.log) + 3);
