@@ -42,4 +42,5 @@ mod create_only;
 mod listing;
 mod multipart;
 mod objects;
+mod params;
 mod storage_class;

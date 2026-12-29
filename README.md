@@ -676,7 +676,7 @@ jkbase access-key rm JKBA...            # revoke
 - **Buckets** — create, delete (empty), head, list. Names are 3–63 chars, lowercase `[a-z0-9-]`.
 - **Objects** — `PUT` / `GET` / `HEAD` / `DELETE`, with MD5 ETags, content-type, last-modified, and
   cache-control.
-- **Multipart uploads** — initiate / upload part / complete / abort / list, for large objects.
+- **Multipart uploads** — initiate / upload part / complete / abort / list uploads (not their parts), for large objects.
 - **Create-only writes** — `If-None-Match: *` on a `PUT` or on completing a multipart upload stores the
   object only if nothing has its name, and answers `412 PreconditionFailed` if something does. Of several
   writers at once, one succeeds. Any other condition on a write (`If-Match`, an ETag in `If-None-Match`,
@@ -689,6 +689,9 @@ jkbase access-key rm JKBA...            # revoke
   comes once the copy is stored, so **success always means the copy is there**; copy large objects in parts, as
   SDKs do, if your client doesn't wait long. A project runs 4 copies at a time; more wait up to 20 seconds, then get
   `503 SlowDown`. A copy can't be made with a presigned URL.
+- **Not supported: tags, ACLs, versions and other S3 sub-resources.** `?tagging`, `?acl`, `?versionId=` and
+  the like get `501 NotImplemented`; only reading an object's tags answers, with none. A write or a delete is refused for any query parameter we don't know,
+  also one of your own in a presigned URL.
 - **Presigned URLs** — time-limited GET/PUT links, no SDK on the client.
 - **Listing** — `ListObjects` v1 + v2 with prefix, **delimiter** (folder-style common-prefix
   folding), and pagination (continuation tokens / markers); `max_keys` clamps to 1000.

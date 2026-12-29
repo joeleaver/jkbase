@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use jkbase_control::store::DEFAULT_QUOTA;
-use jkbase_objectstore::{is_copy, sigv4, unsupported_write_header};
+use jkbase_objectstore::{is_copy, sigv4, unsupported_param, unsupported_write_header};
 use tower::ServiceExt; // oneshot
 use tracing::warn;
 
@@ -91,6 +91,17 @@ impl ObjectStoreService {
         // Before anything is reserved or changed: a condition nobody checks is a write the client
         // asked not to make.
         let has_key = path_has_key(&path);
+        // A parameter nobody acts on would make the request another one: `DELETE ?tagging` would
+        // delete the object. A bucket's `?cors` is answered here (2b), not by the engine.
+        let mut params = query.clone();
+        params.retain(|(k, _)| has_key || k != "cors");
+        if let Some(name) = unsupported_param(req.method(), &path, &params) {
+            return s3_error(
+                StatusCode::NOT_IMPLEMENTED,
+                "NotImplemented",
+                &format!("?{name} is not supported on this request"),
+            );
+        }
         if let Some(name) = unsupported_write_header(req.method(), has_key, &query, req.headers()) {
             return s3_error(
                 StatusCode::NOT_IMPLEMENTED,

@@ -33,7 +33,7 @@ mod store;
 pub use cors::{CorsConfig, cors_config_to_xml, parse_cors_config_xml};
 pub use http::{
     CopyRequest, SlowAllowance, conditional_header, is_copy, router, signed_only_header,
-    unsupported_write_header,
+    unsupported_param, unsupported_write_header,
 };
 pub use index::{
     BackupCopyReader, CheckedCopy, CopyFault, PartListRow, PartsByFile, ReleaseCandidate, SegRef,

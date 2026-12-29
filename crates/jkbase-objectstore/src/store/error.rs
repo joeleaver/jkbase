@@ -47,8 +47,8 @@ pub enum ObjectError {
         "completing this upload would add {size} bytes to the slow tier; {allowed} were reserved"
     )]
     SlowAllowanceExceeded { size: u64, allowed: u64 },
-    /// A header that asks for what jkbase doesn't do, where ignoring it would do harm.
-    #[error("the header {0} is not supported on this request")]
+    /// A header or a query parameter that asks for what jkbase doesn't do, where ignoring it would do harm.
+    #[error("{0} is not supported on this request")]
     NotImplemented(String),
     /// A condition on a copy's source, by its header, that doesn't hold.
     #[error("the condition {0} did not hold")]

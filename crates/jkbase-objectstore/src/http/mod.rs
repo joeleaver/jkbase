@@ -7,12 +7,14 @@
 //!
 //! Split by responsibility: this module routes and serves objects (PUT/GET/HEAD/DELETE,
 //! multipart initiate/complete); `conditions` refuses the conditional writes it doesn't
-//! support; `copy` is CopyObject and UploadPartCopy; `listing` serves buckets
-//! and listings; `util` holds the header, range, date and XML helpers and the S3 error mapping.
+//! support, `params` the query parameters; `copy` is CopyObject and UploadPartCopy; `listing`
+//! serves buckets and listings; `util` holds the header, range, date and XML helpers and the S3
+//! error mapping.
 
 mod conditions;
 mod copy;
 mod listing;
+mod params;
 #[cfg(test)]
 mod tests;
 mod util;
@@ -37,6 +39,8 @@ use conditions::*;
 pub use conditions::{conditional_header, is_copy, signed_only_header, unsupported_write_header};
 pub use copy::CopyRequest;
 use listing::*;
+use params::refuse_unsupported_params;
+pub use params::unsupported_param;
 use tokio_util::io::StreamReader;
 use util::*;
 
@@ -60,6 +64,7 @@ pub fn router(store: Arc<ObjectStore>) -> Router {
                 .delete(delete_dispatch),
         )
         .layer(middleware::from_fn(refuse_unsupported_writes))
+        .layer(middleware::from_fn(refuse_unsupported_params))
         .layer(middleware::from_fn(refuse_repeated_dispatch_params))
         .with_state(store)
 }
