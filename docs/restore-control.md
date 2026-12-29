@@ -330,11 +330,18 @@ jkbase-server restore-disk --backup-config <file> --project <id> --record <name>
 **One app's disk, on a server that works** (say the app destroyed its data). Nobody's app can be reached while the server is stopped, but
 only this project's VM is ended for it. The machine isn't restarted:
 
-1. Stop the server, with the sockets that would start it:
+1. Stop the server, and keep it from starting by taking its unit away:
 
    ```bash
    sudo systemctl stop 'jkbase-proxy-*.socket' 'jkbase-mailbox-*.socket' jkbase.service
+   sudo mv /etc/systemd/system/jkbase.service /etc/systemd/system/jkbase.service.off
+   sudo systemctl daemon-reload
+   systemctl is-active jkbase.service                          # must not say "active": else stop it again
    ```
+
+   Stopping alone isn't enough: the mail edge runs on, and its unit starts the server whenever it starts anew itself, as would the mailbox
+   ports' sockets at a reboot. `disable` doesn't help against that, and `systemctl mask` refuses a unit whose file is in
+   `/etc/systemd/system`, where `tools/provision.sh` puts it. Until step 4 those sockets fail to start, which is as it should be.
 2. List the copies, choose, and replace. It asks for the project's id (`--yes` skips that). A database that shares the disk goes back
    with it.
 
@@ -354,7 +361,13 @@ only this project's VM is ended for it. The machine isn't restarted:
 
    Each line is a disk, of any project, whose file was deleted or replaced. What is on it is nowhere else, and **a start or a restart destroys
    it.** Unless you know that nobody needs it, save it first, as below. Go on once that is done for every line.
-4. Start the server: `sudo systemctl start jkbase`. That starts its sockets too, the mailbox ports' as well.
+4. Put the unit back, and start the server. That starts its sockets too, the mailbox ports' as well:
+
+   ```bash
+   sudo mv /etc/systemd/system/jkbase.service.off /etc/systemd/system/jkbase.service
+   sudo systemctl daemon-reload
+   sudo systemctl start jkbase
+   ```
 
 **If it says "the disk's VM is stopped, but the disk is still in use"** (or "is in use"): the project's VM is gone, all else runs on, and its disk
 is the one it had. Run the command again: the end of a VM can take long on a slow disk. If it says so again, restart the machine as below.
@@ -373,7 +386,7 @@ the disk, or that couldn't be told. It says what:
   ls /sys/block/loop<n>/holders                               # what is on top of the device
   ```
 
-  **Go on only if** one device is named for the disk, there is one process, its devices include `7, <n>`, and the last command prints nothing.
+  **Go on only if** one device is named for the disk, there is one process, its devices include `7, <n>` (`ls` may put more spaces between), and the last command prints nothing.
   **Else stop:** the newest data may be in another device, and a copy of this one can lack it and still compare as the same. Leave all as it is,
   the server stopped and the machine on, and get help from somebody who knows Linux block devices. Nothing is lost while you wait.
 
@@ -386,14 +399,15 @@ the disk, or that couldn't be told. It says what:
   df -hT <the directory that the new one goes in>
   sudo mkdir -m 700 <another path>
   sudo kill -STOP <pid>                                       # hold the VM, and leave it held
-  sudo dd if=/dev/loop<n> of=<another path>/<id>.img bs=4M conv=sparse,fsync status=progress
-  sudo cmp /dev/loop<n> <another path>/<id>.img && echo same
+  sudo dd if=/dev/loop<n> of=<another path>/<id>.img bs=4M conv=sparse,fsync status=progress &&
+    sudo cmp /dev/loop<n> <another path>/<id>.img && echo same
   ```
 
-  The copy is as after a power cut. **Only when it says "same" is the disk saved:** then the restart below. Until then nothing is lost: delete the file and
-  copy again, elsewhere if there was no room, or get help. Afterwards the file is the only one: keep it until its owner has what they need.
+  The copy is as after a power cut. **Only when it says "same" is the disk saved:** then the restart below. After any error of `dd` it isn't, whatever `cmp`
+  would say by itself: the drive may not have taken what memory still shows. Until then nothing is lost: delete the file and copy again, elsewhere if
+  there was no room or the drive failed, or get help. If `mkdir` says that the directory exists, take another: it may hold a disk saved before. Afterwards the file is the only one: keep it until its owner has what they need.
 - **A backup of it was cut short** (the server was killed during one): the server clears that away in the background once it runs, and tries
-  again if it can't at first. So do steps 3 and 4, wait until neither of these shows anything of the project, stop the server, and run the command again:
+  again if it can't at first. So do steps 3 and 4, wait until neither of these shows anything of the project, then step 1 and the command again:
 
   ```bash
   ls -d <data-dir>/disk-areas/<id>                            # the mail disk's: <data-dir>/mail/disk-areas/<id>.mail
@@ -401,24 +415,9 @@ the disk, or that couldn't be told. It says what:
   ```
 - **A process by its number, or a mount:** somebody works on the disk by hand. End that, and run it again. After "couldn't be stopped" the process
   may be the VM itself, still exiting: wait a few minutes and run it again.
-- **Anything else, or it says so again: restart the machine.** That stops the VMs of every project. Keep the server from starting meanwhile by
-  taking its unit away. **First the check of step 3:** every disk it lists must be saved, whichever project's it is, unless nobody needs it.
-
-  ```bash
-  sudo mv /etc/systemd/system/jkbase.service /etc/systemd/system/jkbase.service.off
-  sudo systemctl daemon-reload
-  sudo reboot
-  ```
-
-  `disable` isn't enough: the mail edge's unit and the mailbox ports' sockets would start it at the reboot. And `systemctl mask`
-  refuses a unit whose file is in `/etc/systemd/system`, where `tools/provision.sh` puts it. Until the unit is back those sockets fail
-  to start, which is as it should be. Then run the command again, put the unit back, and start the server:
-
-  ```bash
-  sudo mv /etc/systemd/system/jkbase.service.off /etc/systemd/system/jkbase.service
-  sudo systemctl daemon-reload
-  sudo systemctl start jkbase
-  ```
+- **Anything else, or it says so again: restart the machine.** That stops the VMs of every project. **First the check of step 3:** every disk it lists must
+  be saved, whichever project's it is, unless nobody needs it. The server's unit is still away since step 1, so the server doesn't start by itself.
+  `sudo reboot`, run the command again, then steps 3 and 4.
 
 **The replaced disk is kept** as `<data-dir>/disk-restore/<id>/replaced-<time>.img`, and the command says where: it alone has what was written since the
 copy. Only the project's deletion removes it, so delete it yourself once nobody needs it.
