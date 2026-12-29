@@ -1,7 +1,7 @@
 //! On-box: the first mailbox of a platform (docs/mail-vm.md, "The first mailbox"), by the control API as the
 //! server's own flags set it up, the real mail edge and CLI, and a real mail VM: who may do what before it,
 //! a letter from another machine's address to port 25, a sign-in at the host's ports, and which builds may
-//! start afterwards. About 5 minutes; run as the whole life is (the header of `onbox.rs`), by the name
+//! start afterwards. About a minute; run as the whole life is (the header of `onbox.rs`), by the name
 //! `mail_vm::onbox::first::from_no_mailbox_to_a_letter_read`, and with
 //! - `JKB_BIN`: `jkbase-server`, `jkbase-mail` and `jkbase` of this commit
 //! - `JKB_OLDER_BIN`: `jkbase-server` and `jkbase-mail` of a build from before mailboxes, such as 6d6c004a
@@ -94,7 +94,8 @@ impl Edge {
             dir
         };
         // Its unit's limit of open files.
-        let child = Command::new("prlimit")
+        let mut child = Command::new("prlimit");
+        child
             .arg("--nofile=16384")
             .arg(bin.join("jkbase-mail"))
             .args(["--listen", EDGE_HTTP, "--backend", "capture"])
@@ -109,9 +110,16 @@ impl Edge {
             .args(["--submission-hostname", "mail.onbox.example"])
             .args(["--submission-listen", "172.16.0.1:587"])
             .uid(UID)
-            .gid(UID)
-            .spawn()
-            .unwrap();
+            .gid(UID);
+        // SAFETY: one system call. It runs after the change of user, which would undo it.
+        unsafe {
+            child.pre_exec(|| {
+                // Gone with the test, also after a SIGKILL.
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                Ok(())
+            });
+        }
+        let child = child.spawn().unwrap();
         let up = || TcpStream::connect(EDGE_HTTP).is_ok() && TcpStream::connect(MX).is_ok();
         wait_for("the mail edge", up);
         Self(child)
@@ -265,10 +273,20 @@ fn from_no_mailbox_to_a_letter_read() {
         Some(imap.count_in("INBOX") + imap.count_in("\"Junk Mail\""))
     };
     wait_for("the letter", || letters() == Some(1));
-    println!("STEP 6 passed: a letter came in by port 25, and jo signed in and has it");
+    let mut imap = signs_in().unwrap();
+    let inbox = imap.count_in("INBOX") == 1;
+    imap.select_in(if inbox { "INBOX" } else { "\"Junk Mail\"" });
+    let text = imap.read(1).unwrap();
+    assert!(
+        text.contains("Subject: the first\r\n") && text.trim_end().ends_with("Hello."),
+        "{text}"
+    );
+    drop(imap);
+    println!("STEP 6 passed: a letter came in by port 25, and jo signed in and read it");
 
     // A client comes while the VM is being put to sleep. Whichever is first, it gets in.
     server.until("ready to sleep", |s| s["ready"] == true);
+    let old = vmm();
     let begun = Instant::now();
     server.send("hibernate");
     std::thread::sleep(Duration::from_millis(50));
@@ -276,7 +294,8 @@ fn from_no_mailbox_to_a_letter_read() {
     let wait = Duration::from_secs(120);
     let stopped = server.answers.recv_timeout(wait).unwrap();
     println!("in after {:.1?}; the stop: {stopped}", begun.elapsed());
-    assert!(vmm().is_some(), "no VM");
+    let another = || letters() == Some(1) && vmm().is_some() && vmm() != old;
+    wait_for("a VM after the stop", another);
     println!("STEP 7 passed: a stop and a wake at once");
 
     let (ok, _) = cli(api, "mailbox add ann@shop.example");
@@ -284,6 +303,10 @@ fn from_no_mailbox_to_a_letter_read() {
     server.does("delete");
     let gone = |s: &Value| s["plane"].is_null() && s["left"] == json!(0);
     server.until("removed", gone);
+    // Written again from the store, as the next start does it.
+    server.kill();
+    let store = Store::open(&data.join("control.redb")).unwrap();
+    store.write_needs_file(&data.join("needs")).unwrap();
     assert_eq!(needs(), NEEDED, "for good");
     println!("STEP 8 passed: the VM is gone, and the need stays");
 }

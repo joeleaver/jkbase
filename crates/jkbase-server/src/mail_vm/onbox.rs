@@ -6,7 +6,7 @@
 //! end, also after a failure. After a SIGKILL of the test itself: the same command with
 //! `JKB_ONBOX_CLEAN=1`, which works only on a directory a run of this test made.
 //!
-//! In: root, /dev/kvm, bash, iproute2, iptables, ebtables, e2fsprogs, util-linux, and
+//! In: root, /dev/kvm, bash, curl, iproute2, iptables, ebtables, e2fsprogs, util-linux, and
 //! - `JKB_FC`: Firecracker 1.15.1, with `jailer-v1.15.1-x86_64` beside it (tools/fetch-firecracker.sh)
 //! - `JKB_KERNEL`: the guest kernel; `JKB_ROOTFS`: the rootfs with the agent of THIS commit
 //! - `JKB_BASELAYERS`: a layer store with the mail layer (docs/mail-layer.md, "Bake")
