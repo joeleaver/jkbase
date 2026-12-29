@@ -16,8 +16,9 @@ use tokio::process::{Child, Command};
 /// A port nothing is listening on, and that nothing else in the test run will be handed. A port
 /// picked with `bind(:0)` and released is back in the kernel's pool: a parallel test's own
 /// `bind(:0)` can take it before the caller does. So count up below the ephemeral range (Linux
-/// default 32768..), from a start that differs per process. Checked by connecting, not binding:
-/// a probe listener could outlive its drop (see [`until_refused`]) and still hold the port.
+/// default 32768..), from a start that differs per process. Under nextest each test is a process and
+/// two starts can meet, so a port is also [`claimed`]. Checked by connecting, not binding: a probe
+/// listener could outlive its drop (see [`until_refused`]) and still hold the port.
 pub(crate) async fn free_port() -> u16 {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     const BASE: u32 = 20_000;
@@ -26,11 +27,25 @@ pub(crate) async fn free_port() -> u16 {
     for _ in 0..SPAN {
         let n = start.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed));
         let port = (BASE + n % SPAN) as u16;
-        if refuses(port).await {
+        if claimed(port) && refuses(port).await {
             return port;
         }
     }
     panic!("no free port in {BASE}..{}", BASE + SPAN);
+}
+
+/// Takes `port` for this process against every other test process: a lock on a file named for it,
+/// held until the process ends. False if another has it.
+fn claimed(port: u16) -> bool {
+    let path = std::env::temp_dir().join(format!("jkbase-agent-test-port-{port}"));
+    let mut open = std::fs::OpenOptions::new();
+    match open.create(true).truncate(false).write(true).open(path) {
+        Ok(f) if f.try_lock().is_ok() => {
+            std::mem::forget(f);
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Wait until connects to `port` are refused, after its listener was dropped. Dropping it isn't
