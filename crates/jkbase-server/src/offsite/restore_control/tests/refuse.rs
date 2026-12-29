@@ -3,6 +3,7 @@
 use super::super::ending::UNTOUCHED;
 use super::*;
 use jkbase_control::store::Project;
+use jkbase_control::store::test_support::put_unknown_table;
 
 /// Another bucket writer's sender, sealing to `to`.
 fn forger(l: &Lost, to: &Identity) -> Sender {
@@ -94,6 +95,21 @@ async fn an_object_stores_index_is_no_control_store() {
     assert!(e.contains("not a control store"), "{e}");
 }
 
+/// As a server that was gone back to makes it: neither this one nor its maker knows the table.
+#[tokio::test]
+async fn a_copy_with_a_table_of_a_newer_server() {
+    let (u, want, files) = before().await;
+    put_unknown_table(&u.r.control, "from_the_future");
+    send(&u, &u.r.sender, Some(now_unix())).await;
+    let l = lose(u, want, files);
+    for all in [false, true] {
+        let e = l.refused(|r| (r.accept_age, r.set_all_aside) = (all, all));
+        let e = e.await;
+        assert!(e.contains("\"from_the_future\""), "{e}");
+        assert!(e.contains("use a newer one"), "{e}");
+    }
+}
+
 #[tokio::test]
 async fn an_old_copy_uploaded_again_and_one_without_a_date() {
     for taken in [Some(now_unix() - 40 * 86_400), None] {
@@ -115,6 +131,7 @@ fn a_copys_date_may_be_a_day_off_its_upload() {
         projects: 0,
         tenants: 0,
         data_keys: 0,
+        unknown_to_maker: 0,
     };
     let up = 1_800_000_000;
     for ok in [up, up - MAX_AGE_GAP, up + MAX_AGE_GAP] {

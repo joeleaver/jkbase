@@ -137,6 +137,16 @@ pub fn put_raw_mail_rows(store: &Store, domain: &str, dom_id: &str, bytes: &[u8]
     txn.commit().unwrap();
 }
 
+/// Make a table only a newer server knows, with a row in it.
+pub fn put_unknown_table(store: &Store, name: &str) {
+    let txn = store.db.begin_write().unwrap();
+    let def = TableDefinition::<&str, &[u8]>::new(name);
+    let mut t = txn.open_table(def).unwrap();
+    t.insert("k", &b"v"[..]).unwrap();
+    drop(t);
+    txn.commit().unwrap();
+}
+
 /// Store `bytes` as the raw allocation of the VM `vm_id`, for tests of one that can't be read.
 pub fn put_raw_vm_allocation(store: &Store, vm_id: &str, bytes: &[u8]) {
     let txn = store.db.begin_write().unwrap();

@@ -12,7 +12,7 @@
 //!   one that lost all it had. It must not become the newest good copy without a person looking.
 
 use super::*;
-use redb::{MultimapTableHandle, TableHandle};
+use redb::TableHandle;
 use serde::de::{DeserializeOwned, IgnoredAny};
 
 /// Why a copy isn't called good.
@@ -62,9 +62,10 @@ pub(super) const PARSED: &[(TableDefinition<&str, &[u8]>, Parses)] = &[
 /// database can panic redb.
 pub fn judge_control_copy(mut db: Database) -> std::result::Result<(), CopyFault> {
     new_host::whole(&mut db).map_err(fault)?;
-    if let Some(t) = unknown_table(&db).map_err(fault)? {
+    let newer = || snapshot::newer_table(&db.begin_read()?);
+    if let Some(t) = newer().map_err(fault)? {
         return Err(CopyFault::Unknown(format!(
-            "it has a table {t:?} this checker doesn't know"
+            "it has a table {t:?} this checker doesn't know, or not in this form"
         )));
     }
     let held = new_host::facts(&db).map_err(fault)?;
@@ -93,20 +94,6 @@ fn fault(e: anyhow::Error) -> CopyFault {
         true => CopyFault::Unknown(format!("{e:#}: perhaps a newer server's")),
         false => CopyFault::Bad(format!("{e:#}")),
     }
-}
-
-fn unknown_table(db: &Database) -> Result<Option<String>> {
-    let known: std::collections::HashSet<&str> = BYTES_TABLES
-        .iter()
-        .map(|d| d.name())
-        .chain(U64_TABLES.iter().map(|d| d.name()))
-        .collect();
-    let txn = db.begin_read()?;
-    let one = txn.list_tables()?.find(|t| !known.contains(t.name()));
-    let many = txn.list_multimap_tables()?.next();
-    Ok(one
-        .map(|t| t.name().to_string())
-        .or(many.map(|t| t.name().to_string())))
 }
 
 fn read_rows(db: &Database) -> Result<()> {
