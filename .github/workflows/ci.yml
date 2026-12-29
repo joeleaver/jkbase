@@ -165,7 +165,7 @@ jobs:
           node-version: "22"
       - name: SDK SigV4 cross-validation, console tests
         if: steps.scope.outputs.docs_only != 'true'
-        run: node --test sdk/js/objectstore.test.mjs tools/console-disk-backup.test.mjs tools/console-mail.test.mjs tools/console-token.test.mjs
+        run: node --test sdk/js/objectstore.test.mjs tools/console-cdn.test.mjs tools/console-disk-backup.test.mjs tools/console-mail.test.mjs tools/console-token.test.mjs
 
   # Ops tooling with its own tests: the rhypedb engine-downgrade guard that
   # tools/ship-rhypedb-layer.sh runs on the host before it swaps the engine layer, and the
@@ -197,6 +197,9 @@ jobs:
       - name: mail layer's spam rules
         if: steps.scope.outputs.docs_only != 'true'
         run: python3 tools/stalwart/spam-rules.test.py
+      - name: CDN zones script, against a made-up provider
+        if: steps.scope.outputs.docs_only != 'true'
+        run: python3 tools/cdn-zones.test.py
       - name: CI scope selection (tools/ci/scope.py)
         if: steps.scope.outputs.docs_only != 'true'
         run: python3 tools/ci/scope.test.py
