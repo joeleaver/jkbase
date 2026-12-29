@@ -32,8 +32,35 @@ says why and how the pieces fit.
 | Tier | When | What runs | Required where |
 |---|---|---|---|
 | **Per PR** | every `pull_request` | `build-test-lint`: workspace clippy (`-D warnings`), `cargo check -p jkbase-server` without test-support, the I-2/I-3 invariant gates, and `cargo test` for the crates the PR changes **plus every workspace crate depending on them** (feature-gated substrate backends only when `jkbase-substrate` is selected). `js-sdk`: SigV4 cross-validation. `tools`: rhypedb cover guard, scope-selection tests, bridge egress netns test, the backup watcher under real systemd (`backup-watch-systemd-255`, not required: the same on Ubuntu 24.04). | `develop`: `build-test-lint`, `js-sdk`, `tools` |
-| **Per landing** | every push to `develop` | All of the above with `cargo test --workspace` and every substrate backend, then `landing-gate` (needs all four green) posts the `landing` status. Superseded runs are cancelled (`concurrency`), so one run covers a burst of merges. | `main`: Promote requires the run's `landing-gate` success; the ruleset requires the `landing` status |
+| **Per landing** | every push to `develop` | All of the above with `cargo test --workspace` and every substrate backend, then `landing-gate` (needs all four green, `build-test-lint` standing for its parts) posts the `landing` status. Superseded runs are cancelled (`concurrency`), so one run covers a burst of merges. | `main`: Promote requires the run's `landing-gate` success; the ruleset requires the `landing` status |
 | **Per release** | by hand, before a CLI release | `Release CLI` (`.github/workflows/release.yml`) on `main` via `workflow_dispatch`: all five targets including macOS, plus the installer tests. PRs touching the CLI run its Linux/Windows subset (path-filtered, so it is never a required check). | before tagging `cli-v*` |
+
+**How `build-test-lint` is built** (since 2026-12-29). The check itself is a gate over parallel jobs;
+none of them is required by name, so they may be split or renamed without touching a ruleset:
+
+- `scope` runs the test selection below.
+- `lint`: clippy, the check without test-support, the I-2/I-3 gates, and every crate's doctests
+  (nextest runs none).
+- `substrate`, when selected: the feature-gated backends, and the trybuild test, which needs cargo.
+- `tests-build` compiles the selected tests once into a `cargo nextest` archive; `tools/ci/parts.py`
+  picks 1 to 5 parts by the number of tests.
+- `tests (k)` runs every n-th test of that archive. nextest is pinned with its checksum in
+  `.github/actions/nextest`.
+- `build-test-lint` runs `tools/ci/gate.py` with `if: always()`: green only if each job above
+  succeeded, or was skipped because `scope` said so. A new part goes in its `needs` **and** in
+  gate.py's `JOBS`; the gate refuses a list that differs.
+
+Rules for tests that follow from this: each test is a process of its own, up to four at a time on one
+machine, so a lock in a `static` keeps no two tests apart, and names in the temp directory need the
+process id. A test that runs cargo itself can't run from the archive (the trybuild test is
+the only one). There are no retries: a test that fails now and then gets its cause fixed.
+
+The slowest tests spent their time in dependencies built without optimisation; the root `Cargo.toml`
+builds those at `opt-level = 3` in dev and test builds. When a run gets slow, look at the
+`test-times-<k>` artifacts (JUnit, one per part) first. Dependency caches are saved by develop runs only,
+and PRs read them.
+
+@@TIMES@@
 
 **Test selection** (`tools/ci/scope.py`, tests in `tools/ci/scope.test.py`) maps the PR's changed
 files to workspace crates and adds their reverse dependencies. It fails closed: any changed path no
@@ -46,9 +73,9 @@ Retargeting a PR (`gh pr edit --base`) does not rerun its checks; close and reop
 against the new base.
 
 **Docs-only PRs** — every changed path is Markdown, under `docs/` or `.claude/rules/`, or `CLAUDE.md`
-— pass all three required jobs without building: each job's first step detects the diff and skips the
-rest of its own steps, so the check runs and succeeds. A `.md` that Rust code `include_str!`s counts as
-code, and so does a `.md` inside a crate whose name any of that crate's `.rs` files mention. Never put workflow-level `paths`/`paths-ignore` on a required workflow: a required check that
+— pass all three required jobs without building: `scope` leaves the parts out and the
+`build-test-lint` gate runs and passes; `js-sdk` and `tools` skip the rest of their own steps. A `.md` that Rust
+code `include_str!`s counts as code, and so does a `.md` inside a crate whose name any of that crate's `.rs` files mention. Never put workflow-level `paths`/`paths-ignore` on a required workflow: a required check that
 never starts stays pending and the PR cannot merge.
 
 ## Protection (rulesets; admins included)
@@ -88,8 +115,7 @@ never starts stays pending and the PR cannot merge.
 - **Red landing run stops the line.** Revert the breaking merge (`git revert -m 1 <merge>`) in a PR
   that merges on per-PR green, then send the failure to its author for a new PR. No direct push, no
   fixing forward while others merge on top.
-- **Urgent prod fix:** a PR to `develop`, then promote once its landing run is green (10–12 minutes
-  as measured in December 2026). There is deliberately no side door into `main`: it takes only
+- **Urgent prod fix:** a PR to `develop`, then promote once its landing run is green (about @@M@@ minutes). There is deliberately no side door into `main`: it takes only
   commits with a green landing run, which only `develop` pushes produce. If `develop` holds work that must not ship yet,
   revert that work on `develop` (by PR) rather than going around it.
 

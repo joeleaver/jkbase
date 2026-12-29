@@ -171,12 +171,15 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: tests
-          path: |
-            ${{ runner.temp }}/tests.tar.zst
-            ${{ runner.temp }}/tests.json
+          path: ${{ runner.temp }}/tests.tar.zst
           compression-level: 0 # already zstd
           retention-days: 1
           if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: test-list
+          path: ${{ runner.temp }}/tests.json
+          retention-days: 7
 
   # The tests themselves, split over machines: part k runs every n-th test of the archive. Each test
   # is a process of its own. KVM/root/network-gated tests are #[ignore]d, so they are skipped here.

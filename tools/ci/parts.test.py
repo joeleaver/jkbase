@@ -11,12 +11,12 @@ import parts  # noqa: E402
 
 class Parts(unittest.TestCase):
     def test_every_part_has_a_test_and_the_fan_out_is_bounded(self):
-        for n in (1, 2, 399, 400, 401, 5000, 100000):
+        for n in (1, 2, 999, 1000, 1001, 5000, 100000):
             p = parts.parts(n)
             self.assertEqual(p, list(range(1, len(p) + 1)))
             self.assertTrue(1 <= len(p) <= min(n, parts.MAX_PARTS), n)
-        self.assertEqual(len(parts.parts(400)), 1)
-        self.assertEqual(len(parts.parts(401)), 2)
+        self.assertEqual(len(parts.parts(1000)), 1)
+        self.assertEqual(len(parts.parts(1001)), 2)
 
     def test_nothing_to_run_is_an_error(self):
         with self.assertRaises(SystemExit):
