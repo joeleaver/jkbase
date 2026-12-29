@@ -46,11 +46,13 @@ pub(crate) fn try_cached(
     offset: u64,
     want: usize,
 ) -> io::Result<Option<Bytes>> {
-    let want = want.min(CHUNK);
+    let room = project.room(want.min(CHUNK));
+    let want = room.size();
     if project.in_debt() || !file.is_cached(offset, want) {
         return Ok(None);
     }
-    disk::charged(project, Charge::Data, |d| file.read_nowait(d, offset, want))
+    let read = disk::charged(project, Charge::Data, |d| file.read_nowait(d, offset, want))?;
+    Ok(read.map(|chunk| room.hold(chunk)))
 }
 
 /// The slow path: a project pool slot, then a read on the edge's pool once the budget is out
@@ -63,16 +65,17 @@ pub(crate) async fn read_from_disk(
     offset: u64,
     want: usize,
 ) -> io::Result<Bytes> {
-    let want = want.min(SLOW_CHUNK);
     let slot = project.read().await;
+    // The job's own, so that a caller who goes away doesn't give back what it still takes.
+    let room = project.room(want.min(SLOW_CHUNK));
     let job = move |d: &disk::Disk| {
-        let mut buf = vec![0u8; want];
+        let mut buf = vec![0u8; room.size()];
         let filled = file.read_at(d, &mut buf, offset)?;
         if filled == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         buf.truncate(filled);
-        Ok(Bytes::from(buf))
+        Ok(room.hold(Bytes::from(buf)))
     };
     edge.pool
         .run(&project_id, slot, Charge::Data, job)

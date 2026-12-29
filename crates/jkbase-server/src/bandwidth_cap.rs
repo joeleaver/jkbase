@@ -11,6 +11,7 @@ use crate::vm_identity::{VmRole, vm_id};
 use futures_util::StreamExt;
 use jkbase_control::store::Store;
 use jkbase_proxy::db_relay::DbRelayRegistry;
+use jkbase_proxy::edge::StaticEdge;
 use jkbase_proxy::mail_ports::sessions::MailSessions;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -23,6 +24,8 @@ const ASLEEP_AT_ONCE: usize = 4;
 pub(crate) struct Clients<'a> {
     pub(crate) db_relays: Option<&'a Arc<DbRelayRegistry>>,
     pub(crate) mail: &'a MailSessions,
+    /// Its static files need no VM: the edge is told, and ends the downloads itself.
+    pub(crate) static_edge: Option<&'a StaticEdge>,
 }
 
 /// Set or clear the block of every project, and put to sleep whatever a blocked one still runs.
@@ -37,7 +40,11 @@ pub(crate) async fn enforce_bandwidth_caps(
 ) {
     let mut over = Vec::new();
     for id in projects {
-        match store.update_bandwidth_block(id, now) {
+        let blocked = store.update_bandwidth_block(id, now);
+        if let (Some(edge), Ok(over)) = (clients.static_edge, &blocked) {
+            edge.set_over_quota(id, *over);
+        }
+        match blocked {
             // Every tick, not only when the block begins: a VM may have been busy or waking then.
             Ok(true) => over.push(id),
             Ok(false) => {}
@@ -126,6 +133,7 @@ mod tests {
         shipper: Arc<LogShipper>,
         relays: Arc<DbRelayRegistry>,
         mail: Arc<MailSessions>,
+        edge: Option<StaticEdge>,
         store: Store,
         projects: Vec<String>,
     }
@@ -158,6 +166,7 @@ mod tests {
                 shipper: LogShipper::new(LogStore::new(logs.clone()), logs.join(".cursors.json")),
                 relays: DbRelayRegistry::new(),
                 mail: MailSessions::new(),
+                edge: None,
                 projects: projects.iter().map(|p| p.to_string()).collect(),
                 store,
                 dir,
@@ -212,6 +221,7 @@ mod tests {
                 Clients {
                     db_relays: Some(&self.relays),
                     mail: &self.mail,
+                    static_edge: self.edge.as_ref(),
                 },
                 &self.store,
                 &self.projects,
@@ -361,6 +371,30 @@ mod tests {
         assert!(!h.runs("bwmail.mail").await);
         assert!(session.cut.is_cancelled());
         assert!(!other.cut.is_cancelled());
+    }
+
+    /// The static edge hears of a block, and of its end; another project's downloads go on.
+    #[tokio::test]
+    async fn the_static_edge_is_told() {
+        use jkbase_proxy::edge::{EdgeConfig, EdgeMode, ReadLimitsConfig};
+        let mut h = Host::new(&["bwedge", "bwother"]);
+        let config = EdgeConfig {
+            hosting_dir: h.dir.path().to_path_buf(),
+            mode: EdgeMode::Serve,
+            serve_projects: Default::default(),
+            sample_one_in: 0,
+            max_compares: 1,
+            limits: ReadLimitsConfig::default(),
+        };
+        let edge = StaticEdge::new(config, Default::default()).unwrap();
+        h.edge = Some(edge.clone());
+        h.moved("bwedge", 50);
+        h.cap("bwedge", 10);
+        h.tick(*NOW).await;
+        assert!(edge.is_over_quota("bwedge") && !edge.is_over_quota("bwother"));
+        h.cap("bwedge", 1000);
+        h.tick(*NOW + 60).await;
+        assert!(!edge.is_over_quota("bwedge"));
     }
 
     /// One that came up as the block began, or was deployed since, is put to sleep on a later tick.

@@ -25,6 +25,7 @@ pub(crate) fn static_edge(
     args: &Args,
     deploy_dir: &Path,
     served: &ServedDeployments,
+    store: &Store,
 ) -> Option<StaticEdge> {
     let mode = match args.static_edge {
         StaticEdgeArg::Off => return None,
@@ -45,6 +46,10 @@ pub(crate) fn static_edge(
     };
     match StaticEdge::new(config, served.clone()) {
         Ok(edge) => {
+            if let Err(e) = tell_over_quota(&edge, store) {
+                tracing::error!(error = %e, "static edge off: bandwidth blocks not readable");
+                return None;
+            }
             tracing::info!(?mode, serve = ?args.static_edge_serve, sample = args.static_edge_sample,
                 "static edge on");
             Some(edge)
@@ -54,6 +59,17 @@ pub(crate) fn static_edge(
             None
         }
     }
+}
+
+/// Tell `edge` which projects are over their bandwidth cap, before it answers anything: the
+/// metering loop's first word on it comes a minute later. Not known counts as over.
+fn tell_over_quota(edge: &StaticEdge, store: &Store) -> Result<()> {
+    let now = jkbase_control::auth::timestamp();
+    for project in store.list_projects()? {
+        let block = store.bandwidth_block(&project.id, now);
+        edge.set_over_quota(&project.id, !matches!(block, Ok(None)));
+    }
+    Ok(())
 }
 
 pub(crate) fn proxy_config(

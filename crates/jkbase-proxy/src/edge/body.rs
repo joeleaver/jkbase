@@ -1,7 +1,7 @@
 //! Bodies for edge answers: a file streamed in chunks (never held whole) under the read limits
 //! ([`super::read`]), counted into the [`EdgeMeter`] as each chunk is handed to the connection.
-//! Every body carries its [`BodyPermit`] until it is dropped: when the last byte is sent, or
-//! when the visitor goes.
+//! Every body carries its [`BodyPermit`] until its last byte is sent, or the visitor goes; and it
+//! reads the next chunk only once the one before is sent, so it never holds more than one.
 
 use super::EdgeInner;
 use super::disk::TenantFile;
@@ -9,6 +9,7 @@ use super::limits::{BodyPermit, ProjectLimits};
 use super::meter::EdgeMeter;
 use super::read;
 use super::resolve::AnswerBody;
+use super::visitor::Sending;
 use crate::body::ProxyBody;
 use http_body_util::BodyExt;
 use hyper::body::{Body, Bytes, Frame, SizeHint};
@@ -16,6 +17,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
+use tokio::sync::oneshot;
 
 type Pending = Pin<Box<dyn Future<Output = std::io::Result<Bytes>> + Send + Sync>>;
 
@@ -58,6 +60,12 @@ impl Body for FileBody {
         if self.remaining == 0 {
             return Poll::Ready(None);
         }
+        // Its VMs are put to sleep, and this moves its bytes just the same.
+        if self.edge.is_over_quota(&self.project_id) {
+            return Poll::Ready(Some(Err(std::io::Error::other(
+                "the project went over its bandwidth limit",
+            ))));
+        }
         if self.pending.is_none() {
             // A file shorter than its length said fails the response (an error here) rather
             // than send fewer bytes than its Content-Length promised.
@@ -91,13 +99,36 @@ impl Body for FileBody {
     }
 }
 
-/// Counts each data frame's bytes into the meter for `project_id` as it is polled out, and
-/// holds the response's [`BodyPermit`] for as long as it lives.
+/// What a response holds until it is sent: its body and each chunk has a share, as the server
+/// drops a body once it has the last chunk, long before a slow visitor has taken that.
+struct Hold {
+    _permit: BodyPermit,
+    _sending: Option<Sending>,
+}
+
+/// A chunk on its way to the visitor.
+struct Chunk {
+    data: Bytes,
+    _hold: Arc<Hold>,
+    /// Dropped with the chunk, which tells the body.
+    _unsent: oneshot::Sender<()>,
+}
+
+impl AsRef<[u8]> for Chunk {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+/// Counts each data frame's bytes into the meter for `project_id` as it is polled out, gives
+/// out one at a time, and holds the response's [`Hold`].
 struct MeteredBody<B> {
     inner: B,
     meter: EdgeMeter,
     project_id: Arc<str>,
-    _permit: BodyPermit,
+    hold: Arc<Hold>,
+    /// The last chunk given out, until it is sent.
+    unsent: Option<oneshot::Receiver<()>>,
 }
 
 impl<B> Body for MeteredBody<B>
@@ -111,13 +142,23 @@ where
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, B::Error>>> {
-        let res = Pin::new(&mut self.inner).poll_frame(cx);
-        if let Poll::Ready(Some(Ok(frame))) = &res
-            && let Some(data) = frame.data_ref()
-        {
-            self.meter.add(&self.project_id, 0, data.len() as u64);
+        if let Some(unsent) = &mut self.unsent {
+            let _ = ready!(Pin::new(unsent).poll(cx));
+            self.unsent = None;
         }
-        res
+        let frame = ready!(Pin::new(&mut self.inner).poll_frame(cx));
+        Poll::Ready(frame.map(|frame| {
+            Ok(frame?.map_data(|data| {
+                self.meter.add(&self.project_id, 0, data.len() as u64);
+                let (tx, rx) = oneshot::channel();
+                self.unsent = Some(rx);
+                Bytes::from_owner(Chunk {
+                    data,
+                    _hold: self.hold.clone(),
+                    _unsent: tx,
+                })
+            }))
+        }))
     }
 
     fn is_end_stream(&self) -> bool {
@@ -129,13 +170,15 @@ where
     }
 }
 
-/// The proxy body for an edge answer, metered against `project_id` and holding `permit`.
+/// The proxy body for an edge answer, metered against `project_id` and holding `permit` (and
+/// the visitor's connection to its pace).
 pub(crate) fn metered(
     edge: &Arc<EdgeInner>,
     body: AnswerBody,
     project_id: &Arc<str>,
     project: &Arc<ProjectLimits>,
     permit: BodyPermit,
+    sending: Option<Sending>,
 ) -> ProxyBody {
     let inner: ProxyBody = match body {
         AnswerBody::Empty => crate::body::full_body(Bytes::new()),
@@ -155,7 +198,11 @@ pub(crate) fn metered(
         inner,
         meter: edge.meter.clone(),
         project_id: project_id.clone(),
-        _permit: permit,
+        hold: Arc::new(Hold {
+            _permit: permit,
+            _sending: sending,
+        }),
+        unsent: None,
     }
     .boxed()
 }
