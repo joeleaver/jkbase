@@ -577,9 +577,20 @@ impl DeployLockGuard {
         id: &str,
         owner: &str,
     ) -> Result<Self, LockRefused> {
+        Self::try_acquire_project(state, id, owner).map(|(guard, _)| guard)
+    }
+
+    /// [`Self::try_acquire`], with the row as read under the lock. An activation must start from
+    /// this one: undoing a refusal goes back to its version, and a copy from before the lock may
+    /// name one that another deploy has since replaced.
+    pub(super) fn try_acquire_project(
+        state: &Arc<AppState>,
+        id: &str,
+        owner: &str,
+    ) -> Result<(Self, Project), LockRefused> {
         let guard = Self::lock(state, id).ok_or(LockRefused::Busy)?;
         match state.store.get_project(id) {
-            Ok(Some(p)) if p.tenant_id.as_deref() == Some(owner) => Ok(guard),
+            Ok(Some(p)) if p.tenant_id.as_deref() == Some(owner) => Ok((guard, p)),
             Ok(_) => Err(LockRefused::Gone), // guard drops ⇒ lock released
             Err(e) => Err(LockRefused::Store(e.to_string())),
         }
