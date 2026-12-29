@@ -688,10 +688,10 @@ disks. Object-store traffic is served straight off the platform — no extra ser
 
 Downloads from the `storage.` host are counted per project and shown by `jkbase usage` and in the console,
 on a line of their own beside the bandwidth. The figure is **only shown**: it doesn't count towards the
-monthly bandwidth limit yet, and no download is refused because of it. It has every byte sent in answer to
-a `GET` or `HEAD` with a valid key or signed link (listings and errors such as a 404 too), and of a download
-that breaks off, the part that was sent. Uploads aren't in it, nor are downloads by your own app: those are
-in its VM's traffic already.
+monthly bandwidth limit yet, and no download is refused because of it. It has the headers and content
+sent in answer to a `GET` or `HEAD` with a valid key or signed link (listings and errors such as a 404 too, but not
+the platform's own 5xx errors), and of a download that breaks off, the part that was sent. Downloads during your builds are in it. Uploads aren't, nor are
+downloads by an app running on the platform, yours or another's: those are in that app's VM traffic already.
 
 ### SDKs
 
