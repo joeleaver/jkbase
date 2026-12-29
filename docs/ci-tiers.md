@@ -55,10 +55,13 @@ none of them is required by name, so they may be split or renamed without touchi
 
 - `scope` runs the test selection below.
 - `lint`: clippy, the check without test-support, the I-2/I-3 gates.
-- `tests`: builds the whole workspace's tests, runs the fast ones `scope` names with `cargo nextest`
+- `tests`: builds the test programs of the crates `scope` names, and every library's own tests, because cargo
+  has no flag for one library's (`tools/ci/targets.py`; after a merge the whole workspace's); runs the fast
+  tests of the named crates with `cargo nextest`
   (pinned with its checksum in `.github/actions/nextest`), names the slow ones, and runs every
-  crate's doctests. Always `--workspace`: `-p` would give the dependencies other features, so none of
-  the kept build would fit.
+  crate's doctests. Always `--workspace`, with cargo's target flags to leave programs out: `-p` would
+  give the dependencies other features, so none of the kept build would fit. A PR to a crate the server is built
+  on so doesn't compile the server's test program; that it still compiles shows in `lint`.
 - `substrate`, when selected: the feature-gated backends, and the trybuild test, which needs cargo.
 - `build-test-lint` runs `tools/ci/gate.py` with `if: always()`: green only if each job above
   succeeded, or was skipped because `scope` said so. A new part goes in its `needs` **and** in
@@ -66,7 +69,7 @@ none of them is required by name, so they may be split or renamed without touchi
 
 **The kept build.** `lint` and `tests` each start from the `target` directory of the last landing run
 (`.github/actions/rust`; `slow-tests` takes that of `tests`), workspace crates included, so only the changed crates and their dependents
-compile. Cargo goes by file times and a checkout makes every file new, so `tools/ci/mtimes.py` gives
+compile; on a PR, `tests` leaves out the dependents that are programs without a library, such as the server. Cargo goes by file times and a checkout makes every file new, so `tools/ci/mtimes.py` gives
 the files whose content is the same an old time. Only landing runs save it. After a change to
 `Cargo.lock`, a `Cargo.toml`, the toolchain or `ci.yml`, the next landing run builds from nothing: a build
 made with a feature since switched off would otherwise pass for new when it is switched on again.
