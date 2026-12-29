@@ -4,8 +4,9 @@
 use super::mail_client_setup_tests::{all_three, with_jo};
 use super::mailboxes_tests::call;
 use super::*;
+use crate::mail::dkim::{DkimKey, Selector};
 use crate::store::test_support::mail_sender;
-use crate::store::{DkimKey, MailDomainWrite, PlatformMailGrant, Selector};
+use crate::store::{MailDomainWrite, PlatformMailGrant};
 use jkbase_common::mail_names::Points;
 use serde_json::{Value, json as j};
 use std::collections::HashMap;
