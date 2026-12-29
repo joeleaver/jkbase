@@ -1,0 +1,11 @@
+{
+  "name": "mail-smoke",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "bun index.js"
+  },
+  "dependencies": {
+    "nodemailer": "^11.4.1"
+  }
+}
