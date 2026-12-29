@@ -13,6 +13,10 @@ const SOON: Duration = Duration::from_millis(100);
 /// Between two looks at the host's signals.
 const LOOK_AGAIN: Duration = Duration::from_secs(5);
 
+/// How long somebody may be at work on a VM in doubt, all in all, without the question starting over. A
+/// mail VM's fence is looked at every 30 s, for a moment, and a hang takes as long to tell.
+const IN_HANDS: Duration = Duration::from_secs(5);
+
 /// Why there is no VM to ask.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum NotNow {
@@ -100,7 +104,8 @@ pub(super) async fn check<W: World>(world: &W, id: &str, before: &Before) -> Out
     let Some(number) = world.number() else {
         return Outcome::of(Verdict::CantTell(Why::Unclear));
     };
-    let begun = Instant::now();
+    let mut begun = Instant::now();
+    let mut in_hands = Duration::ZERO;
     let mut looks: Vec<Look> = vec![];
     let mut looked: Option<Instant> = None;
     loop {
@@ -114,7 +119,16 @@ pub(super) async fn check<W: World>(world: &W, id: &str, before: &Before) -> Out
         }
         // Whatever was heard and seen is of this VM only if it was there all the while.
         if !world.is_same(&vm).await {
-            return Outcome::of(CHANGES);
+            let since = Instant::now();
+            if !is_left_alone(world, id, &vm, &looks, IN_HANDS.saturating_sub(in_hands)).await {
+                return Outcome::of(CHANGES);
+            }
+            // The answer may be of meanwhile: it is asked again. Nor is that time the guest's.
+            let taken = since.elapsed();
+            in_hands += taken;
+            begun += taken;
+            looked = None;
+            continue;
         }
         looks.push(Look {
             at: Instant::now(),
@@ -127,16 +141,44 @@ pub(super) async fn check<W: World>(world: &W, id: &str, before: &Before) -> Out
         };
         let took = begun.elapsed();
         if let Some(verdict) = judge(&looks, &own, took) {
-            return concluded(world, &vm, before, looks, verdict, took).await;
+            return concluded(world, (id, &vm), before, looks, verdict, took).await;
         }
         let pause = SOON * 2u32.pow(looks.len().min(6) as u32);
         tokio::time::sleep(pause.min(ASK_AGAIN)).await;
     }
 }
 
+/// Whether whoever is at work on a VM that was in doubt already is done `within` that time, and left it
+/// the same: the VM, and the device its disk is on.
+async fn is_left_alone<W: World>(
+    world: &W,
+    id: &str,
+    vm: &W::Vm,
+    looks: &[Look],
+    within: Duration,
+) -> bool {
+    let Some(then) = looks.iter().rev().find_map(|l| l.signals.as_ref()) else {
+        return false;
+    };
+    let again = async {
+        while world.current(id).await == Some(world.incarnation(vm)) {
+            if world.is_same(vm).await {
+                return true;
+            }
+            tokio::time::sleep(SOON).await;
+        }
+        false
+    };
+    if !tokio::time::timeout(within, again).await.unwrap_or(false) {
+        return false;
+    }
+    let number = |d: Option<DeviceIo>| d.map(|d| d.number);
+    number(world.device(vm).await) == number(then.device.clone())
+}
+
 async fn concluded<W: World>(
     world: &W,
-    vm: &W::Vm,
+    (id, vm): (&str, &W::Vm),
     before: &Before,
     looks: Vec<Look>,
     verdict: Verdict,
@@ -146,8 +188,15 @@ async fn concluded<W: World>(
         Verdict::Well => world.device(vm).await,
         // It may be read from the disk that hangs, and says nothing about that.
         Verdict::Host { own: true } => None,
-        _ if !world.is_unchanged(vm).await => return Outcome::of(CHANGES),
-        _ => None,
+        _ => {
+            let is_unchanged = world.is_unchanged(vm).await
+                || is_left_alone(world, id, vm, &looks, IN_HANDS).await
+                    && world.is_unchanged(vm).await;
+            if !is_unchanged {
+                return Outcome::of(CHANGES);
+            }
+            None
+        }
     };
     let seen = looks.iter().filter_map(|l| l.signals.as_ref());
     let all: Vec<&Signals> = before.signals.iter().chain(seen).collect();

@@ -18,6 +18,9 @@ pub(in crate::disk_health) struct Fake {
     pub(in crate::disk_health) own_asked: Cell<u32>,
     /// The number of looks after which it is another VM.
     pub(in crate::disk_health) same_for: u32,
+    /// When somebody is at work on it, from the test's start.
+    pub(in crate::disk_health) in_hands: Vec<std::ops::Range<Duration>>,
+    pub(in crate::disk_health) began: Instant,
     pub(in crate::disk_health) unchanged: bool,
     /// Which VM it is once an answer is there; it was 1.
     pub(in crate::disk_health) now: u64,
@@ -35,6 +38,8 @@ impl Fake {
             own: Box::new(|_| OwnDisk::Answers),
             own_asked: Cell::new(0),
             same_for: u32::MAX,
+            in_hands: vec![],
+            began: Instant::now(),
             unchanged: true,
             now: 1,
             here: Ok(()),
@@ -56,10 +61,12 @@ impl World for Fake {
         1
     }
     async fn current(&self, _: &str) -> Option<u64> {
-        self.is_same(&()).await.then_some(self.now)
+        (self.asked.borrow().len() as u32 <= self.same_for).then_some(self.now)
     }
     async fn is_same(&self, (): &()) -> bool {
-        self.asked.borrow().len() as u32 <= self.same_for
+        let now = self.began.elapsed();
+        let is_taken = self.in_hands.iter().any(|t| t.contains(&now));
+        !is_taken && self.asked.borrow().len() as u32 <= self.same_for
     }
     async fn is_unchanged(&self, (): &()) -> bool {
         self.unchanged
@@ -150,6 +157,38 @@ async fn an_answer_of_another_vm_counts_for_nothing() {
     w.asked.borrow_mut().clear();
     assert_eq!(w.check().await.verdict, changes);
     assert!(w.asked.borrow().is_empty());
+}
+
+/// As a mail VM's fence is looked at. Somebody who takes longer, leaves another VM or another device, may
+/// have done anything: then it starts over.
+#[tokio::test(start_paused = true)]
+async fn a_moment_in_somebodys_hands_doesnt_start_it_over() {
+    let ms = Duration::from_millis;
+    // Longer than the pause between two asks, so that it is seen.
+    let taken = |for_: Duration| vec![ms(9_000)..ms(9_000) + for_, ms(24_000)..ms(26_200)];
+    for (answer, verdict) in [
+        (Answer::Open, Verdict::Guest),
+        (Answer::Silent, Verdict::Silent),
+    ] {
+        let mut w = Fake::new(move |_| answer.clone());
+        w.in_hands = taken(ms(2_200));
+        let o = w.check().await;
+        assert_eq!(o.verdict, verdict);
+        assert!(o.took >= HANG);
+        let all = w.began.elapsed();
+        assert!(all > o.took + ms(100) && all < HANG + ms(10_000), "{all:?}");
+    }
+    let changes = Verdict::CantTell(Why::Changes);
+    let mut w = Fake::new(|_| Answer::Open);
+    w.in_hands = taken(IN_HANDS + ms(2_200));
+    assert_eq!(w.check().await.verdict, changes);
+    let mut w = Fake::new(|_| Answer::Open);
+    (w.in_hands, w.now) = (taken(ms(2_200)), 2);
+    assert_eq!(w.check().await.verdict, changes);
+    let mut w = Fake::new(|_| Answer::Open);
+    w.in_hands = taken(ms(2_200));
+    w.device.borrow_mut().as_mut().unwrap().number = "7:9".into();
+    assert_eq!(w.check().await.verdict, changes);
 }
 
 #[tokio::test(start_paused = true)]
