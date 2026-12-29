@@ -3,7 +3,7 @@
 use super::answers::{is_broken, result, says};
 use crate::fake::queue::{NEVER, dues, letter};
 use crate::fake::{Cut, SECRET, Vm};
-use crate::queue::PARKED;
+use crate::queue::{MAX_STEPS, PARKED, Run, Stamp, TOP, Whom};
 use crate::*;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -432,7 +432,7 @@ async fn a_liar_doesnt_keep_the_host() {
         calls.store(0, Ordering::Relaxed);
         says(move |m, a| {
             let n = calls.fetch_add(1, Ordering::Relaxed);
-            if n > 110_000 {
+            if n > 5500 {
                 return result(m, json!({}));
             }
             let said = match m {
@@ -453,9 +453,12 @@ async fn a_liar_doesnt_keep_the_host() {
     };
     let list = |_| std::future::ready(Ok(()));
     for ids in [1, 5000] {
-        let done = cancel_outside(&endless(ids), &all(), NOW, list).await;
-        is_broken(done, "has no end");
-        assert!(calls.load(Ordering::Relaxed) <= 110_000);
+        let (client, all) = (endless(ids), all());
+        let mut run = Run::new(&client, Whom::Outside(&all, Stamp::of(NOW)), list);
+        // Near its end already: ten thousand steps take most of a minute.
+        run.steps = MAX_STEPS - 500;
+        is_broken(run.until_done(TOP).await, "has no end");
+        assert!(calls.load(Ordering::Relaxed) <= 5500);
     }
 
     // In a living queue places move, so what one answer can't tell isn't "none".

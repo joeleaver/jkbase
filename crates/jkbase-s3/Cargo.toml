@@ -9,6 +9,10 @@ license.workspace = true
 # backup path, the keeper and the slow tier need and the generic `object_store` backend in
 # jkbase-substrate can't express. Signs with the shared jkbase-sigv4. Never jkbase's own
 # tenant store (see `S3Config::forbid_host`).
+[features]
+# Lets a test wait less between retries (`S3Client::with_first_wait`). Enabled by dev-dependencies ONLY.
+test-support = []
+
 [dependencies]
 jkbase-sigv4 = { workspace = true }
 jkbase-pace = { workspace = true }
