@@ -31,12 +31,13 @@ async fn a_late_binder_is_waited_for_and_becomes_ready() {
 async fn a_server_that_never_binds_times_out_at_the_window_then_stops_waiting() {
     let port = free_port().await;
     let child = alive_child();
-    let r = Readiness::track("app", port, child.id(), Duration::from_millis(300));
-    let t0 = std::time::Instant::now();
+    let window = Duration::from_millis(300);
+    let t0 = std::time::Instant::now(); // before the window starts, so never less than all of it
+    let r = Readiness::track("app", port, child.id(), window);
     assert_eq!(r.settled().await.phase, Phase::StartTimedOut);
     let waited = t0.elapsed();
     assert!(
-        waited >= Duration::from_millis(250) && waited < Duration::from_secs(2),
+        waited >= window && waited < Duration::from_secs(2),
         "{waited:?}"
     );
     // Past the window nobody waits any more.
