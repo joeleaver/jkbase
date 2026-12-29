@@ -127,6 +127,8 @@ impl Backups {
                 test_support::edit_backup_copy(&self.store, &item, &last.record.name, |c| {
                     c.taken_unix -= 86_400;
                 });
+                // Else a project deleted today would leave its tenant's others none of the day's copies.
+                test_support::copies_sent_a_day_earlier(&self.store);
                 Value::Null
             }
             other => panic!("{other:?}"),
