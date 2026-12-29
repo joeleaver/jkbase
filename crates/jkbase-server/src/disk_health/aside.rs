@@ -69,8 +69,8 @@ mod tests {
         let (go, wait) = channel::<()>();
         let hangs = aside.run("a".into(), SHORT, move || wait.recv());
         assert!(hangs.await.is_none());
-        let again = aside.run("a".into(), LONG, || panic!("begun beside the first"));
-        assert!(again.await.is_none());
+        let again = aside.run("a".into(), LONG, || 2);
+        assert!(again.await.is_none(), "begun beside the first");
         assert_eq!(aside.run("b".into(), LONG, || 1).await, Some(1));
         go.send(()).unwrap();
         let began = std::time::Instant::now();

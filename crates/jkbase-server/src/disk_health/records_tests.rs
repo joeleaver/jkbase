@@ -148,6 +148,7 @@ fn a_busy_vm_is_asked_at_least_hourly() {
             d.r.note("shop", &busy, d.now, none);
         }
         d.now += Duration::from_secs(5);
+        assert!(d.now - asked < AT_LEAST * 2, "never asked");
     }
     let waited = d.now - asked;
     assert!(

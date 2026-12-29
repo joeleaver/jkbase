@@ -84,7 +84,7 @@ async fn nonsense_is_odd_and_never_silence() {
     let done = r#"{"disk":{"last":{"number":7,"took_ms":3},"open":null}}"#;
     assert_eq!(says("404 Not Found", done.into()).await, Answer::Odd);
     // A good answer after too much else.
-    let long = format!("{}{done}", " ".repeat(ANSWER_MAX));
+    let long = format!("{}{done}", " ".repeat(64 * 1024));
     assert_eq!(says("200 OK", long).await, Answer::Odd);
 }
 
