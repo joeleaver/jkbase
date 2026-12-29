@@ -488,7 +488,7 @@ Check:
 
 ## 10. DLQ alarm (new AWS resources)
 
-Nothing here exists yet. There are three new resources, all in `ca-central-1`: an SNS topic for ops
+Done on 2026-12-29, except Joe's confirmation click and the test alarm. There are three new resources, all in `ca-central-1`: an SNS topic for ops
 alarms, an e-mail subscription to it (Joe clicks the confirmation link AWS sends), and the alarm. A
 second alarm (10.3) is also required. Cost: about $0.10/month per alarm. E-mail notifications are within the
 SNS free tier.
@@ -550,7 +550,7 @@ back to `OK`. Undo: `DeleteAlarms`, `Unsubscribe`, `DeleteTopic`.
 
 | What | Command | Effect |
 |---|---|---|
-| All outbound, now | `JKBASE_ADMIN_TOKEN=$(cat ~/.jkbase/admin-token) jkbase mail outbound global-pause on --note "<why>"` | Every send is refused or held. Spooled mail waits (it expires at 24 h). `off` resumes. |
+| All outbound, now | `JKBASE_ADMIN_TOKEN=$(cat ~/.jkbase/admin-token) jkbase mail outbound global-pause on --note "<why>"` | Every send is refused or held. Spooled mail waits (it expires at 24 h). `off` resumes, but **mail sent in the first half minute or so is lost**: see below. |
 | One project | `… jkbase mail outbound pause <project> [--stream marketing]` | Just that project. |
 | One project, all mail | `… jkbase mail approval revoke <project> --note "<why>"` | Its records leave DNS, its SES tenant is torn down, sends and new inbound are refused, accepted inbound is held (unless the app no longer takes it). Nothing is deleted; `approve` restores it. |
 | Inbound, from outside | `sudo ufw delete allow in on eno1 to any port 25 proto tcp` | New :25 connections from the internet are dropped. Senders retry for days, so nothing is lost; mailto unsubscribes wait with them. If :25 stays shut for long, drop `JKBASE_MAIL_INBOUND_MX` (restart) so new marketing mail stops naming the mailto address. |
@@ -561,6 +561,11 @@ back to `OK`. Undo: `DeleteAlarms`, `Unsubscribe`, `DeleteTopic`.
 | DNS token | roll or delete it in Cloudflare | The reconciler retries with backoff; nothing breaks. |
 
 Turn it back on in the reverse order: the server's settings, then enable and start the sockets, then the service, then ufw.
+
+**After lifting a pause, wait a minute before sending.** The server accepts mail at once, but tells SES up to about 30 s
+later (one provisioning pass per 30 s). Until then SES answers `MessageRejected`, which the edge takes as final: the
+mail log says `failed`, and nothing is retried. Seen on production on 2026-12-29 with two test messages; to be fixed in
+the code. The pass has run when `jkbase`'s log shows `mail provisioning pass` with `pause_changes` above 0.
 
 **Why not simply remove `50-mail.conf`?** Two side effects, read from the code (2026-12-29), to be fixed there:
 - Without the suffix the server falls back to `m.<domain>` and replaces its one stored mail identity
@@ -591,8 +596,7 @@ Turn it back on in the reverse order: the server's settings, then enable and sta
   Then run `./tools/deploy-server.sh ubuntu@54.39.17.150` from Joe's machine. Its `git pull` is
   then a no-op, so the server is built from the same commit as the edge. Never run the deploy alone
   on a commit that changes the edge/server protocol.
-- Update §9's M6 row and the Overboard epic, and keep the DLQ alarm's runbook link true.
-- Write the journal entry (it's a first: mail live on jkbase).
+- Keep the DLQ alarm's runbook link true.
 
 ## Record
 
@@ -614,4 +618,19 @@ All times UTC, 2026-12-29.
 | Rehearsal 3 | Step 6.1 and the whole edge's switch-off, against that server (05:46) | The edge started, answered on :25 through the server, outlived a restart of the server, restarted, and stopped cleanly. Not covered: AWS, a VM on :587, systemd 255. |
 | 10 | SNS topic and both alarms | Created and read back. The e-mail subscription waits for Joe's click. |
 
-Not run yet: 1, 3.4, 4, 6 (ufw and the edge), the rest of 7, 8, 9, the test alarm, 11.
+| 4 | Settings written 07:09:51, restart 07:11:26 | DNS provider ready, 4 records created, 0 failed. Certificate for `mx.jkbase.app` arrived (to 2027-03-29). SES identity for `unsub.m.jkhost.app` created 07:16:37. |
+| 1 | Edge built from `9f597abb`, in a checkout of its own (`~/jkbase-mail-src`), not `~/jkbase` | 3 min 56 s. The server went to the same commit at 07:24:01. |
+| 3.4 | Units installed (07:30:13) | Verified; the drop-in differs from the unit only by the submission flags. |
+| 6.1 | Edge started and enabled (07:30:24) | All three units active, right addresses, STARTTLS certificate installed, no errors, `jkbase` untouched. |
+| 6.2 | ufw opened for port 25 (about 07:32) | 4 of 6 outside places connected; 2 timed out. A foreign recipient gets `550 relay not permitted`. |
+| 7.1 to 7.4 | App deployed, mail approved, domain added and verified, outbound approved (07:32 to 07:34) | SES tenants and identity created, 3 records published, 0 failed. SES's own DKIM and MAIL FROM status wasn't read. |
+| 7.5 | Simulator sends (07:36 and 07:37) | `delivery` and `bounce` in the mail log; the bounce address is suppressed. |
+| 7.6 | Marketing to the simulator (07:39) | Delivered. The `List-Unsubscribe` headers weren't read. |
+| 7.7, 8 | The app to its own address, by the API and by :587 (07:37) | Both arrived signed (`sig ok`), with SPF, DKIM (`d=mailtest.joeleaver.com`) and DMARC passing. An address not in `recipients` gets `550`. SES also mails a bounce notice to the `from` address, so the app gets those too. |
+| 9 | :587 from the app's VM (07:37) | `250 2.0.0 queued`, delivered. From the host itself: nothing. Not tried: an unapproved project's VM. |
+| 11 | Global pause on and off (07:38) | On: sends get 401. Off: the first two messages were rejected by SES for good (see step 11). Fine from 07:39 on. |
+| 11 | Whole edge stopped and started (07:38) | All ports closed, `mail.jkbase.app` answered 502, clean stop; back in seconds, same `jkbase` process. |
+
+Not run: the test alarm (it waits for Joe's click), a message to a real inbox or from Gmail (optional, Joe's), and on
+production the other rows of step 11: per-project pause, revoke, closing ufw, disabling the units, the server side
+(rehearsed in the lab only) and the DNS token.
