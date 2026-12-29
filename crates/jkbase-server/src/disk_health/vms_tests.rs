@@ -27,6 +27,12 @@ async fn a_vm_at_rest_is_asked_at_its_own_address() {
     // The stand-in's empty body isn't an agent's.
     assert_eq!(vms.ask(&vm, 41).await, Answer::Odd);
     assert!(guest.was_asked("/_jkbase/health?disk=41 "));
+    // It is off the VM's bill, both ways.
+    let own = host.plat().await.own_traffic.take();
+    assert!(
+        own.len() == 1 && own[APP].0 > 0 && own[APP].1 > 0,
+        "{own:?}"
+    );
     // Another VM by the same name.
     host.plat().await.vm_incarnations.commit(APP);
     assert!(!vms.is_same(&vm).await && !vms.is_unchanged(&vm).await);

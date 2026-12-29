@@ -18,7 +18,7 @@ async fn asked<F: Future<Output = ()> + Send + 'static>(
         }
     });
     let began = std::time::Instant::now();
-    let said = ask(&addr, 7).await;
+    let (said, _) = ask(&addr, 7).await;
     assert!(began.elapsed() < ANSWER_WAIT + Duration::from_secs(3));
     task.abort();
     said
@@ -128,7 +128,10 @@ async fn a_guest_that_stalls_or_floods_is_cut_off() {
     let gone = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = gone.local_addr().unwrap().to_string();
     drop(gone);
-    assert_eq!(ask(&addr, 7).await, Answer::Silent);
+    let (said, cost) = ask(&addr, 7).await;
+    assert_eq!(said, Answer::Silent);
+    // A SYN and a reset.
+    assert_eq!(cost, (54, 54));
 }
 
 /// Nothing of a question that ran out of time stays: the guest sees its connection closed.
@@ -136,11 +139,39 @@ async fn a_guest_that_stalls_or_floods_is_cut_off() {
 async fn no_connection_outlasts_the_question() {
     let agent = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = agent.local_addr().unwrap().to_string();
-    let (said, mut conn) = tokio::join!(ask(&addr, 7), async { agent.accept().await.unwrap().0 });
+    let ((said, cost), mut conn) =
+        tokio::join!(ask(&addr, 7), async { agent.accept().await.unwrap().0 });
     assert_eq!(said, Answer::Silent);
     let mut all = vec![];
     let end = tokio::time::timeout(Duration::from_secs(10), conn.read_to_end(&mut all));
     assert!(end.await.is_ok(), "still open");
+    // Its SYN, the ACK, the question and the end. Without timestamps the headers are smaller.
+    let (least, most) = (4 * 54, 4 * 66 + 8);
+    let tx = cost.1 - all.len() as u64;
+    assert!(!all.is_empty() && (least..=most).contains(&tx), "{cost:?}");
+}
+
+/// What it cost is what went both ways, with the headers and a frame more or less.
+#[tokio::test]
+async fn an_answers_bytes_and_headers_are_counted() {
+    let agent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = agent.local_addr().unwrap().to_string();
+    let body = r#"{"disk":null}"#.to_string() + &" ".repeat(3000);
+    let n = body.len();
+    let said = format!("HTTP/1.1 200 OK\r\ncontent-length: {n}\r\n\r\n{body}");
+    let serve = async {
+        let mut conn = agent.accept().await.unwrap().0;
+        let mut head = [0; 4096];
+        let asked = conn.read(&mut head).await.unwrap();
+        conn.write_all(said.as_bytes()).await.unwrap();
+        (asked as u64, conn)
+    };
+    let ((answer, (rx, tx)), (asked, _conn)) = tokio::join!(ask(&addr, 7), serve);
+    assert_eq!(answer, Answer::NoDisk);
+    // Three to five frames each way.
+    let headers = 3 * 54..=5 * 66 + 8;
+    assert!(headers.contains(&(rx - said.len() as u64)), "{rx}");
+    assert!(headers.contains(&(tx - asked)), "{tx}");
 }
 
 #[tokio::test]
