@@ -7,7 +7,7 @@
 //! secret. The DB stays loopback-only and the admin token never leaves the guest.
 
 use crate::db_backup_prune::prune;
-use crate::db_backup_store::BackupStore;
+use crate::db_backup_store::{BackupStore, MAX_DB_BACKUP_BYTES};
 use crate::log_shipper::LogShipper;
 use crate::platform::PlatformState;
 use crate::wake::wake_db_reach;
@@ -20,10 +20,6 @@ use std::time::Duration;
 use tokio::sync::{Mutex, OwnedSemaphorePermit};
 use tracing::{info, warn};
 
-/// Hard cap on a backup tar the agent may relay + the host stages ([RB3]). The tar is roughly
-/// the DB's on-disk size (bounded by the RWO data disk); this ceiling fails a runaway/garbage
-/// stream fast, well before it could exhaust host disk under the concurrency bound below.
-pub(crate) const MAX_DB_BACKUP_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// How long an agent may take to answer a backup's request and begin its stream. The engine
 /// answers before it freezes a snapshot and syncs it to its disk, so that time counts against the
 /// stream's own limit, not this one. With that limit, below [`Store::BACKUP_STALE_MS`].

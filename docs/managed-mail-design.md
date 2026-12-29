@@ -567,7 +567,7 @@ build found a reason to differ):**
 - **Firewall.** `JKRUNFW` accepts `172.16.0.1:587` from the bridge, and the weak-host rule drops
   it from any other interface (`tools/setup-bridge.sh`; `setup-bridge.test.sh` proves a guest
   connects, an off-bridge source doesn't, and the rule is what stops it).
-- **Proven on-box** (`build_orchestrator/onbox/mail_submission.rs`): a real microVM on `jkbr0`
+- **Proven on-box** (`build_onbox/mail_submission.rs`): a real microVM on `jkbr0`
   (`setup_tap`: bridge, port isolation, source guard) submits from its own Bun code; the send is
   its project's and reaches the backend with the directive header stripped; its own key is
   accepted, another project's refused; the same address as a DB VM's or nobody's is refused at the

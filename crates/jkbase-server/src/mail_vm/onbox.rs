@@ -119,7 +119,7 @@ async fn server() {
         &data,
         Platform {
             domain: "onbox.example".into(),
-            source: super::source::SourceOffer {
+            source: crate::layer_plan::SourceOffer {
                 published: None,
                 unpublished: std::env::var("JKB_ONBOX_SOURCE")
                     .ok()

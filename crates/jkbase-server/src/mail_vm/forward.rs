@@ -7,20 +7,20 @@
 //! so that a removal comes after its last write.
 
 use super::keeper::{Keeper, blocked};
-use super::places;
+use super::places::{self, sync_parent};
 use super::room::Reserved;
 use super::stop;
-use super::upgrade::{self, Kept, inode, sync_parent};
+use super::upgrade::{self, Kept, inode};
 use super::versions::Reached;
 use crate::data_disk::end_copy_for_good;
 use crate::layer_plan::{self, LayerPlan};
 use crate::platform::unix_now;
-use crate::sparse;
 use crate::vm_identity::{VmRole, vm_id};
 use crate::vm_lock::VmGuard;
 use anyhow::{Context, Result, ensure};
 use jkbase_common::storage;
 use jkbase_control::store::{MailboxPlane, Store, UpgradeMove};
+use jkbase_substrate::sparse;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex as SyncMutex;

@@ -35,6 +35,9 @@ use crate::vm_role::{VmRole, vm_id};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+/// Data disk size (MiB) created on first use for projects that declare volumes.
+pub const DATA_DISK_MIB: u64 = 1024;
+
 /// How a data disk counts toward a footprint (see the module docs).
 #[derive(Clone, Copy)]
 enum DiskView {

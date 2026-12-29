@@ -104,7 +104,7 @@ mod tests {
             .with_writer(OneLine(move || k.clone()))
             .finish();
         let evil = "x\n\u{1b}[2m2026-01-01T00:00:00Z\u{1b}[0m forged\r\0y\n";
-        let log = crate::test_log::capture(sub);
+        let log = jkbase_test_log::capture(sub);
         tracing::info!(project = %evil, error = ?evil, "failed: {evil}");
         tracing::info!(target: "jkbase_x", project = %"p", "VM awake");
         drop(log);
@@ -127,7 +127,7 @@ mod tests {
         let sub = tracing_subscriber::fmt()
             .with_writer(OneLine(move || k.clone()))
             .finish();
-        let _on = crate::test_log::capture(sub);
+        let _on = jkbase_test_log::capture(sub);
         let two_more = SIGN_OF_LIFE * 2 + Duration::from_secs(1);
         assert!(
             tokio::time::timeout(two_more, sign_of_life())

@@ -388,6 +388,14 @@ impl Store {
             .unwrap_or(DEFAULT_QUOTA))
     }
 
+    /// The project's storage quota in bytes, the ceiling for its data disk. A store error falls
+    /// back to the platform default quota.
+    pub fn storage_cap_bytes(&self, project_id: &str) -> u64 {
+        self.get_quota(project_id)
+            .map(|q| q.storage_bytes_max)
+            .unwrap_or(DEFAULT_QUOTA.storage_bytes_max)
+    }
+
     /// Every project's override, by project id. A row that can't be read is an error of its own:
     /// the others still count.
     pub fn list_quota_overrides(&self) -> Result<Vec<(String, Result<QuotaLimits>)>> {
