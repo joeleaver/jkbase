@@ -276,8 +276,8 @@ pub(crate) struct Args {
     #[arg(long, env = "JKBASE_CDN_KEY_FILE")]
     pub(crate) cdn_key_file: Option<PathBuf>,
 
-    /// The name CDN zones fetch files from. It must lead straight to this server, and never be a
-    /// name that is itself served through a zone. Set together with the key file.
+    /// The name CDN zones fetch files from: `cdn-origin.<domain>`. It must lead straight to this
+    /// server. Set together with the key file; needs the files address, TLS and Cloudflare DNS too.
     #[arg(long, env = "JKBASE_CDN_ORIGIN_HOST")]
     pub(crate) cdn_origin_host: Option<String>,
 

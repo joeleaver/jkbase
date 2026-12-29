@@ -31,7 +31,7 @@ use crate::slow_remote::config::SlowTargets;
 use anyhow::{Context, Result, ensure};
 use fetch::Staging;
 use install::Places;
-use jkbase_control::store::{BackupCopy, Store};
+use jkbase_control::store::{BackupCopy, CDN_MARK_FILE, CdnPurge, Store};
 use jkbase_objectstore::{BackupCopyReader, NamedObject, ObjectStore};
 use jkbase_s3::S3Client;
 use jkbase_seal::{HostKey, Identity};
@@ -245,6 +245,7 @@ pub(crate) async fn restore(
     req.done(Step::Kept)?;
     install::move_aside(&places, &st.root, &marker)?;
     req.done(Step::MovedAside)?;
+    purge_cdn(control, data_dir, &req)?;
     install::exchange_roots(&places, &marker)?;
     req.done(Step::Exchanged)?;
     let replaced = install::finish(control, &places, &picked.project, &marker, &req).await?;
@@ -255,6 +256,16 @@ pub(crate) async fn restore(
         slow,
         replaced,
     }))
+}
+
+/// The CDN may have files the copy lacks, or others under the same names. The purge goes out when
+/// the server starts again; before the exchange, as nothing would make up for it after a crash.
+fn purge_cdn(control: &Store, data_dir: &Path, req: &Request<'_>) -> Result<()> {
+    if control.cdn_zone_of(req.project)?.is_some() {
+        control.cdn_use_mark(&data_dir.join(CDN_MARK_FILE), req.now)?;
+        control.cdn_add_purge(req.project, CdnPurge::Everything)?;
+    }
+    Ok(())
 }
 
 /// The live index's sequence number, 0 if there is none to read: the store may be lost or

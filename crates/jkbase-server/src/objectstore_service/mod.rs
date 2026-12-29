@@ -170,6 +170,10 @@ impl ObjectStoreService {
                 self.control.clone(),
                 project_id.to_string(),
             )),
+            on_object_changed: Some(crate::cdn_files::changed_hook(
+                self.control.clone(),
+                project_id.to_string(),
+            )),
         }
     }
 
