@@ -194,7 +194,8 @@ async fn a_vm_that_stalls_holds_up_no_other() {
     assert_eq!(checks.records.sizes().0, 1);
 }
 
-/// While the file is there no VM is asked, and a question on its way ends; without it they are again.
+/// While the file is there, or can't be looked for, no VM is asked. A question on its way goes on to its
+/// end, and until then its VM isn't asked again.
 #[tokio::test]
 async fn a_file_turns_it_off_and_on_again() {
     let host = Host::new();
@@ -216,10 +217,21 @@ async fn a_file_turns_it_off_and_on_again() {
         stalls.was_asked("disk=") && other.was_asked("disk=")
     })
     .await;
-    std::fs::write(&file, "").unwrap();
-    until("the one that stalls ends", async || {
+    // A link to itself.
+    std::os::unix::fs::symlink(&file, &file).unwrap();
+    until("the other's ends", async || {
         checks.round().await;
-        checks.asked.is_empty() && checks.askers.is_empty()
+        checks.askers.len() == 1
+    })
+    .await;
+    assert!(checks.is_off);
+    std::fs::remove_file(&file).unwrap();
+    checks.round().await;
+    assert!(checks.is_off && checks.askers.len() == 1);
+    checks.asked.abort_all();
+    until("it is on again", async || {
+        checks.round().await;
+        !checks.is_off
     })
     .await;
 }

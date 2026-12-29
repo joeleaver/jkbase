@@ -107,18 +107,21 @@ impl Checks {
     }
 
     async fn look_for_the_switch(&mut self) {
-        // Where nobody can say, as while the host's disk hangs, it stays as it was.
+        // With no answer in time, as while the host's disk hangs, it stays as it was.
         let is_off = self.vms.is_turned_off().await.unwrap_or(self.is_off);
-        if is_off == self.is_off {
+        // The last questions go on to their end, and only then are there new ones: never two for one VM.
+        if is_off == self.is_off || (self.is_off && !self.askers.is_empty()) {
             return;
         }
         self.is_off = is_off;
         if is_off {
-            self.asked.abort_all();
-            warn!("disk check: turned off by the file {}", vms::OFF_FILE);
+            warn!(
+                "disk check: off, as {} is in the data directory or can't be looked for",
+                vms::OFF_FILE
+            );
         } else {
             // What was so before says nothing about the time between.
-            self.records = Records::new();
+            self.records.forget_vms();
             info!("disk check: turned on again");
         }
     }

@@ -156,6 +156,11 @@ impl Records {
         }
     }
 
+    /// Every VM is a new one. The day's counts and the limits on lines stay.
+    pub(super) fn forget_vms(&mut self) {
+        self.vms.clear();
+    }
+
     /// Which of the `running` VMs to ask now. One is in it once until [`Self::note`] or
     /// [`Self::given_up`]. Whatever doesn't run any more is forgotten. `spread`: a random part of what it
     /// is given.

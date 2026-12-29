@@ -31,7 +31,8 @@ use tokio::time::{Instant, timeout};
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 /// For what is read from memory unless the host's disk hangs.
 const READ_WAIT: Duration = Duration::from_secs(5);
-/// In the data directory. While it is there nobody is asked. The operator makes and removes it.
+/// In the data directory. While it is there, whatever it is, nobody is asked. The operator makes and
+/// removes it.
 pub(super) const OFF_FILE: &str = "disk-health-off";
 const FIRECRACKER_WAIT: Duration = Duration::from_secs(2);
 
@@ -81,11 +82,15 @@ impl Vms {
         plat.ok().map(Seen)
     }
 
-    /// Whether the operator turned the check off. `None` if nobody can say just now.
+    /// Whether the operator turned the check off. An error is a yes: off is the safe side. `None` if there
+    /// is no answer in time.
     pub(super) async fn is_turned_off(&self) -> Option<bool> {
         let file = self.plat().await?.data_dir.join(OFF_FILE);
-        let look = move || file.try_exists().ok();
-        self.aside.run("off".into(), READ_WAIT, look).await?
+        let look = move || match std::fs::symlink_metadata(file) {
+            Ok(_) => true,
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        };
+        self.aside.run("off".into(), READ_WAIT, look).await
     }
 
     /// Every VM that runs with a data disk, and which one it is. `None` if nobody can say just now.
