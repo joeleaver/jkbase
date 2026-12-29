@@ -109,6 +109,8 @@ pub(crate) const EMPTY_SHA256: &str =
 
 /// How many times an idempotent request is retried after a 5xx, a 429 or a network error.
 pub(crate) const RETRIES: u32 = 4;
+/// The wait before the first retry; each later one is four times as long.
+const FIRST_WAIT: Duration = Duration::from_millis(250);
 
 pub struct S3Client {
     cfg: S3Config,
@@ -122,6 +124,7 @@ pub struct S3Client {
     /// would end any upload that takes longer than it. [`stall`] watches these instead.
     http_files: reqwest::Client,
     stall: Duration,
+    first_wait: Duration,
     /// What reading the files it sends, and writing those it fetches, waits for.
     limit: ReadLimit,
     /// Files larger than this go up in parts ([`S3Client::with_multipart`]).
@@ -204,6 +207,7 @@ impl S3Client {
             http,
             http_files,
             stall,
+            first_wait: FIRST_WAIT,
             limit: ReadLimit::none(),
             multipart_above: objects::SINGLE_PUT_MAX,
             part_size: multipart::PART,
@@ -233,6 +237,18 @@ impl S3Client {
         self
     }
 
+    /// Retry as often as ever, with shorter waits.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_first_wait(mut self, wait: Duration) -> Self {
+        self.first_wait = wait;
+        self
+    }
+
+    /// About how long it waits before its first retry, for callers with retries of their own.
+    pub fn first_wait(&self) -> Duration {
+        self.first_wait
+    }
+
     pub fn bucket(&self) -> &str {
         &self.cfg.bucket
     }
@@ -258,7 +274,7 @@ impl S3Client {
             match self.send_once(&req).await {
                 Err(e) if e.is_retryable() && attempt < RETRIES => {
                     attempt += 1;
-                    let wait = backoff(attempt);
+                    let wait = backoff(self.first_wait, attempt);
                     tracing::debug!(error = %e, attempt, "s3 request failed; retrying");
                     tokio::time::sleep(wait).await;
                 }
@@ -360,11 +376,11 @@ async fn answered(resp: reqwest::Response) -> Result<reqwest::Response> {
     Err(Error::api(status, &text))
 }
 
-/// Exponential, with jitter so a fleet of retries doesn't arrive in step: 250 ms, 1 s, 4 s,
-/// 16 s, each scaled by 0.5..1.5.
-pub(crate) fn backoff(attempt: u32) -> Duration {
+/// Exponential, with jitter so a fleet of retries doesn't arrive in step: `first`, then
+/// four times as long each time (250 ms, 1 s, 4 s, 16 s), each scaled by 0.5..1.5.
+pub(crate) fn backoff(first: Duration, attempt: u32) -> Duration {
     use std::hash::{BuildHasher, Hasher};
-    let base = 250 * 4u64.pow(attempt - 1);
+    let base = first.as_millis() as u64 * 4u64.pow(attempt - 1);
     let r = std::collections::hash_map::RandomState::new()
         .build_hasher()
         .finish();
@@ -499,7 +515,7 @@ mod tests {
     fn backoff_is_jittered_around_its_base() {
         for attempt in 1..=RETRIES {
             let base = 250 * 4u64.pow(attempt - 1);
-            let w = backoff(attempt).as_millis() as u64;
+            let w = backoff(FIRST_WAIT, attempt).as_millis() as u64;
             assert!(w >= base / 2 && w < base / 2 + base, "{attempt}: {w}");
         }
     }

@@ -33,7 +33,6 @@ use jkbase_seal::{DataKey, ObjectId, SealError};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 /// Most parts fetched at once: each is on disk sealed until it is opened, beside what it opened to.
 const FETCHES: usize = 8;
@@ -90,8 +89,8 @@ fn judge(e: BackupError) -> Failed {
     }
 }
 
-/// Run `f` until it gives a verdict, or the provider failed [`TRIES`] times.
-async fn tries<T, F>(mut f: impl FnMut() -> F) -> Result<T, Failed>
+/// Run `f` until it gives a verdict, or the provider (`s3`) failed [`TRIES`] times.
+async fn tries<T, F>(s3: &S3Client, mut f: impl FnMut() -> F) -> Result<T, Failed>
 where
     F: Future<Output = jkbase_backup::Result<T>>,
 {
@@ -114,7 +113,7 @@ where
         if !passing || n == TRIES {
             return Err(judge(e));
         }
-        tokio::time::sleep(Duration::from_millis(250 << n)).await;
+        tokio::time::sleep(s3.first_wait() * (1 << n)).await;
         n += 1;
     }
 }
@@ -206,7 +205,7 @@ pub(crate) async fn fetch_main(
     what: &str,
 ) -> Result<()> {
     let fetch = || fetch_file(own, main, scratch, dst);
-    whole(main, room, what, fetch).await
+    whole(own, main, room, what, fetch).await
 }
 
 /// As [`fetch_main`], for a disk image: its zeros become holes, but there must be room for all of it.
@@ -218,11 +217,12 @@ pub(crate) async fn fetch_disk(
     room: Room<'_>,
 ) -> Result<()> {
     let fetch = || fetch_disk_image(own, main, scratch, dst);
-    whole(main, room, "disk image", fetch).await
+    whole(own, main, room, "disk image", fetch).await
 }
 
 /// `fetch` the file `main`, `what` it is, while there is room for it.
 async fn whole<F>(
+    s3: &S3Client,
     main: &FileRef,
     room: Room<'_>,
     what: &str,
@@ -233,7 +233,7 @@ where
 {
     room.ensure(room.to_fetch(main.data_size, main.sealed_size))?;
     tokio::select! {
-        done = tries(fetch) => done.map_err(needed(what)),
+        done = tries(s3, fetch) => done.map_err(needed(what)),
         low = room.watch() => Err(low),
     }
 }
@@ -278,9 +278,11 @@ pub(crate) async fn open_copy(
         }
         Opener::Recovery(identity) => {
             let row = &picked.copy;
-            let sealed = tries(|| fetch_envelope(own, &row.record.name, &row.record.version_id))
-                .await
-                .map_err(needed("record"))?;
+            let sealed = tries(own, || {
+                fetch_envelope(own, &row.record.name, &row.record.version_id)
+            })
+            .await
+            .map_err(needed("record"))?;
             let record = open_record(identity, &sealed)
                 .context("opening the copy's record (is this the recovery key?)")?;
             let main = record.main().context("a record with no main file")?.clone();
@@ -392,12 +394,12 @@ async fn fetch_list(
     if schedule == jkbase_backup::CopySchedule::Hourly
         && let Some(hourly) = from.hourly
     {
-        match tries(|| fetch_part_list(hourly, l, scratch)).await {
+        match tries(hourly, || fetch_part_list(hourly, l, scratch)).await {
             Err(Failed::Lost(_)) => {}
             r => return r,
         }
     }
-    tries(|| fetch_part_list(from.nightly, l, scratch)).await
+    tries(from.nightly, || fetch_part_list(from.nightly, l, scratch)).await
 }
 
 /// Fetch `files` into the staged root, as many at once as the disk has room for ([`FETCHES`] at
@@ -462,7 +464,7 @@ async fn fetch_part(s3: &S3Client, st: &Staging, segment: &str, f: &FileRef) -> 
     let abort = |e: anyhow::Error| Failed::Abort(e);
     let dst = ObjectStore::segment_path(&st.root, segment).map_err(|e| abort(e.into()))?;
     let opened = st.scratch.join(segment);
-    tries(|| fetch_file(s3, f, &st.scratch, &opened)).await?;
+    tries(s3, || fetch_file(s3, f, &st.scratch, &opened)).await?;
     if let Some(fan) = dst.parent() {
         std::fs::create_dir_all(fan).map_err(|e| abort(e.into()))?;
     }

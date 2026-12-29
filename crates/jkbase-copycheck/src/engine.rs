@@ -35,6 +35,8 @@ pub struct Engine {
     at: SocketAddr,
     /// It opened the backup and answered.
     served: bool,
+    /// [`DYING`], or less in a test.
+    dying: Duration,
 }
 
 impl Engine {
@@ -68,6 +70,7 @@ impl Engine {
             log,
             at: HTTP,
             served: false,
+            dying: DYING,
         })
     }
 
@@ -75,7 +78,7 @@ impl Engine {
     pub fn judge(&mut self, m: &Manifest, data: &Path) -> Result<(), Stop> {
         let judged = self.read_all(m, data);
         if judged.is_err()
-            && let Some(status) = self.gone_within(DYING)?
+            && let Some(status) = self.gone_within(self.dying)?
         {
             // Whatever a dying engine left half said is not about the copy.
             return Err(self.ended(status));
