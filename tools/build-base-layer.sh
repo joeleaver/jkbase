@@ -35,8 +35,16 @@
 # ONLY=stalwart tools/build-base-layer.sh — the same for the managed-mailbox server's layer,
 # `runtimes.stalwart`, from $STALWART_BUILD as tools/stalwart/build.sh leaves it. A full bake
 # keeps the store's entry as it is: the server takes a build of its own (docs/mail-layer.md).
+#
+# ROOTLESS=1, with ONLY=... — bake without sudo. Those stages are all the caller's own files, so the
+# blob is the same; only fs-verity on this store's copy is left out (`fs_verity: false`).
 set -euo pipefail
 ONLY="${ONLY:-}"
+ROOTLESS="${ROOTLESS:-}"
+if [ -n "$ROOTLESS" ] && [ -z "$ONLY" ]; then
+    echo "ROOTLESS needs ONLY: the base has files that only root can read" >&2
+    exit 1
+fi
 case "$ONLY" in ""|rhypedb|stalwart) ;; *) echo "ONLY must be empty, 'rhypedb' or 'stalwart' (got '$ONLY')" >&2; exit 1 ;; esac
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -122,8 +130,13 @@ pack_layer() {
     # still come from the stage — see pin_stage_mtimes) + -U (UUID pinned) for a
     # reproducible, content-stable blob. Run as root: the trusted base preserves Wolfi's
     # intended perms (some dirs are non-readable to a non-owner), which root can still read.
-    sudo mkfs.erofs -zlz4hc --all-root -T 0 --mkfs-time -U "$uuid" "$tmp" "$stage" >/dev/null
-    sudo chown "$(id -u):$(id -g)" "$tmp"
+    local mkfs=(mkfs.erofs -zlz4hc --all-root -T 0 --mkfs-time -U "$uuid" "$tmp" "$stage")
+    if [ -n "$ROOTLESS" ]; then
+        "${mkfs[@]}" >/dev/null
+    else
+        sudo "${mkfs[@]}" >/dev/null
+        sudo chown "$(id -u):$(id -g)" "$tmp"
+    fi
 
     # --- dm-verity: append a Merkle hash tree so the in-guest agent can integrity-verify
     # EVERY block read of this SHARED layer (a poisoned base/runtime would hit every
@@ -162,7 +175,7 @@ pack_layer() {
     install -Dm0444 "$tmp" "$STORE/$PACK_FILE"
     # fs-verity: defense-in-depth on the host blob; harmless if the store fs lacks
     # the verity feature — the sha256 digest is the actual integrity guarantee.
-    if sudo fsverity enable "$STORE/$PACK_FILE" >/dev/null 2>&1; then
+    if [ -z "$ROOTLESS" ] && sudo fsverity enable "$STORE/$PACK_FILE" >/dev/null 2>&1; then
         PACK_VERITY=true
     else
         PACK_VERITY=false
