@@ -1,7 +1,7 @@
 //! Against the real provider (OVH, us-east-va), ignored by default:
 //!
 //! ```sh
-//! cargo test -p jkbase-server slow_remote::tests::live -- --ignored
+//! cargo test -p jkbase-storage slow_remote::tests::live -- --ignored
 //! ```
 //!
 //! Reads `~/.jkbase-dev/slow-tier-s3.env` (`SLOW_S3_ACCESS_KEY`, `SLOW_S3_SECRET_KEY`,

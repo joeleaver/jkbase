@@ -145,7 +145,7 @@ fn debug_never_shows_the_value() {
     assert!(!said.contains("hunter2"), "{said}");
 }
 
-const TAKE: &str = "secret_file::tests::taking_a_secret_leaves_no_child_with_it";
+const TAKE: &str = "tests::taking_a_secret_leaves_no_child_with_it";
 
 /// In a process of its own: the environment is shared by every test in this one.
 #[test]
