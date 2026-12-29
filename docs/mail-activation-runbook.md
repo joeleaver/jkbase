@@ -561,8 +561,9 @@ Turn it back on in the reverse order: enable and start the sockets, then the ser
 
 ## After activation
 
-- **Stopping `jkbase` to work on it: stop the edge first** (the three units of step 11's "whole edge"). The edge's unit
-  has `Wants=jkbase.service`, so starting the edge, or systemd restarting it after a crash, starts a stopped `jkbase` too.
+- **Restoring the control store: stop the edge first** (the three units of step 11's "whole edge"), so that no mail is
+  judged against a store that is being replaced. The edge doesn't start a stopped `jkbase`: its unit only orders itself
+  after it (`After=`, since PR 347).
 - **Upgrades: the edge first, never the server first.** A new `jkbase-server` with an old edge
   loses mail. The old edge has already answered `250` to the sender (so the sender won't retry), and
   then the new server rejects what the old edge hands it (PR #174, edge trust). So upgrade the edge
@@ -593,8 +594,10 @@ All times UTC, 2026-12-29.
 | 3.2 | User `jkbase-mail` (uid 995), the two SES key files | Both `600 root`, 2 `AWS_` lines each. |
 | 3.3 | The resolver under the edge's sandbox | Gmail's MX came back. |
 | 6.2 | Port 25 from outside, before anything was opened (about 04:35) | Three places timed out and no packet arrived: the OVH rule was not in effect. |
+| 6.2 | The same after the OVH rule was made (about 04:55) | Packets from three places reached `eno1`; ufw, still closed, dropped them. |
+| 3.5 | Events queue retention (04:50) | 1209600, read back. The queue and its DLQ were empty. |
 | 5 | A record for `mx.jkbase.app` | In place. |
 | 7.1 | Project `mail-smoke`, `SMOKE_TOKEN`, DNS records (A, ownership, DMARC), domain verified (about 04:43) | Domain active. App not deployed. |
 | Rehearsal | Steps 3.4 and 6.1 on a test machine (systemd 259) | Units verified; the sockets opened; the edge didn't start (key file mode, above). Step 4 wasn't reached. To be repeated with the fix. |
 
-Not run yet: 1, 3.4, 3.5, 4, 6, the rest of 7, 8 to 11.
+Not run yet: 1, 3.4, 4, 6 (ufw and the edge), the rest of 7, 8 to 11.
