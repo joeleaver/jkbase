@@ -30,6 +30,7 @@ async fn call(
     body: Value,
 ) -> (StatusCode, Value) {
     let app = Router::new()
+        .route("/projects", post(projects::create_project))
         .route("/projects/{id}/domains", post(domains::add_domain))
         .route(
             "/projects/{id}/domains/{domain}",
@@ -174,10 +175,18 @@ async fn ordinary_calls_never_reach_it() {
                 "bounce.jkbase.app",
                 "postmaster",
                 "autodiscover",
+                "files",
+                "Signed.jkbase.app.",
+                "a.files.jkbase.app",
+                "*.files.jkbase.app",
             ] {
                 let url = format!("/projects/{p}/domains");
                 let (s, v) = t(who, "POST", url, j!({"domain": d})).await;
                 assert!(s.is_client_error(), "{d}: {s} {v}");
+            }
+            for name in ["files", "Signed", "mail"] {
+                let (s, v) = t(who, "POST", "/projects".into(), j!({"name": name})).await;
+                assert_eq!(s, StatusCode::CONFLICT, "{name}: {v}");
             }
             for d in ["jkbase.app", "JKBASE.APP.", "docs.jkbase.app", "app"] {
                 let url = format!("/projects/{p}/mail/domains");
