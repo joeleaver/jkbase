@@ -27,6 +27,7 @@ members = [
     "crates/jkbase-cdn",
     "crates/jkbase-storage",
     "crates/jkbase-offsite",
+    "crates/jkbase-layer-plan",
     "crates/jkbase-mail-disk",
     "crates/jkbase-test-log",
     "crates/jkbase-supervise",
@@ -59,6 +60,7 @@ jkbase-backup = { path = "crates/jkbase-backup" }
 jkbase-objectstore = { path = "crates/jkbase-objectstore" }
 jkbase-storage = { path = "crates/jkbase-storage" }
 jkbase-offsite = { path = "crates/jkbase-offsite" }
+jkbase-layer-plan = { path = "crates/jkbase-layer-plan" }
 jkbase-mail-disk = { path = "crates/jkbase-mail-disk" }
 jkbase-test-log = { path = "crates/jkbase-test-log" }
 jkbase-supervise = { path = "crates/jkbase-supervise" }

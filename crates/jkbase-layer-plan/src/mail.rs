@@ -24,7 +24,7 @@ fn beside(image: &Path, kind: &str) -> Result<PathBuf> {
 }
 
 /// What a crash left of those: they may hold a secret. Before anything here makes one.
-pub(crate) fn sweep_mail_temp(images: &Path) -> std::io::Result<()> {
+pub fn sweep_mail_temp(images: &Path) -> std::io::Result<()> {
     let entries = match std::fs::read_dir(images) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         entries => entries?,
@@ -129,7 +129,7 @@ fn plan_of_image(image: &Path) -> Result<Option<LayerPlan>> {
 }
 
 /// The facts `image` was made with; `None` without an image.
-pub(crate) fn mail_facts_of(image: &Path) -> Result<Option<MailboxFacts>> {
+pub fn mail_facts_of(image: &Path) -> Result<Option<MailboxFacts>> {
     if !image.exists() {
         return Ok(None);
     }
@@ -140,7 +140,7 @@ pub(crate) fn mail_facts_of(image: &Path) -> Result<Option<MailboxFacts>> {
 }
 
 /// Make `image` say `facts`; nothing if it does. Only while its VM is down.
-pub(crate) fn write_mail_image(store_dir: &Path, facts: &MailboxFacts, image: &Path) -> Result<()> {
+pub fn write_mail_image(store_dir: &Path, facts: &MailboxFacts, image: &Path) -> Result<()> {
     facts
         .validate()
         .map_err(|e| anyhow::anyhow!("facts for the mail VM: {e}"))?;
@@ -158,11 +158,7 @@ pub(crate) fn write_mail_image(store_dir: &Path, facts: &MailboxFacts, image: &P
 /// Make `image` say `facts` and have the store's layers, whatever it had, also if that can't be read any
 /// more; nothing if it is so. For a restored disk: an upgrade needs a plane that serves, so none could give
 /// it another version while an old one keeps it from serving. Only while its VM is down.
-pub(crate) fn write_newest_mail_image(
-    store_dir: &Path,
-    facts: &MailboxFacts,
-    image: &Path,
-) -> Result<()> {
+pub fn write_newest_mail_image(store_dir: &Path, facts: &MailboxFacts, image: &Path) -> Result<()> {
     let new = plan_from_store(store_dir)?;
     let has = plan_of_image(image).ok().flatten();
     let says = mail_facts_of(image).ok().flatten();
@@ -173,7 +169,7 @@ pub(crate) fn write_newest_mail_image(
 }
 
 /// The store's layers, if they aren't those of `image`, which an upgrade is to give it.
-pub(crate) fn newer_mail_layers(store_dir: &Path, image: &Path) -> Result<Option<LayerPlan>> {
+pub fn newer_mail_layers(store_dir: &Path, image: &Path) -> Result<Option<LayerPlan>> {
     let has = plan_of_image(image)?.context("the mail VM has no image")?;
     let new = plan_from_store(store_dir)?;
     // By content address.
@@ -181,11 +177,7 @@ pub(crate) fn newer_mail_layers(store_dir: &Path, image: &Path) -> Result<Option
 }
 
 /// Make `image` say `facts` and have the layers of `plan`, whatever it had. Only while its VM is down.
-pub(crate) fn write_new_mail_image(
-    plan: &LayerPlan,
-    facts: &MailboxFacts,
-    image: &Path,
-) -> Result<()> {
+pub fn write_new_mail_image(plan: &LayerPlan, facts: &MailboxFacts, image: &Path) -> Result<()> {
     facts
         .validate()
         .map_err(|e| anyhow::anyhow!("facts for the mail VM: {e}"))?;
@@ -218,6 +210,9 @@ pub(crate) fn write_new_mail_image(
         .context("sync the directory of the mail VMs' images")
 }
 
+#[cfg(any(test, feature = "test-support"))]
+#[path = "mail_store.rs"]
+pub(super) mod store;
 #[cfg(test)]
 #[path = "mail_tests.rs"]
-pub(super) mod tests;
+mod tests;

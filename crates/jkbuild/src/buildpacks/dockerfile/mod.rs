@@ -5,7 +5,7 @@
 //! user-authored Dockerfile *server-side* with `buildah` and emits ONE
 //! self-contained `App` layer that is the whole merged image rootfs. The runtime
 //! runs it in single-layer "image/self" mode (no base/runtime stacking) — see
-//! `jkbase-server::layer_plan`.
+//! `jkbase_layer_plan`.
 //!
 //! Phase split, dictated by the host-enforced network seal:
 //! - [`fetch`](DockerfileBuildpack::fetch) runs the ENTIRE `buildah build`

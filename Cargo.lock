@@ -3196,6 +3196,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "jkbase-layer-plan"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "jkbase-common",
+ "jkbase-orch",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
 name = "jkbase-mail"
 version = "0.2.1"
 dependencies = [
@@ -3500,6 +3513,7 @@ dependencies = [
  "jkbase-cdn",
  "jkbase-common",
  "jkbase-control",
+ "jkbase-layer-plan",
  "jkbase-mail",
  "jkbase-mail-admin",
  "jkbase-mail-disk",

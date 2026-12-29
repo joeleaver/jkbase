@@ -33,7 +33,7 @@ pub fn read_layer_paths(metadata_image: &Path) -> Vec<PathBuf> {
 /// failure, distinct from `Ok(empty)` for an absent image / no-layers project. The
 /// boot-time baselayers GC relies on this distinction: an unreadable layer map must
 /// NOT be treated as "references nothing" (that could reap a blob still in use).
-pub(crate) fn try_read_layer_paths(metadata_image: &Path) -> Result<Vec<PathBuf>> {
+pub fn try_read_layer_paths(metadata_image: &Path) -> Result<Vec<PathBuf>> {
     if !metadata_image.exists() {
         return Ok(Vec::new());
     }
