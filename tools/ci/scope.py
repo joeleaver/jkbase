@@ -12,7 +12,8 @@ Prints `key=value` lines for $GITHUB_OUTPUT:
   packages   the same crates by name, for targets.py; empty when every test runs.
   rust       false when no Rust crate is selected: no test is built, while clippy still runs.
   substrate  true when jkbase-substrate is selected, so its feature-gated backends run too.
-  slow       true on a PR that selects a crate with slow tests (slow-tests.txt): they run too.
+  slow       true when a selected crate has slow tests (slow-tests.txt), and on every push: they run too.
+  slow_packages  those crates by name, for targets.py; empty when every slow test runs.
   ops        true when a path outside the crates changed, and on every push: the tests of the host
              scripts and systemd units run.
 
@@ -167,15 +168,15 @@ def docs_only(base, root):
 
 def scope(mode, base, root):
     if mode == "push":
-        return {"docs_only": False, "packages": None, "slow": False, "ops": True}
+        return {"docs_only": False, "packages": None, "slow": None, "ops": True}
     files = changed_files(base)
     if not files:
         # An empty diff is not "docs only": it is a state this script doesn't expect. Run it all.
-        return {"docs_only": False, "packages": None, "slow": True, "ops": True}
+        return {"docs_only": False, "packages": None, "slow": None, "ops": True}
     compiled_md = included_markdown(root)
     code = [f for f in files if not is_doc(f, compiled_md, root)]
     if not code:
-        return {"docs_only": True, "packages": set(), "slow": False, "ops": False}
+        return {"docs_only": True, "packages": set(), "slow": set(), "ops": False}
     pkgs = workspace(root)
     selected = {owner(f, pkgs) for f in code} - {None}
     selected |= {name for f in code for prefix, name in READ_BY if f.startswith(prefix)}
@@ -183,23 +184,23 @@ def scope(mode, base, root):
     return {
         "docs_only": False,
         "packages": selected,
-        "slow": any(crate in selected for crate, _ in slow.listed()),
+        "slow": selected & {crate for crate, _ in slow.listed()},
         "ops": any(not f.startswith(NOT_OPS) for f in code),
     }
 
 
 def render(s):
-    pkgs = s["packages"]  # None: all of them
+    pkgs, slow_pkgs = s["packages"], s["slow"]  # None: all of them
     out = {
         "docs_only": s["docs_only"],
         "rust": pkgs is None or bool(pkgs),
         "substrate": pkgs is None or "jkbase-substrate" in pkgs,
-        "slow": s["slow"],
+        "slow": slow_pkgs is None or bool(slow_pkgs),
         "ops": s["ops"],
     }
     tests = "all()" if pkgs is None else " | ".join(f"package(={p})" for p in sorted(pkgs))
-    names = "" if pkgs is None else " ".join(sorted(pkgs))
-    return {k: str(v).lower() for k, v in out.items()} | {"tests": tests, "packages": names}
+    names = {"packages": " ".join(sorted(pkgs or ())), "slow_packages": " ".join(sorted(slow_pkgs or ()))}
+    return {k: str(v).lower() for k, v in out.items()} | {"tests": tests} | names
 
 
 def main(argv):

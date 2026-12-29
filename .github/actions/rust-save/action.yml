@@ -13,6 +13,7 @@ runs:
       # would double the cache and saves nothing.
       run: |
         python3 tools/ci/mtimes.py save
+        [ ! -d target/debug/deps ] || python3 tools/ci/prune.py aside
         find target/debug/incremental -mindepth 1 -maxdepth 1 \
           ! -name 'jkbase_server-*' ! -name 'jkbase_control-*' ! -name 'jkbase_agent-*' -exec rm -rf {} +
         du -sh target/debug/*
@@ -26,3 +27,6 @@ runs:
           ~/.cargo/registry/cache
           ~/.cargo/git/db
         key: ${{ inputs.cache }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'sdk/rust/Cargo.toml', 'rust-toolchain.toml', '.github/workflows/ci.yml') }}-${{ github.sha }}
+    - shell: bash
+      if: always() && github.ref == 'refs/heads/develop' && github.event_name == 'push'
+      run: "[ ! -d target-aside ] || python3 tools/ci/prune.py back"
