@@ -871,12 +871,16 @@ first check of each four weeks and in any after a bad one.
   Two things were made to look older in the store, as nobody waits for them: the last copy's time, a day back, so that the next was due in
   the hold; and that deletion, 40 days back, so that its purge was overdue.
 
-  From the start of `restore-disk` to a sign-in it took 131 s, 100 s of them `restore-disk`, for a nearly empty mailbox.
+  From the start of `restore-disk` to a sign-in it took 134 s, 102 s of them `restore-disk`, for a nearly empty mailbox. That is the full run
+  that passed, on commit `b2b9e742`, before `restore-disk --replace` could end a VM. With the hold's guard in the copy job taken out on
+  purpose, a run failed at that round: a copy had begun in the hold.
 - **What that didn't show:**
   - the server as it is shipped: what `main.rs` starts, in which order and with what, isn't covered, as the test's process starts the copy
     job, the keeper of the VMs and the ports itself. The checks of senders and the delivery provider were stand-ins;
-  - a machine that really restarts. `restore-disk` rightly refused while the dead VM's loop device had the lost disk; the run let it go by hand
-    (`losetup -d`), where the runbook asks for a restart. The dead VM's network device, cgroup and rules stayed as well;
+  - a machine that really restarts. The run deleted the disk's file, and `restore-disk` rightly refused while the dead VM's loop device still
+    had it; the run let that go by hand (`losetup -d`). For a deleted disk the runbook says: save what is on it, then restart the machine.
+    The dead VM's network device, cgroup and rules stayed as well;
+  - `--mail --replace`, which does it without a restart when the disk's file is still there: its rehearsal is a separate PR;
   - a provider's own bucket: the copies were in a stand-in on the same machine;
   - a mailbox of real size, and how long that takes;
   - a mail program that had the mail before the loss: that the numbers below change wasn't looked at, nor what a client does then;
