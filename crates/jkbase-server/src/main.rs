@@ -33,6 +33,7 @@ mod disk_sleep;
 mod disk_sweep;
 mod disk_sweep_jail;
 mod dns_forwarder;
+mod files_limits;
 mod ha_lease;
 mod ha_placement;
 mod handoff;

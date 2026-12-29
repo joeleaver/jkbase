@@ -25,6 +25,8 @@ fn partial_quota_set_preserves_unspecified_caps() {
         mail_received_per_day: 2000,
         slow_storage_bytes_max: 7 * GIB,
         slow_read_bytes_per_month: 3 * GIB,
+        files_requests_per_sec: None,
+        files_downloads: None,
     };
 
     // Admin raises ONLY bandwidth (above default); every other cap omitted.

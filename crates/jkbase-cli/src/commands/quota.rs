@@ -8,7 +8,8 @@
 //! tenant attempt is refused by the server, and the server's reason is printed rather than
 //! a bare status. The slow storage tier's limits (`--set-slow-storage-gib`,
 //! `--set-slow-read-gib-per-month`) are operator-only for the same reason: they spend our
-//! provider bill.
+//! provider bill. So are the public files address's (`--set-files-requests-per-sec`,
+//! `--set-files-downloads`), which spend what every project's visitors share.
 
 use super::resolve_project_id;
 use super::usage::{GIB, fmt_bytes};
@@ -27,6 +28,8 @@ pub(super) struct QuotaSet {
     pub mail_received_per_day: Option<u64>,
     pub slow_storage_gib: Option<f64>,
     pub slow_read_gib_per_month: Option<f64>,
+    pub files_requests_per_sec: Option<u32>,
+    pub files_downloads: Option<u32>,
 }
 
 impl QuotaSet {
@@ -83,6 +86,12 @@ impl QuotaSet {
                 "slow_read_bytes_per_month".into(),
                 gib_bytes("--set-slow-read-gib-per-month", g)?.into(),
             );
+        }
+        if let Some(n) = self.files_requests_per_sec {
+            body.insert("files_requests_per_sec".into(), n.into());
+        }
+        if let Some(n) = self.files_downloads {
+            body.insert("files_downloads".into(), n.into());
         }
         Ok(body)
     }
@@ -199,6 +208,10 @@ pub(super) async fn run_quota(
         fmt_bytes(v["slow_read_bytes_per_month"].as_u64().unwrap_or(0))
     );
     println!(
+        "  Files address: {}",
+        files_line(&v["files_requests_per_sec"], &v["files_downloads"])
+    );
+    println!(
         "  Source:        {}",
         if v["overridden"].as_bool().unwrap_or(false) {
             "per-project override"
@@ -248,6 +261,20 @@ fn capped_notes(
         ));
     }
     notes
+}
+
+/// The public files address's limits, each `null` (or absent, from a server predating it) when
+/// the project has the default.
+fn files_line(requests: &serde_json::Value, downloads: &serde_json::Value) -> String {
+    let or_default = |v: &serde_json::Value| match v.as_u64() {
+        Some(n) => n.to_string(),
+        None => "server default".into(),
+    };
+    format!(
+        "requests a second: {}; downloads at once: {}",
+        or_default(requests),
+        or_default(downloads)
+    )
 }
 
 /// The slow-tier cap; `0` (or absent, from a server predating it) means the tier is off.
