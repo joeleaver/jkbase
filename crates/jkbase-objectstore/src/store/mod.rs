@@ -38,7 +38,7 @@ pub use backup_types::{
     MAX_NOT_BACKED_UP_LISTED, MarkOutcome, NotBackedUp, OverdueFiles, PendingSend, SentSegment,
     SettlePage, UnnamedSegment, ViewPart, WaitingFile, WaitingFiles, WaitingPage,
 };
-pub use body::ObjectBody;
+pub use body::{LocalObject, ObjectBody};
 pub use error::ObjectError;
 pub(crate) use ids::{new_id, now_secs};
 pub use restore::NamedObject;

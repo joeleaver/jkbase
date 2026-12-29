@@ -3,6 +3,7 @@ use super::tier_types::RemoteReader;
 use crate::index::SegRef;
 use crate::segments::{ByteStream, SegmentStore};
 use futures_util::{StreamExt, TryStreamExt};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// An object's bytes as of the moment it was looked up: its segment manifest, pinned.
@@ -18,7 +19,28 @@ pub struct ObjectBody {
     pub(super) pin: PinGuard,
 }
 
+/// An object's bytes as local files, pinned like the [`ObjectBody`] they come from: while this
+/// lives none of them is deleted, and a segment is never rewritten.
+pub struct LocalObject {
+    /// In order: a file, and how many bytes it holds.
+    pub parts: Vec<(PathBuf, u64)>,
+    _pin: PinGuard,
+}
+
 impl ObjectBody {
+    /// The files the object is in, for a reader with disk limits of its own. `None` if any of it
+    /// is not on this host.
+    pub fn local(self) -> Option<LocalObject> {
+        let parts = self.segments.iter().map(|s| match s.remote {
+            Some(_) => None,
+            None => Some((self.store.local_file(&s.id)?, s.size)),
+        });
+        Some(LocalObject {
+            parts: parts.collect::<Option<_>>()?,
+            _pin: self.pin,
+        })
+    }
+
     /// Stream bytes `[start, start + len)` of the object, each segment from its tier. The
     /// caller bounds the range by the object's size (it has already promised the client a
     /// Content-Length).
