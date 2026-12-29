@@ -76,6 +76,8 @@ fn a_running_vms_disk_is_replaced_and_its_neighbour_runs_on() {
 
     // Its disk is deleted under it: the command names the device, and what the runbook then has typed
     // finds the VM on it, and leaves a whole copy.
+    // It counts anew: every file must be of this run, or the ones from before look newer.
+    wait_for(&log, newest + 41);
     std::fs::remove_file(&disk).unwrap();
     let r = real.rt.block_on(l.run(&replace));
     let names = format!("in use ({})", on.0.display());
