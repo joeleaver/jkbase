@@ -5,7 +5,7 @@
 use super::*;
 use crate::ha_lease::DISK_LEASE_TTL;
 use crate::hibernate::{Why, hibernate_if_free};
-use crate::vm_test_host::{ATTACH, Disk, Guest, Host, SOON, project, until};
+use crate::vm_test_host::{ATTACH, Disk, Guest, Host, SOON, project, skip, until};
 use std::sync::atomic::Ordering::SeqCst;
 
 const START: &str = "/actions";
@@ -301,7 +301,8 @@ async fn a_busy_vm_without_a_route_is_not_restarted() {
     h.unroute(id).await;
     let (woken, ()) = tokio::join!(h.wake(id), async {
         until("probed", async || guest.was_asked("/_jkbase/health")).await;
-        tokio::time::sleep(Duration::from_millis(2500)).await;
+        // The probe's 2 s, and most of the pause before the next.
+        skip(Duration::from_millis(2900)).await;
         guest.let_go();
     });
     assert_eq!(woken.unwrap(), ip);

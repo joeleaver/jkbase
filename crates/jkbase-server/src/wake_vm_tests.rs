@@ -1,13 +1,16 @@
 //! Wakes whose visitor leaves, meets another, or finds a VM that runs without a route.
 
 use super::*;
-use crate::vm_test_host::{AGENT, ATTACH, Guest, Host, until};
+use crate::vm_test_host::{AGENT, ATTACH, Guest, Host, skip, until};
 use crate::wake::wake_db_reach;
 use jkbase_control::store::{DomainKind, DomainRecord, DomainStatus};
 use jkbase_proxy::WakeError;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
+
+/// Most of the 10 s for which an agent that refuses is tried.
+const MOST_TRIES: Duration = Duration::from_millis(9800);
 
 /// Firecracker's request to start the guest.
 const START: &str = "/actions";
@@ -193,6 +196,7 @@ async fn a_new_databases_slot_waits_for_its_boot_or_goes() {
 async fn a_committed_vm_whose_agent_never_answers_is_stopped() {
     let a = App::cold("wvt-silent", &[]).await;
     a.visitor_leaves("running", async || a.runs().await).await;
+    skip(MOST_TRIES).await;
     assert_cleaned_up(&a).await;
 }
 
@@ -223,6 +227,11 @@ async fn a_running_vm_without_a_route_is_routed() {
 async fn a_running_vm_without_a_route_that_is_silent_is_restarted() {
     let a = App::unrouted("wvt-unrouted-dead").await;
     let woken = tokio::spawn(a.wake());
+    until("at work", async || {
+        a.h.plat().await.vm_locks.try_lock(a.id).is_none()
+    })
+    .await;
+    skip(MOST_TRIES).await;
     until("started again", async || a.h.starts() == 1).await;
     a.guest.agent_up();
     assert_eq!(woken.await.unwrap().unwrap(), a.ip);
