@@ -27,6 +27,12 @@ pub(super) fn by() -> By<'static> {
     }
 }
 
+/// Every project's domain is its name and `.example`.
+fn project_at(address: &str) -> &str {
+    let (_, domain) = address.split_once('@').expect(address);
+    domain.strip_suffix(".example").expect(address)
+}
+
 /// The server's part: the loop that main.rs starts for the accounts, and what the API does.
 pub(super) struct Accounts {
     store: Store,
@@ -70,15 +76,16 @@ impl Accounts {
             }
             ("mailbox", address) => {
                 let free = Default::default();
-                let made = self
-                    .store
-                    .add_mailbox("shop", by(), address, None, free, now);
+                let made =
+                    self.store
+                        .add_mailbox(project_at(address), by(), address, None, free, now);
                 json!(made.unwrap().err().map(|e| format!("{e:?}")))
             }
             // Its row, and whether the ports are shut.
             ("row", address) => {
-                let plane = self.store.mailbox_plane("shop").unwrap().unwrap();
-                let rows = self.store.list_mailboxes("shop").unwrap().unwrap();
+                let project = project_at(address);
+                let plane = self.store.mailbox_plane(project).unwrap().unwrap();
+                let rows = self.store.list_mailboxes(project).unwrap().unwrap();
                 let m = rows.iter().find(|m| m.address == address).unwrap();
                 json!({
                     "id": m.id, "there": m.vm_account_id.is_some(), "revision": m.revision,
@@ -90,9 +97,11 @@ impl Accounts {
                 let back = self.store.restore_mailbox("shop", by(), address, now);
                 json!(back.unwrap().err().map(|e| format!("{e:?}")))
             }
-            ("password", mailbox_id) => {
+            // Of the shop's, unless a project is named after it.
+            ("password", of) => {
+                let (mailbox_id, project) = of.split_once(' ').unwrap_or((of, "shop"));
                 let what = PasswordRequest {
-                    project_id: "shop".into(),
+                    project_id: project.into(),
                     tenant_id: "t1".into(),
                     operator: false,
                     mailbox_id: mailbox_id.into(),

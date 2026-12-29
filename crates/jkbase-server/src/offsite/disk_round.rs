@@ -35,7 +35,8 @@
 //! One with more in use than can be read in time ([`DiskLimits::readable`]) is refused before it is
 //! frozen, an error at once, and looked at again after [`LAST_RETRY`]: it won't get smaller by itself.
 //! What is no failure (backups turned off, no disk, today's copies sent) is looked at again a
-//! [`TICK`] later. While a snapshot that is neither lane's is in place nothing is copied, and nobody is
+//! [`TICK`] later; that the day's copies are sent, or that a mail disk is in between, is logged once a day
+//! for each disk ([`DiskState::to_say`]). While a snapshot that is neither lane's is in place nothing is copied, and nobody is
 //! blamed; an error says so every hour that lasts ([`Stuck`]).
 //!
 //! In memory alone: after a restart all that is due is tried at once, in turn. Only an upload that
@@ -80,6 +81,8 @@ const FIRST_RETRY: Duration = Duration::from_secs(5 * 60);
 const LAST_RETRY: Duration = Duration::from_secs(12 * 60 * 60);
 /// How long nothing could be copied before that is an error, and between two of those.
 const STUCK: Duration = Duration::from_secs(60 * 60);
+/// Between two times that the same disk is said to be put off for the same reason.
+const SAY_PUT_OFF: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How long a disk waits after its `nth` failure in a row, from 1.
 fn retry_after(nth: u32) -> Duration {
@@ -177,6 +180,8 @@ struct Stuck {
 pub(crate) struct DiskState {
     pub(super) shared: Shared,
     waits: RefCell<HashMap<ItemId, Wait>>,
+    /// When a disk was last said to be put off, and why.
+    put_off_said: RefCell<HashMap<(ItemId, Skip), Instant>>,
     /// The lane of each disk that was found due, until it is copied.
     sizes: RefCell<HashMap<ItemId, Size>>,
     /// The large lane was handed a disk.
@@ -355,9 +360,12 @@ impl Worker {
                         }
                         Outcome::Skipped(Skip::Grown) => state.hand_over(item),
                         Outcome::Skipped(
-                            Skip::Off | Skip::NoDisk | Skip::Allowance | Skip::InBetween,
+                            why @ (Skip::Off | Skip::NoDisk | Skip::Allowance | Skip::InBetween),
                         ) => {
                             state.put_off(item, self.tick);
+                            if let Some(why) = state.to_say(item, why, Instant::now()) {
+                                info!(project = %pid, item = %item, why, "off-host disk copy is due and put off");
+                            }
                         }
                     }
                 }
@@ -553,6 +561,8 @@ impl DiskState {
         let live: HashSet<ItemId> = on.iter().map(|d| d.item).collect();
         self.waits.borrow_mut().retain(|i, _| live.contains(i));
         self.sizes.borrow_mut().retain(|i, _| live.contains(i));
+        let mut said = self.put_off_said.borrow_mut();
+        said.retain(|(i, _), _| live.contains(i));
         let mut stamps = self.shared.stamps.borrow_mut();
         stamps.retain(|i, _| live.contains(i));
     }
@@ -584,6 +594,25 @@ impl DiskState {
         let failures = waits.get(&item).map_or(0, |w| w.failures);
         let until = Instant::now() + by;
         waits.insert(item, Wait { until, failures });
+    }
+
+    /// The reason to log for a disk that is due and was put off at `now` for `why`, if that is one its copy
+    /// waits for and it wasn't said in the last day.
+    fn to_say(&self, item: ItemId, why: Skip, now: Instant) -> Option<&'static str> {
+        let words = match why {
+            Skip::Allowance => {
+                "the day's copies are sent, of this disk or of all its owner's of its kind, those turned off or deleted included"
+            }
+            Skip::InBetween => "an upgrade or a restore of its mail server isn't through",
+            _ => return None,
+        };
+        let mut said = self.put_off_said.borrow_mut();
+        let last = said.get(&(item, why));
+        if last.is_some_and(|at| now - *at < SAY_PUT_OFF) {
+            return None;
+        }
+        said.insert((item, why), now);
+        Some(words)
     }
 
     /// Let what waits be tried now.

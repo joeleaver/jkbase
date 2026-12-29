@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Mail backups from end to end in real microVMs (crates/jkbase-server/src/mail_vm/onbox/rehearsal.rs): copy,
-# check, loss, restore, sign-in. On a test machine only: needs KVM, systemd, sudo and, in $P:
+# check, loss, restore, sign-in; a ruined disk replaced under its VM. On a test machine only: needs KVM, systemd, sudo and, in $P:
 #   vmlinux.bin, release-v1.15.1-x86_64/, baselayers/ (the base layer), stalwart/ (docs/mail-layer.md, "Bake")
 set -euo pipefail
 cd "$(dirname "$0")/.."
