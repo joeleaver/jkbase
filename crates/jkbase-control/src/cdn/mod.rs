@@ -116,7 +116,8 @@ pub enum Retired {
     /// Nothing is wrong: resolvers may have the old answer until about then.
     Until(u64),
     /// Its zones on record are stopped, but the name isn't let go of while the CDN is held: by the
-    /// copy another zone may be free or parked that was given to it since, and answers to the name.
+    /// copy another zone may be free, or not there at all, that was given to it since and answers to
+    /// the name.
     Held,
 }
 

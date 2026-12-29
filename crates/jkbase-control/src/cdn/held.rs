@@ -170,7 +170,12 @@ impl Cdn {
         let budget = match a.held.filter(|h| h.line == line).and_then(|h| h.budget) {
             // Lower for good if it was set lower: the cap goes down with it, and not up again.
             Some(_) => left.budget,
-            None => self.shown_budget(zone, a, read, left.elsewhere)?,
+            // One set since the restore already lowers the cap, and it isn't raised again.
+            None => {
+                let shown = self.shown_budget(zone, a, read, left.elsewhere)?;
+                let set = self.store.cdn_budget(&a.owner)?.filter(|b| !b.outdated);
+                set.map_or(shown, |b| b.bytes.min(shown))
+            }
         };
         let a = self.change(zone, &a.owner, |a| {
             a.hostname = read.hostnames.first().map(|h| h.name.clone());

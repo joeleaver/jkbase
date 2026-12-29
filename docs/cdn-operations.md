@@ -173,9 +173,10 @@ A zone whose first check failed was never ours to change: the server writes noth
 deleted. If it serves, the log says so at once. Look what it is before deleting it.
 
 **Without a CDN key on the server,** a deleted project that has a zone keeps its name until the key is back; one without is deleted as ever. After a
-restore, a zone that is free by the copy may have been given to the deleted project since and answer to its name. Nobody can look without the key, so
-the name is freed all the same, and the log has an `ALARM` with those zones: look at them in the provider's dashboard, and stop one in use as in
-"After restoring the control store", step 2. With the key back, the server reports them itself.
+restore, a zone that is free by the copy, or was entered after it was made, may have been given to the deleted project since and answer to its name.
+Nobody can look without the key, so the name is freed all the same, and the log has an `ALARM` with the free ones (a warning if the copy has no zones
+at all). Look at those, and at any zone missing from the records, in the provider's dashboard, and stop one in use as in "After restoring the control
+store", step 2. With the key back, the server reports those on its records itself; a missing one only once it is entered again.
 
 ## Damaged records
 

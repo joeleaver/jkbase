@@ -237,26 +237,34 @@ pub(super) async fn finish_retiring(
     }
     let read = || {
         let used = !retiring(&state.store, id)?.is_empty();
-        let mut maybe = Vec::new();
-        // Of the zones on record, only one that is free by the copy can have become this project's
-        // since: the others are somebody's for good, or parked (P0-CDN-4).
-        if matches!(state.store.cdn_hold()?, CdnHold::Restored { .. }) {
-            let rows = state.store.cdn_zones()?.into_iter();
-            maybe.extend(rows.filter_map(|r| (r.state == CdnZoneState::Free).then_some(r.zone_id)));
-        }
-        anyhow::Ok((used, maybe))
+        let held = matches!(state.store.cdn_hold()?, CdnHold::Restored { .. });
+        let zones = if held {
+            state.store.cdn_zones()?
+        } else {
+            Vec::new()
+        };
+        anyhow::Ok((used, held, zones))
     };
-    let (used, maybe) = read().map_err(|e| e.to_string())?;
+    let (used, held, zones) = read().map_err(|e| e.to_string())?;
     if used {
         return Err(
             "the project has a CDN zone, and this server isn't configured to reach it".into(),
         );
     }
-    // No reason to keep the name: without a key nothing here could ever end that.
-    if !maybe.is_empty() {
-        tracing::error!(project_id = %id, zones = ?maybe, "cdn: ALARM: a deleted project's name is \
-            free again, and one of these zones may answer to it: they are free by a restored copy, and \
-            without --cdn-key-file nobody can look (docs/cdn-operations.md, \"Deleting a project\")");
+    // No reason to keep the name: without a key nothing here could ever end that. Of the zones on
+    // record, only one that is free by the copy can have become this project's since: the others are
+    // somebody's for good, or parked (P0-CDN-4). So can one entered after the copy was made.
+    if held && !zones.is_empty() {
+        let free = zones.iter().filter(|r| r.state == CdnZoneState::Free);
+        let free: Vec<_> = free.map(|r| r.zone_id).collect();
+        tracing::error!(project_id = %id, ?free, "cdn: ALARM: a deleted project's name is free \
+            again, and a zone may still answer to it: one of these, free by a restored copy, or one \
+            entered since the copy was made. Without --cdn-key-file nobody can look \
+            (docs/cdn-operations.md, \"Deleting a project\")");
+    } else if held {
+        tracing::warn!(project_id = %id, "cdn: a deleted project's name is free again. If this \
+            server used a CDN after the restored copy was made, a zone may still answer to it \
+            (docs/cdn-operations.md, \"Deleting a project\")");
     }
     Ok(Retired::Done)
 }

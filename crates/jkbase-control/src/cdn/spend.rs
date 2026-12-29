@@ -409,7 +409,8 @@ impl Cdn {
                 let short = !open || a.over_budget || self.budget(&a)? < bytes;
                 let used = self.store.cdn_spent(owner, now)?.used_bytes();
                 let waits = held && on && short && bytes > used;
-                return Ok(problem.or_else(|| why.filter(|_| waits).map(raise_waits)));
+                let waiting = if open { raise_waits } else { opening_waits };
+                return Ok(problem.or_else(|| why.filter(|_| waits).map(waiting)));
             }
         }
         Ok(None)
@@ -418,6 +419,12 @@ impl Cdn {
 
 fn raise_waits(why: &str) -> CdnTrouble {
     CdnTrouble::Waiting(format!("the zone's limit isn't raised yet: {why}"))
+}
+
+fn opening_waits(why: &str) -> CdnTrouble {
+    CdnTrouble::Waiting(format!(
+        "it is on record, but the zone isn't open, and gets it when it is: {why}"
+    ))
 }
 
 /// Record a budget. With what was spent of it this month.
