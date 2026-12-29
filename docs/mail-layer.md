@@ -16,8 +16,8 @@ tools/ship-stalwart-layer.sh <host>
    dependency's source, and how to build it. The same commit gives the same bytes. The checkout is
    the operator's; a clone of jkbase alone can't make a mail layer, and says so.
 2. **Build:** from the archive only, offline, into a static program. `check-program.sh` refuses one
-   with enterprise features or that isn't static. `build.json` records the commit and the hashes of
-   the archive and the program.
+   with enterprise features, that isn't static, or whose memory allocator doesn't have our settings.
+   `build.json` records the commit and the hashes of the archive and the program.
 3. **Layer:** `/opt/stalwart` as `stage.sh` lays it out, put in the store as `runtimes.stalwart`.
    The entry also has `engine_version`, `source_commit` and `source_sha256`. A full bake keeps it.
 
