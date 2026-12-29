@@ -193,6 +193,11 @@ impl Walk<'_, '_> {
         let mut unlisted = false;
         loop {
             let (batch, more) = self.list(dir, kind, from, first, &mut unlisted)?;
+            // Whole projects would be missing. Nothing of this listing is used, so the place is still
+            // right for the next run.
+            if unlisted && kind == Kind::Stores {
+                return Err(Stop::Failed("the stores' folder can't be listed".into()));
+            }
             let Some(last) = batch.last().map(|e| e.key) else {
                 break;
             };
@@ -317,10 +322,6 @@ impl Walk<'_, '_> {
     }
 
     fn error(&mut self) -> Result<(), Stop> {
-        // The stores' own folder has no project to count it under, and nothing would be complete.
-        if self.project.is_empty() {
-            return Err(Stop::Failed("the stores' folder can't be listed".into()));
-        }
         if let Some(c) = self.counts()? {
             c.errors += 1;
         }
