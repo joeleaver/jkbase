@@ -41,4 +41,4 @@ tempfile = "3"
 
 # The operator commands against the control API's own router, which is for Unix only.
 [target.'cfg(unix)'.dev-dependencies]
-jkbase-control = { workspace = true }
+jkbase-control = { workspace = true, features = ["test-support"] }

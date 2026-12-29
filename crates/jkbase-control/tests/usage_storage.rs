@@ -9,7 +9,7 @@ use std::time::Duration;
 use jkbase_control::api::{router, AppState};
 use jkbase_control::auth::{self, ApiToken};
 use jkbase_control::logstore::LogStore;
-use jkbase_control::store::{Project, ProjectState, Store};
+use jkbase_control::store::{Project, ProjectState, Store, UsageSample};
 
 #[tokio::test]
 async fn usage_reports_reserved_storage_with_disks_at_full_size() {
@@ -70,10 +70,16 @@ async fn usage_reports_reserved_storage_with_disks_at_full_size() {
         ("app.db", 200, 2, 20, 777, 6),
         ("app-db", 1000, 1000, 1000, 1000, 1000),
     ] {
-        store
-            .add_usage(row, hour, cpu, rx, tx, storage, 60)
-            .unwrap();
-        store.add_warm_usage(row, hour, warm).unwrap();
+        let sample = UsageSample {
+            row: row.to_string(),
+            generation: None,
+            cpu_jiffies: cpu,
+            rx_bytes: rx,
+            tx_bytes: tx,
+            storage_bytes: storage,
+            warm_seconds: warm,
+        };
+        store.add_sample(&sample, hour, 60);
     }
 
     let state = AppState::new(store, LogStore::new(base.join("logs")), deploy_dir);

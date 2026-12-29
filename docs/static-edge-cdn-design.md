@@ -415,8 +415,9 @@ the purge lands, the edge may still serve its copy, as with any un-publish.
   project's site; the files host serves only data. The CDN zone must pass these headers through unchanged, and
   sets them itself as well, so they hold even if origin is misconfigured.
 - The owner sets `Cache-Control` per object, as the store already supports. Without one, use a short lifetime.
-- Files are streamed by the object-store service. No VM is involved. Byte counting, quota and the
-  concurrent read limits from Part A apply.
+- Files are streamed by the host. No VM is involved. Byte counting, quota and the read limits from Part A apply,
+  in an instance of their own. Lookups run on 4 threads apart, charged to the project's disk budget, because
+  strangers choose the keys. Numbers and what a launch needs: `files-address.md`.
 - `Access-Control-Allow-Origin: *`, no credentials, and `Cross-Origin-Resource-Policy: cross-origin`, so a
   game on another host, including a COEP one, can load them.
 

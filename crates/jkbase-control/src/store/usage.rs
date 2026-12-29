@@ -153,12 +153,12 @@ pub fn month_bounds(now: u64) -> (u64, u64) {
 impl Store {
     // -- Usage (metering rollups) --
 
-    fn usage_key(project_id: &str, hour_epoch: u64) -> String {
+    pub(super) fn usage_key(project_id: &str, hour_epoch: u64) -> String {
         format!("{project_id}:{hour_epoch:020}")
     }
 
-    /// Accumulate one sample's deltas into the project's current hour bucket.
-    #[allow(clippy::too_many_arguments)] // one flat sample row; a struct adds no clarity here
+    /// One row's sample, whether or not it has a project ([`Self::add_usage_rounds`] asks).
+    #[allow(clippy::too_many_arguments)]
     pub fn add_usage(
         &self,
         project_id: &str,
@@ -166,35 +166,20 @@ impl Store {
         cpu_jiffies: u64,
         rx_bytes: u64,
         tx_bytes: u64,
-        storage_bytes_sample: u64,
+        storage_bytes: u64,
         elapsed_secs: u64,
     ) -> Result<()> {
-        let key = Self::usage_key(project_id, hour_epoch);
+        let sample = UsageSample {
+            row: project_id.to_string(),
+            cpu_jiffies,
+            rx_bytes,
+            tx_bytes,
+            storage_bytes,
+            ..Default::default()
+        };
         let txn = self.db.begin_write()?;
-        {
-            let mut table = txn.open_table(USAGE)?;
-            let existing = table.get(key.as_str())?.map(|d| d.value().to_vec());
-            let mut bucket: UsageBucket = match existing {
-                Some(bytes) => serde_json::from_slice(&bytes)?,
-                None => UsageBucket {
-                    project_id: project_id.to_string(),
-                    hour_epoch,
-                    ..Default::default()
-                },
-            };
-            bucket.cpu_jiffies = bucket.cpu_jiffies.saturating_add(cpu_jiffies);
-            bucket.rx_bytes = bucket.rx_bytes.saturating_add(rx_bytes);
-            bucket.tx_bytes = bucket.tx_bytes.saturating_add(tx_bytes);
-            bucket.storage_byte_seconds = bucket
-                .storage_byte_seconds
-                .saturating_add(storage_bytes_sample.saturating_mul(elapsed_secs));
-            bucket.storage_bytes_last = storage_bytes_sample;
-            bucket.sample_count += 1;
-            let out = serde_json::to_vec(&bucket)?;
-            table.insert(key.as_str(), out.as_slice())?;
-        }
-        txn.commit()?;
-        Ok(())
+        sample.add_to(&mut txn.open_table(USAGE)?, hour_epoch, elapsed_secs)?;
+        txn.commit()
     }
 
     /// Add `build_seconds` (build-VM WALL seconds) to a project's hourly bucket.
@@ -221,36 +206,6 @@ impl Store {
                 },
             };
             bucket.build_seconds = bucket.build_seconds.saturating_add(build_seconds);
-            let out = serde_json::to_vec(&bucket)?;
-            table.insert(key.as_str(), out.as_slice())?;
-        }
-        txn.commit()?;
-        Ok(())
-    }
-
-    /// Add `warm_seconds` (DB-attributable warm-time) to a project's hourly bucket.
-    /// Accrued by the metering loop for a `Running` VM held warm by a managed-DB
-    /// relay (`conn_count > 0`), so an idle external DB connection is billed.
-    pub fn add_warm_usage(
-        &self,
-        project_id: &str,
-        hour_epoch: u64,
-        warm_seconds: u64,
-    ) -> Result<()> {
-        let key = Self::usage_key(project_id, hour_epoch);
-        let txn = self.db.begin_write()?;
-        {
-            let mut table = txn.open_table(USAGE)?;
-            let existing = table.get(key.as_str())?.map(|d| d.value().to_vec());
-            let mut bucket: UsageBucket = match existing {
-                Some(bytes) => serde_json::from_slice(&bytes)?,
-                None => UsageBucket {
-                    project_id: project_id.to_string(),
-                    hour_epoch,
-                    ..Default::default()
-                },
-            };
-            bucket.warm_seconds = bucket.warm_seconds.saturating_add(warm_seconds);
             let out = serde_json::to_vec(&bucket)?;
             table.insert(key.as_str(), out.as_slice())?;
         }
