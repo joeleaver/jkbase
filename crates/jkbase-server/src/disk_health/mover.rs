@@ -31,8 +31,8 @@ const BASELINE: Duration = Duration::from_secs(3);
 const BASELINE_MAIL: Duration = LONGEST.saturating_add(Duration::from_secs(30));
 const AGAIN: Duration = Duration::from_secs(1);
 /// From the move, how long its copy and its way back wait at most for what the look finds. Only a guest
-/// that isn't well yet is waited for, and that it hangs is told by then: after [`HANG`], and a few seconds
-/// for the last question.
+/// that isn't well yet is waited for, and that it hangs is told by then, unless somebody was at work on the
+/// VM meanwhile: after [`HANG`], and a few seconds for the last question.
 pub(crate) const SETTLES: Duration = HANG.saturating_add(Duration::from_secs(10));
 /// How long a guest is looked at after the way back.
 const AFTERWARDS: Duration = Duration::from_secs(10 * 60);

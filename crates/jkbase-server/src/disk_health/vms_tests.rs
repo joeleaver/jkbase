@@ -52,6 +52,12 @@ async fn a_vm_in_somebodys_hands_is_left_alone() {
     drop(lock);
     at_rest("the lock").await;
 
+    // Unless it only looks, as at a mail VM's fence.
+    let locks = host.plat().await.vm_locks.clone();
+    let look = locks.try_look(APP).unwrap();
+    at_rest("a look").await;
+    drop(look);
+
     let deploys = host.plat().await.deploying.begin(APP);
     left_alone("deployed").await;
     drop(deploys);
