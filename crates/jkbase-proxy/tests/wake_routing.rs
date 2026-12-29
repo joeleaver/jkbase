@@ -138,6 +138,7 @@ async fn http_wake_uses_the_app_seam_never_the_db_seam() {
         db_max_per_project: 64,
         static_edge: None,
         mail_setup: false,
+        files: None,
         vm_ends: Default::default(),
         mail_dav: None,
     };
@@ -211,6 +212,7 @@ async fn only_a_visit_that_reaches_the_app_counts_as_activity() {
         db_max_per_project: 64,
         static_edge: None,
         mail_setup: false,
+        files: None,
         vm_ends: Default::default(),
         mail_dav: None,
     };

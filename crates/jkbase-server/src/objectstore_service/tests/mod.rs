@@ -12,6 +12,7 @@ mod cache_shed;
 mod console_api;
 mod delete_race;
 mod e2e;
+mod public_files;
 mod quota;
 mod s3_api;
 mod slow_read_meter;

@@ -16,7 +16,7 @@
 //! `DomainTarget`), never to a tenant-chosen name.
 //!
 //! Layout: `resolver` picks a cert by SNI; `platform` issues the platform wildcards
-//! and runs the reconcile loop, `mail` and `mx` add the mail names; `tenant` issues custom-domain / tenant-wildcard certs,
+//! and runs the reconcile loop, `mail` and `mx` add the mail names, `files` the files addresses; `tenant` issues custom-domain / tenant-wildcard certs,
 //! gated by `precheck` (DNS) and `health` (backoff, budgets); `acme` holds the
 //! account and order flows, `cert_files` the on-disk cache; `dns_provider` and
 //! `rfc2136` are the DNS-01 backends.
@@ -24,6 +24,7 @@
 mod acme;
 mod cert_files;
 mod dns_provider;
+mod files;
 mod health;
 mod mail;
 mod mx;
@@ -34,6 +35,7 @@ mod rfc2136;
 mod tenant;
 
 pub use dns_provider::{CloudflareProvider, DnsProvider};
+pub(crate) use files::FILES_LABEL;
 pub use precheck::DnsLookup;
 pub use rfc2136::Rfc2136Provider;
 
@@ -140,6 +142,10 @@ pub struct CertManager {
     mx_enabled: std::sync::atomic::AtomicBool,
     /// Keep the `*.mail.{domain}` cert (the mail ports are on): [`Self::enable_mail_cert`].
     mail_enabled: std::sync::atomic::AtomicBool,
+    /// Keep the `*.files.{domain}` cert: [`Self::enable_files_cert`].
+    files_enabled: std::sync::atomic::AtomicBool,
+    /// Keep the `*.signed.{domain}` cert: [`Self::enable_signed_cert`].
+    signed_enabled: std::sync::atomic::AtomicBool,
 }
 
 impl CertManager {
@@ -161,6 +167,8 @@ impl CertManager {
             wildcard: RwLock::new(None),
             db_wildcard: RwLock::new(None),
             mail_wildcard: RwLock::new(None),
+            files_wildcard: RwLock::new(None),
+            signed_wildcard: RwLock::new(None),
             hosts: RwLock::new(HashMap::new()),
         });
 
@@ -176,9 +184,14 @@ impl CertManager {
             tenant_bucket: Mutex::new(tenant_bucket),
             mx_enabled: std::sync::atomic::AtomicBool::new(false),
             mail_enabled: std::sync::atomic::AtomicBool::new(false),
+            files_enabled: std::sync::atomic::AtomicBool::new(false),
+            signed_enabled: std::sync::atomic::AtomicBool::new(false),
         });
 
-        mgr.ensure_wildcard().await?;
+        // An order may take minutes, so the start waits for one only if nothing valid is cached.
+        if !mgr.starts_with_cached_wildcard() {
+            mgr.ensure_wildcard().await?;
+        }
         // Best-effort: the platform (web hosting) must boot even if the DB-ingress cert
         // can't issue; reconcile retries. Failure leaves the db_wildcard slot None.
         mgr.ensure_db_wildcard().await;

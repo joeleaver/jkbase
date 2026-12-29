@@ -276,3 +276,30 @@ async fn missing_bucket_wins_over_bad_names() {
     ));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The files a reader with its own disk limits gets: the object looked up, whole and in order,
+/// whatever becomes of its key meanwhile.
+#[tokio::test]
+async fn local_files_are_pinned_and_of_the_version_looked_up() {
+    let dir = root("local-files");
+    let s = ObjectStore::open(&dir).unwrap();
+    s.create_bucket("bkt").await.unwrap();
+    s.put_object("bkt", "k", &b"old"[..], "x", None)
+        .await
+        .unwrap();
+    let (meta, body) = s.get_object("bkt", "k").await.unwrap();
+    let local = body.local().unwrap();
+    s.put_object("bkt", "k", &b"newer"[..], "x", None)
+        .await
+        .unwrap();
+    s.delete_object("bkt", "k").await.unwrap();
+    assert_eq!(s.collect_garbage().await.unwrap(), 0, "pinned");
+    let mut all = Vec::new();
+    for (path, size) in &local.parts {
+        let part = std::fs::read(path).unwrap();
+        assert_eq!(part.len() as u64, *size);
+        all.extend(part);
+    }
+    assert_eq!((all.as_slice(), meta.size), (&b"old"[..], 3));
+    let _ = std::fs::remove_dir_all(&dir);
+}
