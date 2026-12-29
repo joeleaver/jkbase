@@ -76,7 +76,7 @@ none of them is required by name, so they may be split or renamed without touchi
 (`.github/actions/rust`; `slow-tests` takes that of `tests`), workspace crates included, so only the changed crates and their dependents
 compile; on a PR, `tests` leaves out the dependents that are programs without a library, such as the server. Cargo goes by file times and a checkout makes every file new, so `tools/ci/mtimes.py` gives
 the files whose content is the same an old time. Only landing runs save it, without the programs
-of integration tests and examples (`tools/ci/prune.py`): 2 GB that a PR would fetch and never use. After a change to
+of integration tests and examples (`tools/ci/prune.py`): 2 GB that a PR would fetch and never use. It also drops the older of the two states the compiler keeps of each crate, which nothing reads. After a change to
 `Cargo.lock`, a `Cargo.toml`, the toolchain or `ci.yml`, the next landing run builds from nothing: a build
 made with a feature since switched off would otherwise pass for new when it is switched on again.
 
