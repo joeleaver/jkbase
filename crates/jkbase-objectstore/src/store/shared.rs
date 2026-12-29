@@ -118,8 +118,8 @@ impl Shared {
     ///
     /// A caller on a lowered thread ([`jkbase_pace::priority`]) queues on its blocking thread, at
     /// normal priority: the permit is handed to whoever is next in the queue, and this project's
-    /// own writes would wait until that one's runtime, at the lowest, got to poll it, and again to
-    /// give it back. Its pool is its own, so the wait takes no thread from tenants.
+    /// own writes would wait until that one's runtime, at the lowest, got to poll it. Its pool is
+    /// its own, so the wait takes no thread from tenants.
     pub(super) async fn ixw<T: Send + 'static>(
         self: &Arc<Self>,
         f: impl FnOnce(&Index) -> Result<T> + Send + 'static,
