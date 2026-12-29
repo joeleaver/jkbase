@@ -183,7 +183,8 @@ impl Keeper {
             about: Platform {
                 domain: args.domain.clone(),
                 source: SourceOffer::new(
-                    args.mail_source_url.clone(),
+                    args.mail_source_url.as_deref(),
+                    args.mail_source_template.clone(),
                     args.mail_unpublished_source.clone(),
                 ),
             },

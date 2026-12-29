@@ -6,9 +6,9 @@
 //! of the source it was built from, and whether anyone can download that. While they can't, the
 //! layer starts for one project alone, the operator's own.
 
-use crate::layer_plan::LayerPlan;
+use crate::layer_plan::{LayerPlan, mail_facts_of, mail_plan, mail_plan_of};
 use anyhow::{Context, Result, bail, ensure};
-use jkbase_common::mailbox::is_source_url;
+use jkbase_common::mailbox::{MailboxFacts, is_source_url};
 use serde::Deserialize;
 use std::path::Path;
 use tracing::{error, warn};
@@ -49,31 +49,92 @@ impl Record {
 /// The operator's two settings about it.
 #[derive(Clone, Default)]
 pub(crate) struct SourceOffer {
-    /// `--mail-source-url`: an address with [`TAG`] in it.
+    /// `--mail-source-template`: an address with [`TAG`] in it.
     pub(crate) published: Option<String>,
     /// `--mail-unpublished-source`: `<project>=<address>`.
     pub(crate) unpublished: Option<String>,
 }
 
 impl SourceOffer {
-    pub(super) fn new(published: Option<String>, unpublished: Option<String>) -> Self {
+    /// `older`: `--mail-source-url`, which servers from before the template use, and this one doesn't.
+    pub(super) fn new(
+        older: Option<&str>,
+        published: Option<String>,
+        unpublished: Option<String>,
+    ) -> Self {
         let offer = Self {
             published,
             unpublished,
         };
-        if let Some(Err(e)) = offer.published.as_ref().map(|_| offer.published_at("v0")) {
-            error!(
-                "JKBASE_MAIL_SOURCE_URL: {e:#}. Mail VMs keep the address they have, and no new one \
-                 starts on a published layer (docs/mail-vm.md, \"The address of the source\")"
-            );
-        }
-        if let Some(Err(e)) = offer.unpublished.as_ref().map(|_| offer.own()) {
-            error!(
-                "JKBASE_MAIL_UNPUBLISHED_SOURCE: {e:#}. Mail VMs keep the address they have, and no new \
-                 one starts on an unpublished layer (docs/mail-vm.md, \"The address of the source\")"
-            );
+        for wrong in offer.wrong(older) {
+            error!("{wrong} (docs/mail-vm.md, \"The address of the source\")");
         }
         offer
+    }
+
+    /// What is wrong with the settings, for the log.
+    fn wrong(&self, older: Option<&str>) -> Vec<String> {
+        const KEPT: &str = "Mail VMs keep the address they have, and no new one starts on";
+        let mut wrong = Vec::new();
+        // With the exception alone nothing is published yet, and nothing is wrong.
+        if (self.published.is_some() || (older.is_some() && self.unpublished.is_none()))
+            && let Err(e) = self.published_at("v0")
+        {
+            wrong.push(format!(
+                "JKBASE_MAIL_SOURCE_TEMPLATE: {e:#}. {KEPT} a published layer"
+            ));
+        }
+        if self.unpublished.is_some()
+            && let Err(e) = self.own()
+        {
+            wrong.push(format!(
+                "JKBASE_MAIL_UNPUBLISHED_SOURCE: {e:#}. {KEPT} an unpublished layer"
+            ));
+        }
+        if (self.published.is_some() || self.unpublished.is_some())
+            && !older.is_some_and(is_source_url)
+        {
+            wrong.push(
+                "JKBASE_MAIL_SOURCE_URL isn't a plain https URL: after going back to an older server no \
+                 mail VM would start"
+                    .into(),
+            );
+        }
+        wrong
+    }
+
+    /// The layers a VM of `project` with `image` is to boot, and what the image says if it has those.
+    ///
+    /// A `restored` disk gets the newest ([`mail_plan`]). If this project may not run that, it stays with
+    /// the image's own: a mailbox isn't down until a source is published.
+    pub(super) fn layers(
+        &self,
+        store_dir: &Path,
+        image: &Path,
+        project: &str,
+        restored: bool,
+    ) -> Result<(LayerPlan, Option<MailboxFacts>)> {
+        let plan = mail_plan(store_dir, image, restored)?;
+        let Some(own) = mail_plan_of(image).ok().flatten() else {
+            return Ok((plan, None));
+        };
+        let facts = || mail_facts_of(image).ok().flatten();
+        if own.layer_paths == plan.layer_paths {
+            return Ok((plan, facts()));
+        }
+        if let Err(e) = self.address(&plan, project) {
+            warn!(%project, "a restored mail disk stays with the layers its VM had, not the newest: {e:#}");
+            return Ok((own, facts()));
+        }
+        Ok((plan, None))
+    }
+
+    /// Whether a restored disk of `project` could boot, whose VM has `image`. Asked before a disk that
+    /// is there gives way to it.
+    pub(crate) fn may_restore(&self, store_dir: &Path, image: &Path, project: &str) -> Result<()> {
+        let (plan, kept) = self.layers(store_dir, image, project, true)?;
+        self.address_or(&plan, project, kept.as_ref().map(|f| f.source_url.as_str()))?;
+        Ok(())
     }
 
     /// Where the version `tag` is published. What a mail VM would refuse is an error here, before a
@@ -82,15 +143,15 @@ impl SourceOffer {
         let address = self
             .published
             .as_ref()
-            .context("the server has no --mail-source-url")?;
+            .context("the server has no --mail-source-template")?;
         ensure!(
             address.contains(TAG),
-            "--mail-source-url has no {TAG} in it, so it names no version"
+            "--mail-source-template has no {TAG} in it, so it names no version"
         );
         let address = address.replace(TAG, tag);
         ensure!(
             is_source_url(&address),
-            "--mail-source-url is not a plain https URL"
+            "--mail-source-template is not a plain https URL"
         );
         Ok(address)
     }
@@ -173,6 +234,13 @@ mod tests {
             published: Some("https://example.com/tag/{tag}".into()),
             unpublished: Some("own=https://example.com/ask".into()),
         };
+        // An older server gives its one setting to the VMs as it is.
+        assert!(offer.wrong(Some("https://example.com/all")).is_empty());
+        for older in [None, Some("https://example.com/tag/{tag}")] {
+            let wrong = offer.wrong(older);
+            assert_eq!(wrong.len(), 1, "{wrong:?}");
+            assert!(wrong[0].contains("JKBASE_MAIL_SOURCE_URL"), "{wrong:?}");
+        }
         for project in ["own", "shop"] {
             let of = |plan| offer.address(plan, project).unwrap();
             assert_eq!(of(&old), "https://example.com/tag/v1.3.1-aaaaaaaaaaaa");

@@ -114,8 +114,8 @@ class SourcePublished(unittest.TestCase):
         self.dir = tmp.name
         with open(os.path.join(self.dir, "curl"), "w") as f:
             f.write(
-                '#!/bin/bash\nfor url; do :; done\nfile="$SERVED/${url##*/}"\n'
-                '[ -f "$file" ] && cat "$file" || exit 22\n'
+                '#!/bin/bash\nwhile [ $# -gt 1 ]; do [ "$1" != -o ] || out="$2"; shift; done\n'
+                'file="$SERVED/${1##*/}"\n[ -f "$file" ] && cat "$file" >"$out" || exit 22\n'
             )
         os.chmod(os.path.join(self.dir, "curl"), 0o755)
 

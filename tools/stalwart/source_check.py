@@ -40,6 +40,8 @@ EXAMPLES = {
     ("CHANGELOG.md", "curl-auth-user"),
     ("crates/smtp-proto/src/response/generate.rs", "generic-api-key"),
 }
+# A library, and as much ours as the rest.
+OUR_LIBRARY = "vendor/rhypedb"
 HOME = re.compile(rb"/home/(?!user\b|stalwart\b)[a-z][a-z0-9_-]*/")
 
 
@@ -148,7 +150,7 @@ def check_files(root):
             if os.path.isabs(target) or target.startswith(".."):
                 yield f"{name}: a link out of the source"
             continue
-        if not ours:
+        if not ours and not name.startswith(OUR_LIBRARY):
             continue
         with open(path, "rb") as f:
             data = f.read()
@@ -170,7 +172,7 @@ def check_libraries(vendor):
 
 
 def check_secrets(root):
-    """gitleaks on all but the libraries, which are published already, test keys and all."""
+    """gitleaks on all but others' libraries, which are published already, test keys and all."""
     with tempfile.TemporaryDirectory() as tmp:
         view, report = os.path.join(tmp, "source"), os.path.join(tmp, "report.json")
         # Its own rules, whatever the source or the environment says.
@@ -180,7 +182,10 @@ def check_secrets(root):
         env = {k: v for k, v in os.environ.items() if not k.startswith("GITLEAKS")}
         # Hard links or copies, not links: gitleaks doesn't follow those.
         subprocess.run(
-            ["rsync", "-a", "--exclude=/vendor", f"--link-dest={root}", f"{root}/", view], check=True
+            ["rsync", "-a", "--include=/vendor/", f"--include=/{OUR_LIBRARY}*/", "--exclude=/vendor/*",
+             # Cargo's hashes, which look like keys.
+             "--exclude=/vendor/*/.cargo-checksum.json",
+             f"--link-dest={root}", f"{root}/", view], check=True
         )
         done = subprocess.run(
             ["gitleaks", "dir", "--no-banner", "--redact", "--exit-code=0", "--config", rules,

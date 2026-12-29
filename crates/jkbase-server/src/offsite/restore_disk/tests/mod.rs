@@ -359,13 +359,16 @@ impl New {
             .finish();
         let _logging = crate::test_log::capture(sub);
         let (data, config) = (self.data(), self.at("backup.toml"));
-        let own = [
+        let mut own = vec![
             command,
             "--data-dir",
             data.to_str().unwrap(),
             "--backup-config",
             config.to_str().unwrap(),
         ];
+        if command == "restore-disk" {
+            own.extend(["--mail-unpublished-source", "shop=https://example.com/ask"]);
+        }
         let argv = own.iter().chain(more).map(Into::into);
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let mut console = Console {

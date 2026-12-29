@@ -152,16 +152,15 @@ async fn prepare(
         (plat.store.clone(), plat.data_dir.clone(), steps)
     };
     let image = vm_paths::metadata_image(&data_dir, vm.id());
-    let (layers, has, newest) = (
+    let (source, layers, has) = (
+        k.about.source.clone(),
         data_dir.join("baselayers"),
         image.clone(),
-        plane.in_restore(),
     );
+    let (project, restored) = (plane.project_id.clone(), plane.in_restore());
     let read = move || {
-        let plan = layer_plan::mail_plan(&layers, &has, newest)?;
-        let same = matches!(layer_plan::mail_plan_of(&has), Ok(Some(p)) if p.layer_paths == plan.layer_paths);
-        let kept = same.then(|| layer_plan::mail_facts_of(&has).ok().flatten());
-        anyhow::Ok((vm, plan, kept.flatten()))
+        let (plan, kept) = source.layers(&layers, &has, &project, restored)?;
+        anyhow::Ok((vm, plan, kept))
     };
     let (vm, plan, kept) = tokio::task::spawn_blocking(read).await??;
     let facts = k.about.facts(&store, plane, &plan, kept.as_ref())?;
@@ -225,6 +224,20 @@ mod tests {
             facts.hold_queue
         };
         let steps = r.permit().await.unwrap();
+        // One this project may not run: it boots with those it has.
+        let newest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(layers.join("platform.json")).unwrap()).unwrap();
+        let newest = newest["runtimes"]["stalwart"]["file"].as_str().unwrap();
+        let record = layers.join(newest).with_extension("source.json");
+        let published = r#"{"version": "1.3.1", "commit": "", "published": true}"#;
+        std::fs::write(&record, published).unwrap();
+        let vm = stop::lock(&r.keeper.platform, "shop").await.unwrap();
+        drop(prepare(&r.keeper, &r.plane(), vm).await.unwrap());
+        assert!(newer_mail_layers(&layers, &image).unwrap().is_some());
+        let held = layer_plan::mail_facts_of(&image).unwrap().unwrap();
+        assert!(held.hold_queue && held.source_url == facts.source_url);
+        std::fs::remove_file(&record).unwrap();
+
         assert!(prepared().await);
         crate::mail_vm::restored::finish(&r.keeper, &r.plane(), steps)
             .await

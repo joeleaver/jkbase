@@ -63,6 +63,8 @@ sed -i '/^# The libraries in vendor\/:$/,$d' "$SRC/.cargo/config.toml"
 # A git of its own: no settings, hooks or ignore rules of this machine or of the source, and the
 # address GitHub gives out in place of a real one. Nor does the time zone go out.
 export TZ=UTC
+# shellcheck disable=SC2046 # names, one a line
+unset $(git rev-parse --local-env-vars)
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_TERMINAL_PROMPT=0
 export GIT_AUTHOR_NAME=jkbase GIT_COMMITTER_NAME=jkbase
 export GIT_AUTHOR_EMAIL=noreply@github.com GIT_COMMITTER_EMAIL=noreply@github.com
