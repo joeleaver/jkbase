@@ -594,7 +594,7 @@ All times UTC, 2026-12-29.
 | 3.3 | The resolver under the edge's sandbox | Gmail's MX came back. |
 | 6.2 | Port 25 from outside, before anything was opened (about 04:35) | Three places timed out and no packet arrived: the OVH rule was not in effect. |
 | 5 | A record for `mx.jkbase.app` | In place. |
-| 7.1 | Project `mail-smoke`, `SMOKE_TOKEN`, DNS records (A, ownership, DMARC), domain verified (04:55) | Domain active. App not deployed. |
+| 7.1 | Project `mail-smoke`, `SMOKE_TOKEN`, DNS records (A, ownership, DMARC), domain verified (about 04:43) | Domain active. App not deployed. |
 | Rehearsal | Steps 3.4 and 6.1 on a test machine (systemd 259) | Units verified; the sockets opened; the edge didn't start (key file mode, above). Step 4 wasn't reached. To be repeated with the fix. |
 
 Not run yet: 1, 3.4, 3.5, 4, 6, the rest of 7, 8 to 11.
