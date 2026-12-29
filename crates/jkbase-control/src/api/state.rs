@@ -427,6 +427,8 @@ pub struct AppState {
     pub disk_on_hold: std::sync::OnceLock<super::mailbox_disks::DiskOnHold>,
     /// Set once whoever exports mailboxes is there. Not set ⇒ no export can begin (503).
     pub mail_exports: std::sync::OnceLock<Arc<dyn super::MailExport>>,
+    /// The CDN, if this server has one (`--cdn-key-file`).
+    pub cdn: Option<Arc<crate::cdn::Cdn>>,
     /// How often setup links may be tried.
     pub(super) setup_limits: super::mailbox_setup::Limits,
     /// Who made accounts lately.
@@ -501,6 +503,7 @@ impl AppState {
             disk_users: Default::default(),
             disk_on_hold: Default::default(),
             mail_exports: Default::default(),
+            cdn: None,
             setup_limits: Default::default(),
             signups: Default::default(),
             mailboxes: false,
@@ -532,7 +535,7 @@ impl AppState {
 
 /// Length-checked constant-time byte comparison, so a near-miss admin token isn't
 /// distinguishable by how long the comparison takes.
-pub(super) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

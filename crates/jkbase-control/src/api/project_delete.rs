@@ -229,6 +229,7 @@ async fn run_cleanup(state: &AppState, id: &str) -> std::result::Result<(), Stri
     if let Some(cb) = &state.db_revoke_callback {
         cb(DbRevokeScope::Project(id.to_string()));
     }
+    f.note("cdn zone", super::cdn::finish_retiring(state, id).await);
     // The row is already tombstoned, so a writer entering from here on fails its ownership
     // re-check; this waits out (or aborts) the ones already inside.
     let drained = drain_writers(state, id, &mut f).await;

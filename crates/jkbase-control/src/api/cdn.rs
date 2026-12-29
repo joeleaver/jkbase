@@ -1,0 +1,194 @@
+//! The CDN's part of the API: what an owner sees of theirs, and what the platform admin sets.
+//!
+//! The budget is money the platform's owner pays, so only the platform admin raises it, and only
+//! they put a project on the CDN. To everybody else those routes answer 404, as a project that
+//! isn't theirs does.
+
+use super::*;
+use crate::cdn::{self, CdnTrouble, retiring};
+use crate::store::CdnRefusal;
+use axum::routing::put;
+use jkbase_common::cdn::{AddCdnZones, CdnBudgetSet, SetCdnBudget, SwitchCdn};
+
+/// Zones entered in one call: each is read at the provider first.
+const ADD_AT_ONCE: usize = 100;
+
+pub(super) fn routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/projects/{id}/cdn", get(get_cdn))
+        .route("/projects/{id}/cdn/budget", put(admin_set_budget))
+        .route("/projects/{id}/cdn/switch", put(admin_switch))
+        .route("/cdn/zones", get(admin_get_pool).post(admin_add_zones))
+}
+
+fn error(status: StatusCode, error: impl Into<String>) -> Response {
+    let error = error.into();
+    (status, Json(ErrorResponse { error })).into_response()
+}
+
+fn internal(e: impl std::fmt::Display) -> Response {
+    error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+
+fn not_offered() -> Response {
+    error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "this server has no CDN (docs/cdn-operations.md)",
+    )
+}
+
+/// `GET /projects/{id}/cdn`.
+async fn get_cdn(
+    State(state): State<Arc<AppState>>,
+    Extension(tenant): Extension<Tenant>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !state.is_admin_request(&headers)
+        && let Err(e) = errors::require_project_owner(&state, &tenant, &id)
+    {
+        return e.into_response();
+    }
+    match cdn::summary(&state.store, state.cdn.is_some(), &id, auth::timestamp()) {
+        Ok(Some(s)) => Json(s).into_response(),
+        Ok(None) => errors::project_not_found(&id),
+        Err(e) => internal(e),
+    }
+}
+
+/// `PUT /projects/{id}/cdn/budget`: in force at the provider when this answers, or it says why
+/// not. A budget can be set before the CDN is switched on, and on a server without one.
+async fn admin_set_budget(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<SetCdnBudget>,
+) -> Response {
+    if !state.is_admin_request(&headers) {
+        return errors::project_not_found(&id);
+    }
+    let (now, bytes) = (auth::timestamp(), req.bytes_per_month);
+    let set = match &state.cdn {
+        Some(cdn) => cdn.set_budget(&id, bytes, now).await,
+        None => record_budget(&state, &id, bytes, now).map_err(CdnTrouble::from),
+    };
+    match set {
+        Ok(Some(set)) => {
+            info!(project = %id, bytes, in_force = set.in_force, "cdn budget set");
+            Json(set).into_response()
+        }
+        Ok(None) => errors::project_not_found(&id),
+        Err(e) => internal(e),
+    }
+}
+
+/// With no CDN configured now.
+fn record_budget(
+    state: &AppState,
+    id: &str,
+    bytes: u64,
+    now: u64,
+) -> anyhow::Result<Option<CdnBudgetSet>> {
+    let Some((_, used_bytes)) = cdn::set_budget(&state.store, id, bytes, now)? else {
+        return Ok(None);
+    };
+    let zone = state.store.cdn_zone_of(id)?;
+    Ok(Some(CdnBudgetSet {
+        budget_bytes: bytes,
+        used_bytes,
+        in_force: zone.is_none(),
+        problem: zone.map(|_| {
+            "the project has a CDN zone, and this server isn't configured to reach it: its limit \
+             there is still the old one"
+                .into()
+        }),
+    }))
+}
+
+/// `PUT /projects/{id}/cdn/switch`.
+async fn admin_switch(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<SwitchCdn>,
+) -> Response {
+    if !state.is_admin_request(&headers) {
+        return errors::project_not_found(&id);
+    }
+    let Some(cdn) = &state.cdn else {
+        return not_offered();
+    };
+    let now = auth::timestamp();
+    let done = match req.on {
+        true => cdn.switch_on(&id, now).await,
+        false => cdn.switch_off(&id, now).await.map(Ok),
+    };
+    match done {
+        Ok(Ok(())) => match cdn::summary(&state.store, true, &id, now) {
+            Ok(Some(s)) => Json(s).into_response(),
+            Ok(None) => errors::project_not_found(&id),
+            Err(e) => internal(e),
+        },
+        Ok(Err(CdnRefusal::NoProject)) => errors::project_not_found(&id),
+        Ok(Err(CdnRefusal::PoolEmpty)) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            CdnRefusal::PoolEmpty.to_string(),
+        ),
+        Ok(Err(refusal)) => error(StatusCode::CONFLICT, refusal.to_string()),
+        Err(e) => internal(e),
+    }
+}
+
+/// `GET /cdn/zones`.
+async fn admin_get_pool(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !state.is_admin_request(&headers) {
+        return error(StatusCode::NOT_FOUND, "not found");
+    }
+    match cdn::pool(&state.store, state.cdn.is_some()) {
+        Ok(p) => Json(p).into_response(),
+        Err(e) => internal(e),
+    }
+}
+
+/// `POST /cdn/zones`: all of them, or 409 with those that weren't taken; the others were.
+async fn admin_add_zones(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<AddCdnZones>,
+) -> Response {
+    if !state.is_admin_request(&headers) {
+        return error(StatusCode::NOT_FOUND, "not found");
+    }
+    let Some(cdn) = &state.cdn else {
+        return not_offered();
+    };
+    if req.zone_ids.is_empty() || req.zone_ids.len() > ADD_AT_ONCE {
+        return errors::bad_request(format!("give 1 to {ADD_AT_ONCE} zone ids"));
+    }
+    let refused = cdn.add_zones(&req.zone_ids, auth::timestamp()).await;
+    if !refused.is_empty() {
+        let why: Vec<_> = refused.iter().map(|(z, w)| format!("{z}: {w}")).collect();
+        let why = format!("not added, the others were: {}", why.join("; "));
+        return error(StatusCode::CONFLICT, why);
+    }
+    match cdn::pool(&state.store, true) {
+        Ok(p) => Json(p).into_response(),
+        Err(e) => internal(e),
+    }
+}
+
+/// The delete's step: the id stays taken until its zone serves nothing and has none of its names.
+pub(super) async fn finish_retiring(state: &AppState, id: &str) -> std::result::Result<(), String> {
+    match &state.cdn {
+        Some(cdn) => cdn.finish_retiring(id, auth::timestamp()).await,
+        None if retiring(&state.store, id)
+            .map_err(|e| e.to_string())?
+            .is_empty() =>
+        {
+            Ok(())
+        }
+        None => {
+            Err("the project has a CDN zone, and this server isn't configured to reach it".into())
+        }
+    }
+}
