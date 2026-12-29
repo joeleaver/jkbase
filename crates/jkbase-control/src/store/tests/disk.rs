@@ -42,7 +42,11 @@ impl StorageBackend for Disk {
 
 /// The store at `path`, on such a disk.
 pub(super) fn store_on(path: &Path, sync: Duration, fails: Arc<AtomicBool>) -> Store {
-    let file = std::fs::File::options().read(true).write(true).open(path).unwrap();
+    let file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
     let file = FileBackend::new(file).unwrap();
     let disk = Disk { file, sync, fails };
     Store::start(redb::Builder::new().create_with_backend(disk).unwrap()).unwrap()
@@ -58,11 +62,15 @@ fn longest_wait(writes: impl FnOnce(&Store) + Send + 'static) -> (Duration, Dura
         .enable_all()
         .build()
         .unwrap();
-    let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let listener = rt
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
     let at = listener.local_addr().unwrap();
     rt.spawn(async move {
         while let Ok((mut visitor, _)) = listener.accept().await {
-            tokio::spawn(async move { tokio::io::AsyncWriteExt::write_all(&mut visitor, b"hi").await });
+            tokio::spawn(
+                async move { tokio::io::AsyncWriteExt::write_all(&mut visitor, b"hi").await },
+            );
         }
     });
     let writer = rt.spawn(async move {

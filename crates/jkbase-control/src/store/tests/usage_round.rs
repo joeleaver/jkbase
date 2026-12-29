@@ -1,15 +1,17 @@
 use super::*;
 use jkbase_common::vm_role::base_project_id;
 use std::sync::Arc;
-use std::time::Duration;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::time::Duration;
 
 const HOUR: u64 = 3600;
 
 fn register(store: &Store, ids: &[&str]) {
     for id in ids {
         let p = serde_json::json!({ "id": id, "name": id });
-        store.create_project(&serde_json::from_value(p).unwrap()).unwrap();
+        store
+            .create_project(&serde_json::from_value(p).unwrap())
+            .unwrap();
     }
 }
 
@@ -24,13 +26,27 @@ fn round(store: &Store, hour_epoch: u64, rows: &[&str]) -> UsageRound {
         storage_bytes: 1,
         warm_seconds: 1,
     };
-    UsageRound { hour_epoch, elapsed_secs: 60, samples: rows.iter().map(sample).collect() }
+    UsageRound {
+        hour_epoch,
+        elapsed_secs: 60,
+        samples: rows.iter().map(sample).collect(),
+    }
 }
 
 /// (cpu, rx, tx, storage time, warm time, samples) of a row's hour.
 fn billed(store: &Store, row: &str, hour: u64) -> Option<(u64, u64, u64, u64, u64, u32)> {
-    let b = store.list_usage_for_project(row, hour, hour + 1).unwrap().pop()?;
-    Some((b.cpu_jiffies, b.rx_bytes, b.tx_bytes, b.storage_byte_seconds, b.warm_seconds, b.sample_count))
+    let b = store
+        .list_usage_for_project(row, hour, hour + 1)
+        .unwrap()
+        .pop()?;
+    Some((
+        b.cpu_jiffies,
+        b.rx_bytes,
+        b.tx_bytes,
+        b.storage_byte_seconds,
+        b.warm_seconds,
+        b.sample_count,
+    ))
 }
 
 fn times(n: u64) -> Option<(u64, u64, u64, u64, u64, u32)> {
@@ -62,9 +78,17 @@ fn a_failed_round_is_billed_with_the_next_and_once() {
         assert_eq!(billed(&store, "a.db", HOUR), times(a_db));
     }
     assert_eq!(unsaved.rounds(), 0);
-    assert_eq!(billed(&store, "b", 2 * HOUR), times(2), "both of the second hour's");
+    assert_eq!(
+        billed(&store, "b", 2 * HOUR),
+        times(2),
+        "both of the second hour's"
+    );
     unsaved.save(&store).unwrap();
-    assert_eq!(billed(&store, "b", 2 * HOUR), times(2), "nothing left to write");
+    assert_eq!(
+        billed(&store, "b", 2 * HOUR),
+        times(2),
+        "nothing left to write"
+    );
 }
 
 /// Sampled, then deleted before the round is written, at once or after a failed commit: neither the
@@ -74,7 +98,11 @@ fn a_project_deleted_during_the_round_is_not_billed() {
     let (store, _p) = tmp_db();
     register(&store, &["gone", "again", "kept"]);
     let mut unsaved = UnsavedUsage::default();
-    unsaved.push(round(&store, HOUR, &["gone", "gone.db", "again", "again.db", "kept", "kept.db"]));
+    unsaved.push(round(
+        &store,
+        HOUR,
+        &["gone", "gone.db", "again", "again.db", "kept", "kept.db"],
+    ));
     for id in ["gone", "again"] {
         store.delete_project(id).unwrap();
     }
@@ -84,7 +112,11 @@ fn a_project_deleted_during_the_round_is_not_billed() {
     for row in ["gone", "gone.db", "again.db"] {
         assert_eq!(billed(&store, row, HOUR), None, "{row}");
     }
-    assert_eq!(billed(&store, "again", HOUR), times(1), "its own round alone");
+    assert_eq!(
+        billed(&store, "again", HOUR),
+        times(1),
+        "its own round alone"
+    );
     for row in ["kept", "kept.db"] {
         assert_eq!(billed(&store, row, HOUR), times(1), "{row}");
     }
@@ -95,7 +127,10 @@ fn a_project_deleted_during_the_round_is_not_billed() {
 fn the_cap_sees_the_round_just_written() {
     let (store, _p) = tmp_db();
     register(&store, &["a"]);
-    let limits = QuotaLimits { bandwidth_bytes_per_month: 3, ..DEFAULT_QUOTA };
+    let limits = QuotaLimits {
+        bandwidth_bytes_per_month: 3,
+        ..DEFAULT_QUOTA
+    };
     store.set_quota("a", &limits).unwrap();
     let mut unsaved = UnsavedUsage::default();
     unsaved.push(round(&store, HOUR, &["a"]));
@@ -116,13 +151,22 @@ fn an_unreadable_row_costs_no_other_its_usage() {
     unsaved.push(round(&store, HOUR, &["a", "bucket", "c", "project"]));
     let key = Store::usage_key("bucket", HOUR);
     let txn = store.db.begin_write().unwrap();
-    txn.open_table(USAGE).unwrap().insert(key.as_str(), b"{".as_slice()).unwrap();
-    txn.open_table(PROJECTS).unwrap().insert("project", b"{".as_slice()).unwrap();
+    txn.open_table(USAGE)
+        .unwrap()
+        .insert(key.as_str(), b"{".as_slice())
+        .unwrap();
+    txn.open_table(PROJECTS)
+        .unwrap()
+        .insert("project", b"{".as_slice())
+        .unwrap();
     txn.commit().unwrap();
     let unreadable = unsaved.save(&store).unwrap();
     let named: Vec<_> = unreadable.iter().map(|(row, _)| row.as_str()).collect();
     assert_eq!(named, ["bucket", "project"]);
-    assert_eq!((billed(&store, "a", HOUR), billed(&store, "c", HOUR)), (times(1), times(1)));
+    assert_eq!(
+        (billed(&store, "a", HOUR), billed(&store, "c", HOUR)),
+        (times(1), times(1))
+    );
     assert_eq!(billed(&store, "project", HOUR), None);
 }
 
