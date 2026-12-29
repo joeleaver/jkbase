@@ -1,7 +1,8 @@
 # Serving static files and large files without the VM
 
-> Status: Part A is built, except compression and content-hash `ETag`s, and production runs it in compare
-> mode: it serves nobody yet. Part B is a proposal. Written 2026-12-17 from `main` at `0074de6`.
+> Status: Part A is built, except compression and content-hash `ETag`s: static files of running and sleeping
+> projects, under limits, with a switch that needs no restart. Which projects it serves is the operator's
+> setting; the way there is in `static-edge-rollout.md`. Part B is a proposal. Written 2026-12-17 from `main` at `0074de6`.
 > Decisions still open are in "Decisions for Joe".
 
 ## Goals
