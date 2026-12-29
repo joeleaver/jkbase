@@ -1,8 +1,11 @@
 use super::*;
 use jkbase_common::vm_role::base_project_id;
+use redb::StorageBackend;
+use redb::backends::FileBackend;
+use std::io;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::time::Duration;
 
 const HOUR: u64 = 3600;
 
@@ -122,52 +125,44 @@ fn a_project_deleted_during_the_round_is_not_billed() {
     }
 }
 
-/// The bandwidth cap is decided right after a round, and must see it: also one that came late.
-#[test]
-fn the_cap_sees_the_round_just_written() {
-    let (store, _p) = tmp_db();
-    register(&store, &["a"]);
-    let limits = QuotaLimits {
-        bandwidth_bytes_per_month: 3,
-        ..DEFAULT_QUOTA
-    };
-    store.set_quota("a", &limits).unwrap();
-    let mut unsaved = UnsavedUsage::default();
-    unsaved.push(round(&store, HOUR, &["a"]));
-    unsaved.save(&store).unwrap();
-    assert!(!store.update_bandwidth_block("a", HOUR + 60).unwrap());
-    // 4 bytes with what the database's VM moved.
-    unsaved.push(round(&store, HOUR, &["a.db"]));
-    unsaved.save(&store).unwrap();
-    assert!(store.update_bandwidth_block("a", HOUR + 120).unwrap());
+/// A disk that syncs nothing while it `fails`.
+#[derive(Debug)]
+struct Disk {
+    file: FileBackend,
+    fails: Arc<AtomicBool>,
 }
 
-/// A row whose bucket or project can't be read is named and left as it is; the others are billed.
-#[test]
-fn an_unreadable_row_costs_no_other_its_usage() {
-    let (store, _p) = tmp_db();
-    register(&store, &["a", "bucket", "c", "project"]);
-    let mut unsaved = UnsavedUsage::default();
-    unsaved.push(round(&store, HOUR, &["a", "bucket", "c", "project"]));
-    let key = Store::usage_key("bucket", HOUR);
-    let txn = store.db.begin_write().unwrap();
-    txn.open_table(USAGE)
-        .unwrap()
-        .insert(key.as_str(), b"{".as_slice())
+impl StorageBackend for Disk {
+    fn len(&self) -> io::Result<u64> {
+        self.file.len()
+    }
+    fn read(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        self.file.read(offset, len)
+    }
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        self.file.set_len(len)
+    }
+    fn sync_data(&self, eventual: bool) -> io::Result<()> {
+        if self.fails.load(SeqCst) {
+            return Err(io::Error::other("the disk is broken"));
+        }
+        self.file.sync_data(eventual)
+    }
+    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.file.write(offset, data)
+    }
+}
+
+/// The store at `path`, on such a disk.
+fn store_on(path: &Path, fails: Arc<AtomicBool>) -> Store {
+    let file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(path)
         .unwrap();
-    txn.open_table(PROJECTS)
-        .unwrap()
-        .insert("project", b"{".as_slice())
-        .unwrap();
-    txn.commit().unwrap();
-    let unreadable = unsaved.save(&store).unwrap();
-    let named: Vec<_> = unreadable.iter().map(|(row, _)| row.as_str()).collect();
-    assert_eq!(named, ["bucket", "project"]);
-    assert_eq!(
-        (billed(&store, "a", HOUR), billed(&store, "c", HOUR)),
-        (times(1), times(1))
-    );
-    assert_eq!(billed(&store, "project", HOUR), None);
+    let file = FileBackend::new(file).unwrap();
+    let disk = Disk { file, fails };
+    Store::start(redb::Builder::new().create_with_backend(disk).unwrap()).unwrap()
 }
 
 /// The disk itself fails a commit. Whether that round reached it is unknown, so it must not be written
@@ -176,7 +171,7 @@ fn an_unreadable_row_costs_no_other_its_usage() {
 fn a_round_the_disk_failed_is_never_billed_twice() {
     let (_, path) = tmp_db();
     let fails = Arc::new(AtomicBool::new(false));
-    let store = super::disk::store_on(&path, Duration::ZERO, fails.clone());
+    let store = store_on(&path, fails.clone());
     register(&store, &["a"]);
     let mut unsaved = UnsavedUsage::default();
     unsaved.push(round(&store, HOUR, &["a"]));

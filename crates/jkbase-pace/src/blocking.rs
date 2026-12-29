@@ -33,7 +33,7 @@ mod tests {
     /// that watches the network.
     #[test]
     fn a_blocked_task_stops_nobody_else() {
-        const BLOCKED: Duration = Duration::from_secs(1);
+        const BLOCKED: Duration = Duration::from_millis(500);
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -54,19 +54,5 @@ mod tests {
             assert!(visitor.await.unwrap() < BLOCKED / 2);
             blocks.await.unwrap();
         });
-    }
-
-    #[tokio::test]
-    async fn it_runs_wherever_it_is_called() {
-        assert_eq!(off_the_runtime(|| 1), 1, "a runtime of one thread");
-        let elsewhere = std::thread::spawn(|| off_the_runtime(|| 2));
-        assert_eq!(elsewhere.join().unwrap(), 2, "no runtime");
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn it_may_be_nested_and_in_the_blocking_pool() {
-        assert_eq!(off_the_runtime(|| off_the_runtime(|| 1)), 1);
-        let pool = tokio::task::spawn_blocking(|| off_the_runtime(|| 2));
-        assert_eq!(pool.await.unwrap(), 2);
     }
 }

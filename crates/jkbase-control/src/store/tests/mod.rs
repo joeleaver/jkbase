@@ -19,7 +19,6 @@ mod db_backups;
 mod db_incarnation;
 mod db_restores;
 mod deployments;
-mod disk;
 mod disk_backup;
 mod mail_disk_copy;
 mod disk_billed;

@@ -313,7 +313,7 @@ pub(crate) async fn metering_loop(
                         tracing::warn!(project = %row, error = %e, "metering: usage not added");
                     }
                 }
-                Err(e) => tracing::warn!(
+                Err(e) => tracing::error!(
                     rounds = unsaved.rounds(), error = %e,
                     "metering: usage not written; it goes with the next round"
                 ),
