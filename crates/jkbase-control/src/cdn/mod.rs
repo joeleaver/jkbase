@@ -416,6 +416,10 @@ pub fn retiring(store: &Store, project_id: &str) -> anyhow::Result<Vec<(u64, u64
         CdnZoneState::Retiring(t) if t.owner.project_id == project_id => {
             Some((r.zone_id, t.since_unix))
         }
+        // Deleted by a server from before the CDN: the watch takes it out of use.
+        CdnZoneState::Assigned(a) if a.owner.project_id == project_id => {
+            Some((r.zone_id, a.taken_unix))
+        }
         _ => None,
     };
     Ok(rows.iter().filter_map(of_it).collect())

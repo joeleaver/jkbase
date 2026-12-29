@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 /// The outside check asks once a day, and may miss one.
-const TOLD_SECS: u64 = 3 * 24 * 60 * 60;
+pub(crate) const TOLD_SECS: u64 = 3 * 24 * 60 * 60;
 /// One that goes on is written down this often.
 const WRITTEN_EVERY_SECS: u64 = 3600;
 

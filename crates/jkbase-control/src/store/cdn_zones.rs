@@ -216,6 +216,18 @@ impl fmt::Display for CdnRefusal {
     }
 }
 
+impl CdnZoneRow {
+    /// Somebody has to watch what it costs. Not once its project's CDN is off: then it is blocked,
+    /// with the lowest cap, which is how a server without a key is meant to find it.
+    pub fn is_in_use(&self) -> bool {
+        match &self.state {
+            CdnZoneState::Assigned(a) => a.phase != CdnPhase::Off,
+            CdnZoneState::Retiring(_) => true,
+            CdnZoneState::Free | CdnZoneState::Parked { .. } => false,
+        }
+    }
+}
+
 pub(super) fn key(zone_id: u64) -> String {
     format!("{zone_id:020}")
 }

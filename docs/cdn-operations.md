@@ -125,10 +125,10 @@ tools/cdn-zones.py --account-key-file KEYFILE check    # exit code 1 if anything
 ```
 
 **The server's own alarms are mailed** by the check outside the server that also asks for the backups' ([keeper.md](keeper.md),
-"How a person hears"): it asks once a day, so allow for a day, and it hears nothing while backups are off. It is told what is wrong
-and how many, never which zone or project: those are in the log and in `jkbase cdn zones`. `jkbase backup-status` shows the same. What
-the records show (a hold, damaged records, zones in use without a key) is told until it is put right; what was seen once, for three
-days after it was last seen.
+"How a person hears"): it asks once a day, so allow for a day, and it hears nothing while backups are off. It is told what is wrong,
+never which zone or project: those are in the log and in `jkbase cdn zones`. `jkbase backup-status` shows the same. What
+the records show (a hold, damaged records, zones in use without a key) is told until it is put right; what was seen once, and a restore
+on a server without a key, for three days. A zone whose project is switched off isn't in use.
 
 The script reports few free zones, a zone without a cap, a key about to expire or older than the newest zones, a low balance
 and a failed top-up. After a restore, see also "After restoring the control store". **A balance below zero stops every zone in the account, other projects' included.**
@@ -145,7 +145,8 @@ In the server's log, all starting with `cdn:`:
 | `a zone isn't as we set it` | It was set again. If it comes back, compare the provider's settings with `bunny/settings.rs` |
 | `ALARM: THE ZONE STILL SERVES` | Neither the block nor the lower cap was taken. Block it in the provider's dashboard now |
 | `ALARM: a zone's row can't be read` | "Damaged records" |
-| `ALARM: a zone's purges can't be read` | Deleted files may still be served from it: purge the whole zone in the dashboard |
+| `everything in the zone is purged instead` | Nothing: the list of its purges was damaged, and is made anew |
+| `ALARM: a zone's purges can't be read` | They couldn't be made anew either. Deleted files may still be served from it: purge the whole zone in the dashboard, and mend the store |
 | `ALARM: the CDN is held` or `the CDN is held after a restore` | "After restoring the control store" |
 | `ALARM: the mark that shows a restore can't be written` | Mend the disk or the permissions of the data directory, **before the next restart**, which would hold the CDN. It goes on by itself |
 | `ALARM: a deleted project's name is free` | "Deleting a project", the last paragraph; if it names damaged records, "Damaged records" |

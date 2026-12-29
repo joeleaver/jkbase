@@ -324,7 +324,10 @@ pub(super) async fn finish_project_delete(state: &AppState, id: &str) -> Reaped 
             info!(project_id = %id, "project deleted; the CDN is held after a restore, and the id stays tombstoned until it is resumed");
             Reaped::Held
         }
-        Ok(Retired::Done) => match state.store.clear_project_tombstone(id) {
+        // First, so that a crash between the two can't free the name unnoticed.
+        Ok(Retired::Done) => match super::cdn::name_is_freed(state, id)
+            .and_then(|()| state.store.clear_project_tombstone(id))
+        {
             Ok(_) => {
                 info!(project_id = %id, "project deleted; all per-project state reaped");
                 Reaped::Wholly

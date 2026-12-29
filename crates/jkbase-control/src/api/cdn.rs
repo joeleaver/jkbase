@@ -251,53 +251,44 @@ pub(super) async fn finish_retiring(
     state: &AppState,
     id: &str,
 ) -> std::result::Result<Retired, String> {
-    let how_far = match &state.cdn {
-        Some(cdn) => cdn.finish_retiring(id, auth::timestamp()).await?,
-        None => retired_without_key(state, id)?,
-    };
-    if how_far == Retired::Done {
-        // Whose each is stands in two places, so this takes an older server's delete, or a zone of
-        // nobody's. Every delete would wait for it otherwise, and nothing says it is about this one.
-        let bad = (state.store.cdn_unreadable_zones()).map_err(|e| e.to_string())?;
-        let unknown: Vec<u64> = (bad.iter().filter(|(_, of)| of.is_none()))
-            .map(|(z, _)| *z)
-            .collect();
-        if !unknown.is_empty() {
-            state.store.cdn_alarm(CdnAlarm::NameFreed);
-            tracing::error!(project_id = %id, zones = ?unknown, "cdn: ALARM: a deleted project's \
-                name is free again while the records of these zones are damaged, and whose they were \
-                isn't known: look whether one answers to it (docs/cdn-operations.md, \"Damaged \
-                records\")");
-        }
+    match &state.cdn {
+        Some(cdn) => cdn.finish_retiring(id, auth::timestamp()).await,
+        None => retired_without_key(state, id),
     }
-    if let Err(e) = state.store.cdn_keep_alarms() {
-        tracing::error!(error = %e, "cdn: can't put the alarms on record");
-    }
-    Ok(how_far)
 }
 
 fn retired_without_key(state: &AppState, id: &str) -> std::result::Result<Retired, String> {
-    let read = || {
-        let used = !retiring(&state.store, id)?.is_empty();
-        let held = matches!(state.store.cdn_hold()?, CdnHold::Restored { .. });
-        let zones = if held {
-            state.store.cdn_zones()?
-        } else {
-            Vec::new()
-        };
-        anyhow::Ok((used, held, zones))
-    };
-    let (used, held, zones) = read().map_err(|e| e.to_string())?;
-    if used {
+    let used = retiring(&state.store, id).map_err(|e| e.to_string())?;
+    if !used.is_empty() {
         return Err(
             "the project has a CDN zone, and this server isn't configured to reach it".into(),
         );
     }
-    // No reason to keep the name: without a key nothing here could ever end that. Of the zones on
-    // record, only one that is free by the copy can have become this project's since: the others are
-    // somebody's for good, or parked (P0-CDN-4). So can one entered after the copy was made.
+    // After a restore too: without a key nothing here could ever end that ([`name_is_freed`]).
+    Ok(Retired::Done)
+}
+
+/// `id`'s name is about to be free: say so where a zone may still answer to it.
+pub(super) fn name_is_freed(state: &AppState, id: &str) -> anyhow::Result<()> {
+    let store = &state.store;
+    let (zones, bad) = store.cdn_zones_and_damaged()?;
+    // Whose each is stands in two places, so this takes an older server's delete, or a zone of
+    // nobody's. Every delete would wait for it otherwise, and nothing says it is about this one.
+    let unknown: Vec<u64> = (bad.iter().filter(|(_, of)| of.is_none()))
+        .map(|(z, _)| *z)
+        .collect();
+    if !unknown.is_empty() {
+        store.cdn_alarm(CdnAlarm::NameFreed);
+        tracing::error!(project_id = %id, zones = ?unknown, "cdn: ALARM: a deleted project's name \
+            is free again while the records of these zones are damaged, and whose they were isn't \
+            known: look whether one answers to it (docs/cdn-operations.md, \"Damaged records\")");
+    }
+    // With a key no name is freed while held. Of the zones on record, only one that is free by the
+    // copy can have become this project's since: the others are somebody's for good, or parked
+    // (P0-CDN-4). So can one entered after the copy was made.
+    let held = state.cdn.is_none() && matches!(store.cdn_hold()?, CdnHold::Restored { .. });
     if held && !zones.is_empty() {
-        state.store.cdn_alarm(CdnAlarm::NameFreed);
+        store.cdn_alarm(CdnAlarm::NameFreed);
         let free = zones.iter().filter(|r| r.state == CdnZoneState::Free);
         let free: Vec<_> = free.map(|r| r.zone_id).collect();
         tracing::error!(project_id = %id, ?free, "cdn: ALARM: a deleted project's name is free \
@@ -309,5 +300,5 @@ fn retired_without_key(state: &AppState, id: &str) -> std::result::Result<Retire
             server used a CDN after the restored copy was made, a zone may still answer to it \
             (docs/cdn-operations.md, \"Deleting a project\")");
     }
-    Ok(Retired::Done)
+    store.cdn_keep_alarms()
 }

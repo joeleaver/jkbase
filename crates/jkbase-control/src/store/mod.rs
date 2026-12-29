@@ -131,6 +131,7 @@ pub use backup_verdict::*;
 pub use builds::*;
 pub use catalogue_read::*;
 pub use cdn_alarms::CdnAlarm;
+pub(crate) use cdn_alarms::TOLD_SECS;
 pub use cdn_budget::*;
 pub use cdn_damaged::CdnDamaged;
 pub use cdn_fetches::CdnFetch;
