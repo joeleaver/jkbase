@@ -130,7 +130,7 @@ Only from the verdict "guest", under the VM's lock, which is tried for and never
 ## 3. Managed databases
 
 **A database beside its app** (the default) is in the app's VM, so the app's rules hold, with one more: **the restart for a disk hang waits as long as a database VM's would.**
-**A dedicated database VM** is asked like any other VM. What is said of moves doesn't concern it.
+**A dedicated database VM** is asked like any other VM.
 
 Three things are asked apart, and only the first two can ever lead to a restart: does the agent answer, does the disk answer, does the engine answer (its port, and its status through the agent).
 
