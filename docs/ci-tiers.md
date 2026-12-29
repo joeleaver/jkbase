@@ -88,7 +88,8 @@ test quick: a paused clock for a real wait, a smaller amount, a store in memory.
 `tools/ci/slow-tests.txt` lists the tests that took over a second when it was made and are not quick
 yet, each with its crate. They run in a job of their own (`slow-tests`) beside the quick ones: on PRs that change
 that crate, and all of them in every landing run. Only a failure counts there, never the time: some guard
-restores and logins against a change in a crate underneath. The list should only get shorter. A test that is renamed or moved to another crate takes its line
+restores and logins against a change in a crate underneath. The list should only get shorter: whoever touches a test
+that has become quick takes it off. A test that is renamed or moved to another crate takes its line
 along, or it runs as a quick one.
 
 Rules for tests that follow from this: each test is a process of its own, up to four at a time on one

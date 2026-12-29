@@ -333,9 +333,10 @@ mod tests {
     use crate::container_supervisor::test_support::{alive_child, free_port, until_refused};
     use hyper::server::conn::http1;
     use hyper::service::service_fn;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     use tokio::net::TcpListener;
     use tokio::process::Command;
+    use tokio::time::Instant;
 
     /// A stand-in for the agent: every request goes through `proxy_to_server` to `port`, gated by
     /// `readiness`. Returns the address to send requests to.
@@ -434,19 +435,25 @@ mod tests {
 
     /// An app that never listens holds a request only until its startup window ends, then gets a
     /// retryable 503 — and later requests don't wait at all.
-    #[tokio::test]
+    ///
+    /// The clock is paused, so it moves only by what is waited for: no machine is too slow for the
+    /// bounds, and the window takes no real time.
+    #[tokio::test(start_paused = true)]
     async fn an_app_that_never_binds_gets_503_after_the_window() {
         let port = free_port().await;
         let child = alive_child();
-        let r = Readiness::track("app", port, child.id(), Duration::from_secs(3));
+        let window = Duration::from_secs(3);
+        let t0 = Instant::now(); // before the window starts, so never less than all of it
+        let r = Readiness::track("app", port, child.id(), window);
         let agent = agent_in_front_of(port, r).await;
-        let (status, retry, body, took) = get(agent).await;
+        let (status, retry, body, _) = get(agent).await;
+        let waited = t0.elapsed();
         assert_eq!(status, 503);
         assert_eq!(retry.as_deref(), Some(STARTING_RETRY_AFTER));
         assert_eq!(body, "app server is starting; retry shortly");
         assert!(
-            took >= Duration::from_millis(2900) && took < Duration::from_secs(10),
-            "{took:?}"
+            waited >= window && waited < window + Duration::from_secs(1),
+            "{waited:?}"
         );
         let (status, _, _, took) = get(agent).await;
         assert_eq!(status, 503);
