@@ -47,6 +47,8 @@ async fn sync_host(state: &AppState, host: &str) -> bool {
 /// Serve a host whose row was just made Active.
 pub(super) async fn activate_domain(state: &AppState, record: &DomainRecord) {
     sync_host(state, &record.host).await;
+    // A verified website has its name before a mail server does.
+    state.mail_names.remove(&record.host);
 }
 
 /// Drop a released host from routing AND its cert, so a removed domain (notably a

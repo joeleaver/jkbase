@@ -40,6 +40,9 @@ pub async fn doh_lookup(name: String, rtype: &'static str) -> anyhow::Result<Vec
     // Only answers of the asked type: a TXT query through a CNAME also returns the
     // CNAME hop, whose data must not be read as a TXT token (and vice versa).
     let want = match rtype {
+        // Through a CNAME these are its target's, which is what a client connects to.
+        "A" => 1,
+        "AAAA" => 28,
         "TXT" => 16,
         "CNAME" => 5,
         "SRV" => 33,

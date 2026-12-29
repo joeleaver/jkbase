@@ -20,7 +20,7 @@ fn platform(tag: &str) -> Arc<AppState> {
 }
 
 /// The same, where `a` has the mailbox jo@a.example, and its servers' name.
-async fn with_jo(tag: &str) -> (Arc<AppState>, String) {
+pub(super) async fn with_jo(tag: &str) -> (Arc<AppState>, String) {
     let st = platform(tag);
     call(&st, "t1", "POST", "/projects/a/mail/plane", j!({})).await;
     let new = j!({"address": "jo@a.example"});
@@ -30,10 +30,10 @@ async fn with_jo(tag: &str) -> (Arc<AppState>, String) {
     (st, format!("{}.mail.{PLATFORM}", plane.mbx_id))
 }
 
-struct Said {
+pub(super) struct Said {
     status: StatusCode,
     headers: HeaderMap,
-    body: String,
+    pub(super) body: String,
 }
 
 async fn ask(st: &Arc<AppState>, method: &str, path: &str, kind: &str, body: String) -> Said {
@@ -65,7 +65,7 @@ fn question(address: &str) -> String {
 }
 
 /// What each kind of program is told about `address`.
-async fn all_three(st: &Arc<AppState>, address: &str) -> [Said; 3] {
+pub(super) async fn all_three(st: &Arc<AppState>, address: &str) -> [Said; 3] {
     let encoded = address.replace('ö', "%C3%B6");
     let config = format!("/mail/config-v1.1.xml?emailaddress={encoded}");
     let form = "application/x-www-form-urlencoded";

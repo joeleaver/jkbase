@@ -399,6 +399,9 @@ pub(super) const MAILBOX_LOG: TableDefinition<&str, &[u8]> = TableDefinition::ne
 /// left on the host. Outlives the project.
 pub(super) const MAILBOX_PURGED: TableDefinition<&str, &[u8]> =
     TableDefinition::new("mailbox_purged");
+/// `{mail domain}|{label}` → [`super::ServerName`]. An older build doesn't open it, and needn't.
+pub(super) const MAILBOX_SERVER_NAMES: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("mailbox_server_names");
 
 /// The CDN's zone pool (docs/cdn-operations.md): zone id, 20 digits → [`super::CdnZoneRow`]. The
 /// only place the server learns a zone id from. A row is never removed: a zone never comes back.
@@ -521,6 +524,7 @@ pub(super) const BYTES_TABLES: &[TableDefinition<&str, &[u8]>] = &[
     MAILBOXES,
     MAILBOX_LOG,
     MAILBOX_PURGED,
+    MAILBOX_SERVER_NAMES,
     CDN_ZONES,
     CDN_BUDGETS,
     CDN_USAGE,
