@@ -33,7 +33,8 @@ pub struct LogLine {
 pub struct EgressEvent {
     /// The function that made the request.
     pub function: String,
-    /// Guest-requested authority host (pre-DNS), e.g. `"api.stripe.com"`.
+    /// Guest-requested authority host (pre-DNS), e.g. `"api.stripe.com"`. One longer than any real name
+    /// is shortened, which a `…` in it shows: no host name has that.
     pub dest_host: String,
     pub dest_port: u16,
     /// Pinned/observed IP, if known (the vetted dial target, or the first resolved address
@@ -41,7 +42,7 @@ pub struct EgressEvent {
     #[serde(default)]
     pub dest_ip: Option<String>,
     pub verdict: Verdict,
-    /// At most [`EGRESS_METHOD_MAX`] characters of it: the function makes it up.
+    /// The function makes it up, so it is shortened like `dest_host`.
     pub method: String,
     /// How many times this exact `(function, dest_host, port, verdict)` coalesced into this
     /// row (P0-DOS-EGRESS-EVENT-BUFFER: a tight loop is one row + count, not N DoS rows).
@@ -80,9 +81,6 @@ pub enum Verdict {
 /// or bury egress rows (P0-OBS-STREAM-RESERVED).
 pub const EGRESS_STREAM: &str = "egress";
 
-/// How much of a request's method an egress row keeps. The longest registered one has 17.
-pub const EGRESS_METHOD_MAX: usize = 32;
-
 /// Response body returned by the agent's `GET /_jkbase/logs` endpoint.
 ///
 /// `boot_id` identifies the agent process incarnation. It is stable across
@@ -103,5 +101,6 @@ pub struct LogsResponse {
 pub const LOGS_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How much of one answer the host takes. It keeps the whole lines of a longer one and asks again from
-/// there. The longest line an agent keeps (64 KiB, six times that if all of it is escaped) fits.
+/// there. The longest line an agent keeps (64 KiB, six times that if all of it is escaped) fits,
+/// and so does any egress row: the agent bounds its fields.
 pub const LOGS_ANSWER_MAX: usize = 1024 * 1024;

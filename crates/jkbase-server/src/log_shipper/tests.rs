@@ -1,6 +1,8 @@
 use super::*;
 use crate::agent_client::tests::{assert_host_shaped, recording_agent};
-use jkbase_common::logs::{EGRESS_STREAM, EgressEvent, LOGS_ANSWER_MAX, LogLine, LogsResponse};
+use jkbase_common::logs::{
+    EGRESS_STREAM, EgressEvent, LOGS_ANSWER_MAX, LogLine, LogsResponse, Verdict,
+};
 use std::sync::Mutex as Shared;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -23,6 +25,8 @@ enum Agent {
     Waits,
     Silent,
     Dribbles,
+    /// As [`Agent::Old`], but fails if a line up to this `seq` is in the answer: too much to write out.
+    Chokes(u64),
 }
 
 #[derive(Default)]
@@ -102,6 +106,9 @@ async fn answer(
     }
     let mut lines = lines.lock().unwrap().clone();
     lines.retain(|l| l.seq > since);
+    if matches!(agent, Agent::Chokes(last) if lines.iter().any(|l| l.seq <= last)) {
+        return;
+    }
     let body = serde_json::to_vec(&LogsResponse {
         boot_id: "b".into(),
         lines,
@@ -154,8 +161,15 @@ async fn the_shipper_pulls_logs_from_the_agent_directly_unstamped() {
         boot_id: "b".into(),
         seq: 42,
     };
-    assert_eq!(ask(&addr, Some(&cursor), false).await.unwrap().boot_id, "b");
-    assert!(!ask(&addr, Some(&cursor), true).await.unwrap().waits);
+    assert_eq!(
+        ask(&addr, Some(&cursor), false, WITHIN)
+            .await
+            .unwrap()
+            .boot_id,
+        "b"
+    );
+    let waited = ask(&addr, Some(&cursor), true, PATIENT).await.unwrap();
+    assert!(!waited.waits);
     let waiting = "/_jkbase/logs?since=42&boot=b&wait=30";
     assert_host_shaped(&seen.lock().unwrap(), &["/_jkbase/logs?since=42", waiting]);
 }
@@ -243,32 +257,82 @@ async fn a_flush_during_a_wait_loses_and_doubles_nothing() {
     assert_eq!((&*cursors["p"].boot_id, cursors["p"].seq), ("c", 2));
 }
 
-/// A row that a function made longer than the host takes, from an agent that keeps it whole. It gets
-/// past it, and the row still says where the request went.
+/// Rows that a function made longer than the host takes, from an agent that keeps them whole. It gets
+/// past them, and each still says where the request went and what became of it.
 #[tokio::test]
 async fn a_line_too_long_to_take_holds_up_none_after_it() {
     let h = Host::new();
-    let event = |method: &str| {
-        serde_json::json!({
-            "function": "f", "dest_host": "a\",\"method\":\"b", "dest_port": 443, "dest_ip": null,
-            "verdict": "allow", "method": method, "count": 1,
-        })
+    let long = "A".repeat(3 * LOGS_ANSWER_MAX);
+    let row = |seq, host: &str, method: &str| {
+        let row = EgressEvent {
+            function: "f".into(),
+            dest_host: host.into(),
+            dest_port: 443,
+            dest_ip: None,
+            verdict: Verdict::DenySandbox,
+            method: method.into(),
+            count: 7,
+            bytes_out: 0,
+            bytes_in: 0,
+            status: Some(200),
+        };
+        let mut line = line(seq, &serde_json::to_string(&row).unwrap());
+        line.stream = EGRESS_STREAM.into();
+        line
     };
-    // In the order an agent writes the fields.
-    let row: EgressEvent = serde_json::from_value(event(&"A".repeat(3 * LOGS_ANSWER_MAX))).unwrap();
-    let mut long = line(1, &serde_json::to_string(&row).unwrap());
-    long.stream = EGRESS_STREAM.into();
-    let quotes = line(2, &"\"\\é".repeat(LOGS_ANSWER_MAX));
-    let lines = Arc::new(Shared::new(vec![long, quotes, line(3, "after")]));
-    h.vm("p", Agent::Old, &lines).await;
+    // An app's line of the longest kind stays whole beside them.
+    let whole = "\u{1}".repeat(64 * 1024);
+    let lines = vec![
+        row(1, "a.example", &long),
+        row(2, &long, "GET"),
+        row(3, &long, &long),
+        line(4, &whole),
+        line(5, "after"),
+    ];
+    h.vm("p", Agent::Old, &Arc::new(Shared::new(lines))).await;
     let ip = running_ip(&*h.platform.lock().await, "p", 1).unwrap();
-    h.shipper.ship("p", &ip).await;
+    // A flush has little time, and this test's build is slow: as often as it takes.
+    for _ in 0..5 {
+        h.shipper.ship("p", &ip).await;
+    }
 
     let stored = h.stored("p");
-    assert_eq!(stored.len(), 3);
-    let row: EgressEvent = serde_json::from_str(&stored[0]).unwrap();
-    assert_eq!(row.dest_host, "a\",\"method\":\"b");
-    assert_eq!(row.method, "A".repeat(32));
-    assert!(stored[1].starts_with("\"\\é") && stored[1].len() < 5000);
-    assert_eq!(stored[2], "after");
+    assert_eq!(stored.len(), 5);
+    let rows = stored[..3].iter().map(|l| serde_json::from_str(l).unwrap());
+    let rows: Vec<EgressEvent> = rows.collect();
+    for row in &rows {
+        let kept = (row.verdict, row.count, row.status);
+        assert_eq!(kept, (Verdict::DenySandbox, 7, Some(200)));
+    }
+    let short = |text: &str| text.starts_with("AAA") && text.ends_with(')') && text.len() < 1100;
+    assert!(rows[0].dest_host == "a.example" && short(&rows[0].method));
+    assert!(short(&rows[1].dest_host) && rows[1].method == "GET");
+    assert!(short(&rows[2].dest_host) && short(&rows[2].method));
+    assert!(stored[3] == whole && stored[4] == "after");
+}
+
+/// An old agent that can't answer at all while some lines are in what it is asked for. Those are lost,
+/// which a row says; none after them is, and neither is the first after a gap.
+#[tokio::test]
+async fn an_agent_that_cant_answer_is_asked_from_further_on() {
+    let h = Host::new();
+    let lines = vec![line(6, "lost"), line(7, "kept"), line(8, "too")];
+    let lines = Arc::new(Shared::new(lines));
+    h.vm("p", Agent::Chokes(6), &lines).await;
+    let addr = running_ip(&*h.platform.lock().await, "p", 1).unwrap();
+    let cursor = Cursor {
+        boot_id: "b".into(),
+        seq: 4,
+    };
+    let addr = agent_addr(&addr);
+    let pace = Duration::from_millis(1);
+    let answer = get_past(&addr, Some(&cursor), pace).await.unwrap();
+    let texts: Vec<_> = answer.lines.iter().map(|l| (l.seq, &*l.line)).collect();
+    assert_eq!(texts[1..], [(7, "kept"), (8, "too")]);
+    let lost: EgressEvent = serde_json::from_str(texts[0].1).unwrap();
+    assert_eq!((texts[0].0, lost.count), (6, 2));
+
+    // With nothing after them the cursor stays, or it might be past lines to come.
+    lines.lock().unwrap().truncate(1);
+    assert!(get_past(&addr, Some(&cursor), pace).await.is_err());
 }

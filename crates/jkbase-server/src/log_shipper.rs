@@ -27,9 +27,10 @@ mod ask;
 
 use crate::agent_client::agent_addr;
 use crate::platform::{PlatformState, VmLifecycle};
-use ask::{Answer, ask};
+use ask::{Answer, PATIENT, WITHIN, ask};
 #[cfg(doc)]
 use jkbase_common::logs::LOGS_WAIT;
+use jkbase_common::logs::{EGRESS_STREAM, EgressEvent, LogLine, Verdict};
 use jkbase_control::logstore::LogStore;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -89,7 +90,7 @@ impl LogShipper {
         }
         for _ in 0..FLUSH_ROUNDS {
             let cursor = self.cursor(project_id).await;
-            match ask(&agent_addr(ip), cursor.as_ref(), false).await {
+            match ask(&agent_addr(ip), cursor.as_ref(), false, WITHIN).await {
                 Ok(answer) => {
                     if !self.land(project_id, cursor, answer).await {
                         return;
@@ -154,7 +155,15 @@ impl LogShipper {
             let cursor = self.cursor(&id).await;
             let began = Instant::now();
             let (mut quiet, mut cut) = (false, false);
-            match ask(&agent_addr(&ip), cursor.as_ref(), waits).await {
+            let addr = agent_addr(&ip);
+            let answer = match ask(&addr, cursor.as_ref(), waits, PATIENT).await {
+                Ok(answer) => Ok(answer),
+                Err(e) => {
+                    debug!(project = %id, ip, error = %e, "log fetch failed");
+                    get_past(&addr, cursor.as_ref(), PACE).await
+                }
+            };
+            match answer {
                 Ok(answer) => {
                     // Still the same VM at the same address, so the answer is its own. One that
                     // stopped meanwhile is flushed by whoever stops it.
@@ -165,7 +174,7 @@ impl LogShipper {
                     (quiet, cut) = (answer.lines.is_empty(), answer.cut);
                     self.land(&id, cursor, answer).await;
                 }
-                Err(e) => debug!(project = %id, ip, error = %e, "log fetch failed"),
+                Err(e) => debug!(project = %id, ip, error = %e, "no way past it"),
             }
             if cut && caught_up < CATCH_UP {
                 caught_up += 1;
@@ -176,6 +185,85 @@ impl LogShipper {
             let from = if quiet { began } else { Instant::now() };
             tokio::time::sleep_until(from + PACE).await;
         }
+    }
+}
+
+/// The answer from the first place past the `cursor` that the agent can answer from. For an agent that
+/// can't from the cursor itself: one from before egress rows were bounded writes out all it has, which
+/// a function can make too much for the time there is. What lies between is lost, and a row says so.
+async fn get_past(addr: &str, cursor: Option<&Cursor>, pace: Duration) -> anyhow::Result<Answer> {
+    // From past all lines there is nothing to write out. If that fails too, it isn't the lines.
+    let end = Cursor {
+        boot_id: String::new(),
+        seq: u64::MAX,
+    };
+    tokio::time::sleep(pace).await;
+    let none = ask(addr, Some(&end), false, PATIENT).await?;
+    anyhow::ensure!(none.lines.is_empty(), "lines past the last");
+    if cursor.is_some_and(|c| c.boot_id != none.boot_id) {
+        return Ok(none);
+    }
+    // It may have been a moment's trouble.
+    tokio::time::sleep(pace).await;
+    if let Ok(answer) = ask(addr, cursor, false, PATIENT).await {
+        return Ok(answer);
+    }
+    let from = cursor.map_or(0, |c| c.seq);
+    // The later the start, the less there is to write: between the last place it can't answer from and
+    // the first it can. In growing steps from the cursor, then by halves.
+    let (mut cant, mut can, mut step) = (from, u64::MAX, 1);
+    let mut found = None;
+    while can - cant > 1 {
+        let at = Cursor {
+            boot_id: none.boot_id.clone(),
+            seq: cant + step.min((can - cant) / 2),
+        };
+        tokio::time::sleep(pace).await;
+        match ask(addr, Some(&at), false, PATIENT).await {
+            Ok(answer) => {
+                anyhow::ensure!(answer.boot_id == none.boot_id, "another boot");
+                (can, step) = (at.seq, u64::MAX);
+                if !answer.lines.is_empty() {
+                    found = Some(answer);
+                }
+            }
+            Err(_) => {
+                tokio::time::sleep(pace).await;
+                ask(addr, Some(&end), false, PATIENT).await?;
+                (cant, step) = (at.seq, step.saturating_mul(2));
+            }
+        }
+    }
+    // Only up to a line that was seen: a cursor past the newest would miss all until that number.
+    let mut answer = found.ok_or_else(|| anyhow::anyhow!("nothing after it yet"))?;
+    let first = answer.lines.iter().map(|l| l.seq).min().unwrap_or(0);
+    let lost = first.saturating_sub(from.saturating_add(1));
+    if lost > 0 {
+        answer.lines.insert(0, lost_row(lost, &answer.lines[0]));
+    }
+    Ok(answer)
+}
+
+/// Says in the egress rows that up to `lost` lines and rows are missing before the line `next`.
+fn lost_row(lost: u64, next: &LogLine) -> LogLine {
+    let row = EgressEvent {
+        function: "_egress".into(),
+        dest_host: "(lines-too-long-to-collect)".into(),
+        dest_port: 0,
+        dest_ip: None,
+        verdict: Verdict::Error,
+        method: String::new(),
+        count: lost,
+        bytes_out: 0,
+        bytes_in: 0,
+        status: None,
+    };
+    LogLine {
+        server: row.function.clone(),
+        stream: EGRESS_STREAM.into(),
+        line: serde_json::to_string(&row).unwrap_or_default(),
+        timestamp: next.timestamp,
+        seq: next.seq.saturating_sub(1),
     }
 }
 

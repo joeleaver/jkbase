@@ -15,7 +15,8 @@
 //! collide the shipper cursor and the egress audit trail would fail **open**
 //! (unobserved egress while the operator believes it is observed).
 
-use jkbase_common::logs::{EGRESS_METHOD_MAX, EGRESS_STREAM, EgressEvent, LOGS_ANSWER_MAX, LogLine, Verdict};
+use jkbase_common::logs::{EGRESS_STREAM, EgressEvent, LOGS_ANSWER_MAX, LogLine, Verdict};
+use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -41,6 +42,9 @@ const EGRESS_COALESCE_WINDOW: usize = 128;
 /// evicted under a flood, so the existence-of-flood signal survives even when individual
 /// (attack-noise) deny rows are dropped (review M-2/L-1).
 const EGRESS_DROPPED_MARKER_HOST: &str = "(egress-events-dropped)";
+
+/// The longest text a field of an egress row keeps whole. No name that DNS can look up is longer.
+const EGRESS_FIELD_MAX: usize = 255;
 
 /// A buffered egress event with its assigned cursor position. Kept as the typed struct (not
 /// a pre-serialized `LogLine`) so repeated identical events coalesce in place.
@@ -144,10 +148,7 @@ impl LogSink {
         if event.count == 0 {
             event.count = 1;
         }
-        // The one field of a row without a bound of its own. The host takes only so much at once.
-        if let Some((end, _)) = event.method.char_indices().nth(EGRESS_METHOD_MAX) {
-            event.method = event.method[..end].to_string();
-        }
+        bound(&mut event);
         let mut eb = self.egress.lock().await;
         // Windowed coalescing: scan the most recent rows for a matching key.
         let start = eb.ring.len().saturating_sub(EGRESS_COALESCE_WINDOW);
@@ -307,6 +308,33 @@ impl Default for LogSink {
     }
 }
 
+/// Bound every text in a row, here where all rows come in: a function chooses what is in them, the host
+/// takes only so much at once, and the ring keeps hundreds. Names each field, so that a new one has to be
+/// thought of.
+fn bound(event: &mut EgressEvent) {
+    let EgressEvent {
+        function,
+        dest_host,
+        dest_port: _,
+        dest_ip,
+        verdict: _,
+        method,
+        count: _,
+        bytes_out: _,
+        bytes_in: _,
+        status: _,
+    } = event;
+    for text in [function, dest_host, method].into_iter().chain(dest_ip) {
+        if text.len() > EGRESS_FIELD_MAX {
+            // With its length and hash, so that two that begin alike stay two rows.
+            let hash = Sha256::digest(text.as_bytes());
+            let hash: String = hash[..8].iter().map(|b| format!("{b:02x}")).collect();
+            let start = &text[..text.floor_char_boundary(EGRESS_FIELD_MAX)];
+            *text = format!("{start}…(shortened from {} bytes, {hash})", text.len());
+        }
+    }
+}
+
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -414,6 +442,21 @@ mod tests {
         sorted.sort_unstable();
         assert_eq!(seqs, sorted, "merged output is seq-ordered");
         assert_eq!(all.first().unwrap().line, "boot", "app line keeps seq 1");
+
+        // However long what a function sends is, its row is short, and another host's is another row.
+        for end in ["x", "y"] {
+            let mut long = ev(&("a".repeat(LOGS_ANSWER_MAX) + end), Verdict::Error);
+            long.method = "M".repeat(LOGS_ANSWER_MAX);
+            sink.push_egress(long.clone()).await;
+            sink.push_egress(long).await;
+        }
+        let long = sink.get_logs(2).await;
+        for l in &long {
+            let row: EgressEvent = serde_json::from_str(&l.line).unwrap();
+            assert_eq!((row.count, row.verdict), (2, Verdict::Error));
+            assert!(row.dest_host.starts_with("aaa") && row.dest_host.contains('…'));
+            assert!(l.line.len() < 1000);
+        }
 
         // since-cursor returns only newer rows from BOTH buffers.
         let after_first = sink.get_logs_since(all[0].seq).await;
