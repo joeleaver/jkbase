@@ -7,8 +7,7 @@ runs.
 
 **It isn't published for download yet. You get it on request, free of charge.**
 
-- **How to ask:** ask whoever gave you your mailbox, in any form. If that isn't the jkbase operator, they pass your request on
-  to the operator, who sends the source.
+- **How to ask:** write to `source@jkbase.app`. Say which address your mailbox has, so that you get the right version.
 - **What you get:** the complete source of the version your mailbox uses, with our changes, every library, and how to build it.
   You need give no reason, and may use it, change it and pass it on under the same licence.
 
