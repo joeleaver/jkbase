@@ -305,7 +305,7 @@ pub type CertStatusFn = Arc<dyn Fn(&str) -> CertState + Send + Sync>;
 /// Drop a released host's issued cert (resolver + on-disk cache) so a removed domain
 /// stops being served and renewed. Wired by the server to the proxy's CertManager.
 pub type CertRemove = Arc<dyn Fn(String) + Send + Sync>;
-/// DNS read used by domain verification: `(fqdn, "TXT" | "CNAME" | "SRV" | "CAA")` → the answers' data.
+/// DNS read used by domain verification: `(fqdn, "TXT" | "CNAME" | "SRV" | "CAA" | "A" | "AAAA")` → the answers' data.
 /// `Ok` is an AUTHORITATIVE answer (NOERROR or NXDOMAIN; possibly empty); `Err` means the
 /// lookup itself failed (network, timeout, SERVFAIL) and says nothing about the tenant's
 /// DNS — callers must never read it as "record absent" (the cert manager would count a
@@ -363,6 +363,9 @@ pub struct AppState {
     pub cert_request: Option<CertRequest>,
     pub cert_status: Option<CertStatusFn>,
     pub cert_remove: Option<CertRemove>,
+    /// The readable mail server names in service, shared with the proxy
+    /// ([`super::load_server_names`]).
+    pub mail_names: jkbase_common::mail_names::MailNames,
     /// DNS reads for TXT ownership + ACME-delegation checks (default: DoH).
     pub dns_lookup: DnsLookup,
     /// Fail-closed default [`WildcardSupport::Unsupported`]; the server sets it from
@@ -488,6 +491,7 @@ impl AppState {
             cert_request: None,
             cert_status: None,
             cert_remove: None,
+            mail_names: Default::default(),
             dns_lookup: Arc::new(|name, rtype| Box::pin(doh_lookup(name, rtype))),
             wildcard_support: WildcardSupport::Unsupported,
             wildcard_limits: crate::store::WildcardLimits::default(),

@@ -47,6 +47,8 @@ async fn sync_host(state: &AppState, host: &str) -> bool {
 /// Serve a host whose row was just made Active.
 pub(super) async fn activate_domain(state: &AppState, record: &DomainRecord) {
     sync_host(state, &record.host).await;
+    // A verified website has its name before a mail server does.
+    state.mail_names.remove(&record.host);
 }
 
 /// Drop a released host from routing AND its cert, so a removed domain (notably a
@@ -54,8 +56,11 @@ pub(super) async fn activate_domain(state: &AppState, record: &DomainRecord) {
 pub(super) async fn deactivate_host(state: &AppState, host: &str) {
     let taken_over = sync_host(state, host).await;
     // Bare labels are platform subdomains (covered by the platform wildcard) — no cert.
+    // Nor is one dropped that a mail server name has: anybody can claim that host, unproven, and
+    // let it go again.
     if !taken_over
         && host.contains('.')
+        && !state.mail_names.has(host)
         && let Some(ref remove) = state.cert_remove
     {
         remove(host.to_string());

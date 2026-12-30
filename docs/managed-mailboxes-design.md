@@ -282,12 +282,51 @@ friendlier:
   passwords to the new owner's VM.
 - One shared name for everybody says nothing about which project a connection is for. The host would
   have to parse each protocol's login to find out.
-- A name in the customer's domain needs DNS they may get wrong, and a certificate per name. It can come
-  later as an extra.
+- A name in the customer's domain needs DNS they may get wrong, and a certificate per name. So it is an
+  extra (below), never the only one.
 
 People rarely type it: it comes with automatic setup (§8). The certificate is a `*.mail.<platform>`
 wildcard, issued as `*.db.<platform>` is (`tls/mail.rs`), but only while the ports are switched on. `mail.<platform>` itself stays the
 edge's page host, with the apex certificate.
+
+**Readable names, beside it** (`store/mailbox_server_names.rs`, `api/mailbox_server_names.rs`):
+
+- **In a customer's domain:** one label in front of a verified mail domain of the project, such as `mail.example.com`; one at a time
+  per domain. The customer makes it a CNAME to the random name.
+- **On the platform's own domain:** `imap.<platform>` and `smtp.<platform>`, together, for the project that holds the grant (§9).
+
+*When one leads to a project.* Asked anew in the host's tables at every connection, twice (§4.2), so nothing has to be told when one
+of these ends: the project has the plane the name was set for, and is approved; the domain is verified, and its binding holds; no
+website has the name. A website's verified address wins, and the project is told so. Still only the TLS name decides; no login is read.
+
+*What an old client's password can reach.* Program settings outlive ownership, so a readable name, unlike the random one, can come to
+mean somebody else. What happens:
+
+| What ends | The name |
+|---|---|
+| The domain is removed, or the grant withdrawn | leads nowhere at once: the connection closes before the client is greeted, so it sends no password. It leads again if the same project gets the domain back |
+| The domain moves to another project | the same; **the new project can't set that name while the old one's mail exists**, unless the old one gives it up (`rm --release`). Any other label is free to it, so nobody is stuck |
+| The project's mail, or the project, is deleted | is free: every password it was used with died with the plane |
+| The project removes the name | leads nowhere, and stays tied to that project's mail as above |
+| The name never pointed here | is free: no client can have used it |
+
+What this can't prevent: whoever controls a domain's DNS can point the name at a server of their own and collect passwords there. That is
+so for every mail provider. In the same way they can make the name a website on jkbase, which gets what old calendar programs send
+there; the mail ports never lead to a website. The hold keeps jkbase from passing a name's *mail* on by itself.
+
+*Certificates.* Exactly the name, by HTTP-01, into the same per-host store, renewals and budgets as a website's (`tls/tenant.rs`),
+charged to the project's owner. **None is ordered, or renewed, before public DNS leads here:** the name's addresses must be there and all be
+among the random name's, so one behind another provider's proxy, or with a stray `AAAA`, counts as elsewhere. A failed lookup changes nothing.
+A wrong setup therefore costs no order and no strike. HTTP-01 puts no record in the customer's zone, and their CNAME takes a wildcard's answer
+away from that one name and what is below it only (RFC 4592). The mail ports show the exact certificate, never a website's or a customer's wildcard.
+The platform's two names need none: `*.<platform>` covers them.
+
+*When it is offered.* Automatic setup, the setup page, the profile, the CLI and the SRV records say the readable name for addresses of
+**its own** domain, while it leads here, the last DNS check (every 5 minutes, or on demand) said so, and its certificate is loaded.
+Otherwise the random name, which never stops working. DNS checks are kept in memory: just after a start the random name is offered.
+
+*An older build* doesn't know the table, starts, and serves the random name alone; clients set up with a readable name can't connect until the newer
+one is back. So it is no need (`docs/start-check.md`).
 
 ### 4.2 The ports
 
@@ -302,7 +341,7 @@ listening. (143, 110 and 995 stay closed.) They bind the public address, not `0.
    **587:** the host itself speaks the few lines before TLS: greeting, `EHLO`, `NOOP`, `QUIT`, `STARTTLS`.
    Anything else gets `530`. Bytes already buffered when `STARTTLS` arrives close the connection
    (command injection), as the edge does today.
-3. The server name must be a known `<mbx_id>.mail.<platform>`, of an approved project with the gate open.
+3. The server name must be a known `<mbx_id>.mail.<platform>`, or a readable name that leads somewhere (§4.1), of an approved project with the gate open.
    No name, or any other, closes the connection with no reason given. A known one whose mail is
    starting, upgrading or failed, whose slots are full or whose VM can't be reached is told to try again (`* BYE`, `421`).
 4. Take a slot for the project, wake the VM, connect to the plain port on its private address, send a
@@ -360,7 +399,7 @@ console yet, as no API gives them; the API is a piece of its own.
 
 ### 4.5 Calendars and contacts
 
-`https://<mbx_id>.mail.<platform>` comes to the existing proxy, which hands these names to a path of their own before
+`https://<mbx_id>.mail.<platform>`, or a readable name (§4.1), comes to the existing proxy, which hands these names to a path of their own before
 its ordinary routing (built: `jkbase-proxy/src/mail_dav/`). It wakes and holds the mail VM and not the app's, on the VM's port 8080.
 DAV's methods pass, all others get `405`.
 
@@ -1080,6 +1119,7 @@ All under the project's usual authorisation; "admin" is the project's.
 | `GET`, `POST mailboxes/{addr}/export` | `mailbox export <address> --bucket <bucket>`; without a bucket, the state of the last one | admin |
 | `GET held?mailbox=&after=&limit=` · `POST held/deliver`, `held/delete` (ids) | `mailbox held list [<address>]`, `deliver`, `rm` (ids, or `--all <address>`) | admin |
 | `GET client-settings` | `mailbox settings` | admin |
+| `GET`, `POST server-names` · `DELETE server-names/{name}?release=` · `POST server-names/{name}/check` | `mailboxes server-name list`, `set <name>`, `rm <name> [--release]`, `check <name>` | admin: readable names (§4.1), the DNS record each needs, and its state |
 | `GET restore` | `mailboxes restored` | admin: what the last restore did (§7) |
 | `GET /admin/mail/planes/{id}/restore` · `POST …/restore/drop-queue` (`restored_at`) | `mail admin restored <project>`, `drop-restored-queue <project>` | jkbase admin, by token |
 | `/admin/mail/planes` …, `/admin/mail/budget` | `mail admin planes`, `limits`, `upgrade`, `platform-domain`, `grant-platform-domain`, `withdraw-platform-domain` | jkbase admin, by token |
@@ -1144,6 +1184,9 @@ As in Phase 1, checked by the console, plus the last four rows. `D` is the domai
 | `_imaps._tcp.D`, `_submissions._tcp.D` SRV | `0 1 993` / `0 1 465 <mbx_id>.mail.<platform>` | automatic setup |
 | `_caldavs._tcp.D`, `_carddavs._tcp.D` SRV | `0 1 443 <mbx_id>.mail.<platform>` | automatic setup |
 | `_autodiscover._tcp.D` SRV | `0 1 443 autodiscover.<platform>` | Outlook |
+| `mail.D` (or another label) CNAME | `<mbx_id>.mail.<platform>` | a readable server name (§4.1) |
+
+Once the readable name works, the four SRV records are shown with it. Ones that still say the random name are as good, and pass the check.
 
 No SPF at the apex: the envelope sender is `bounce.D`. **The MX is the last record to change**, and the console says so:
 until the mailboxes exist, moving it bounces the customer's mail.
@@ -1155,8 +1198,8 @@ until the mailboxes exist, moving it bounces the customer's mail.
 - **Apple Mail** uses none of this for mail. The setup page's profile covers mail, calendars and contacts at once. It isn't signed
   and holds no password: the device asks.
 - **All three answers are the domain's:** the same whether or not the address is a mailbox, which isn't looked up. Only a verified
-  domain gets one, as its public DNS says already that jkbase has its mail. The answer names the project's one server name, so
-  domains of one project can be told to belong together, as by their SRV records. No VM is asked or woken.
+  domain gets one, as its public DNS says already that jkbase has its mail. The answer names the domain's own server name, or
+  the project's random one, by which domains of one project can be told to belong together, as by their SRV records. No VM is asked or woken.
 - **Of the two hosts one path each is there** (`mail_setup.rs` in jkbase-proxy), answered by the control API
   (`api/mail_client_setup.rs`): 60 questions a minute per address, all three kinds together. Customers' own `autoconfig.D` and
   `/.well-known/autoconfig` stay theirs.
@@ -1266,6 +1309,12 @@ because our DNS writer refuses the apex by design. `sp=none` matters: without it
 fall on every customer's subdomain. `_acme-challenge.mail.jkbase.app` appears and goes by itself at each certificate
 renewal.
 
+**`imap.jkbase.app` and `smtp.jkbase.app` need no record:** `*.jkbase.app` answers for them, and its certificate covers them. They must get none
+below them either, or the wildcard stops answering. New projects can't have the labels (`RESERVED_LABELS`). One from before that would keep its
+website until the names are set (§4.1); from then on, until they are given up, the platform answers there before any project. The mail ports
+never went by project names. Once they are set, the SRV records are `_imaps._tcp` `0 1 993 imap.jkbase.app`, `_submissions._tcp`
+`0 1 465 smtp.jkbase.app`, `_caldavs._tcp` and `_carddavs._tcp` `0 1 443 imap.jkbase.app`.
+
 **The zone already holds another service's mail records**, under `m.jkbase.app`: `resend._domainkey.m`, `send.m` and `rsend.m`. They stay as they are.
 Nothing above uses these names. Should the runbook choose `m.jkbase.app` as `<suffix>`, our DNS writer still can't touch them: it lists,
 changes and deletes only the shapes in `MailDnsGuard::classify` (`mail/dns.rs`), and none of the three has one.
@@ -1312,7 +1361,9 @@ sends it, so assume **the VM is theirs, or an attacker's**.
 - **P0-MBX-2** It can send only as addresses in the host's mailbox list, for its own project, on `personal`, within the
   host's caps.
 - **P0-MBX-3** Nothing it reports changes anything outside its own project. Its answers are bounded and typed.
-- **P0-MBX-4** A client reaches only the project its TLS name belongs to. The id is never re-used. No name, no connection.
+- **P0-MBX-4** A client reaches only the project its TLS name belongs to. No name, no connection. The id is never re-used. A readable
+  name that ever pointed here never passes to another project by itself while the mail it was used with exists (§4.1). (Until readable names came,
+  the rule was that no name is ever re-used; a customer's domain can change hands, so that can't hold for them.)
 - **P0-MBX-5** Management is reachable only from the host, by the fixed list. No public path leads to `/jmap`.
 - **P0-MBX-6** jkbase never answers `250` for mail to a mailbox that doesn't exist, is full, or belongs to a project whose mail
   is off; and never drops what it did accept without the project's admin having been told twice (§5.4), unless they deleted the mailbox or project.
@@ -1331,6 +1382,8 @@ sends it, so assume **the VM is theirs, or an attacker's**.
 | Stolen phone | Revoke one app password; it can't have made another |
 | Smuggling past the proxy to `/jmap` | Allowlist on the raw path; ambiguous encodings refused |
 | Deleted project's name taken over | Clients use `mbx_id`; tables bound to the owner |
+| A domain changes hands, old mail programs still use its server name | It leads nowhere, before a password is sent; the new project can't set it unless the old one releases it, or its mail is gone (§4.1) |
+| Certificate orders burned with bad DNS | None before the name's addresses are ours; the owner's budget |
 | Customer writes as the platform | §9; reserved labels |
 | Forged "passed DMARC" header | Every such header removed at the edge |
 | One mailbox's stuck mail blocks its colleagues | Only the host's own probe can shut a project; a quarter of the spool per mailbox (§5.4) |

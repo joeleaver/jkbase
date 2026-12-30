@@ -192,7 +192,7 @@ impl CertManager {
                 // that fails or hangs holds up no other certificate.
                 mgr.renew_file_certs();
 
-                let (wildcards, custom_hosts): (Vec<String>, Vec<String>) = {
+                let (wildcards, mut custom_hosts): (Vec<String>, Vec<String>) = {
                     let map = mgr.domains.read().await;
                     map.keys()
                         .filter(|h| h.contains('.'))
@@ -202,6 +202,11 @@ impl CertManager {
                         .cloned()
                         .partition(|h| is_wildcard_key(h))
                 };
+                for name in mgr.mail_names.held().keys() {
+                    if !custom_hosts.contains(name) {
+                        custom_hosts.push(name.clone());
+                    }
+                }
                 // A bounded batch of DUE wildcard orders runs concurrently alongside the
                 // custom-domain pass (itself bounded-concurrent); the rest wait for a later tick.
                 let due: Vec<String> = {

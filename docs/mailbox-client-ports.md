@@ -24,6 +24,10 @@ With the ports, TLS and mailboxes all on, `autoconfig.<domain>` and `autodiscove
 of a customer's domain (design §8.6). **They then belong to the platform, whoever had a project or site of that name before:** look
 for one first. They need no certificate of their own (`*.<platform>` covers them), but must resolve to the server.
 
+A project can also have a **readable name** such as `mail.example.com`, and the one with the platform's mail domain `imap.<domain>` and
+`smtp.<domain>` (design §4.1): `jkbase mail mailboxes server-name`. These work on the same ports, each customer's name with a certificate of its own,
+ordered only once its DNS leads here. When `imap.` and `smtp.` are set, **they belong to the platform on 443 too**, whoever had a project of that name before.
+
 ## Before
 
 | What | Why |

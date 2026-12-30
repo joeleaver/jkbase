@@ -484,6 +484,9 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
     backfill_domains(&platform, &domain_map).await;
     // Only now is the domain map authoritative: stop serving cached certs for hosts
     // that are no longer Active domains (e.g. rows the boot purge just removed).
+    if let Err(e) = jkbase_control::api::load_server_names(&state) {
+        tracing::error!(error = %e, "mail server names not read: only the random ones work");
+    }
     if let Some(ref cm) = cert_manager {
         cm.unload_unmapped_certs().await;
     }
@@ -558,6 +561,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
     // Retry the cleanup of every project whose delete didn't finish (failed step or crash): the
     // id stays tombstoned — unregistrable — until it does. After the reconcilers + adoption above,
     // so the teardown sees the settled platform state.
+    tokio::spawn(jkbase_control::api::server_names_loop(state.clone()));
     boot::loops::spawn_project_delete_retry_loop(state);
 
     boot::loops::spawn_loops(

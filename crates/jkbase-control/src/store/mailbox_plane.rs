@@ -418,6 +418,7 @@ impl Store {
         Self::drop_copies_in(txn, &plane.mbx_id, None)?;
         Self::drop_book_in(txn, &plane.mbx_id)?;
         Self::drop_exports_in(txn, &plane.mbx_id, None)?;
+        Self::drop_server_names_in(txn, &plane.mbx_id)?;
         mail_disk_copy::retire_in(txn, project_id, &plane.mbx_id)?;
         // Its VM may run on for a while, on its disk and in its memory.
         let reserved_mem_mib = if vm.vm_recorded {

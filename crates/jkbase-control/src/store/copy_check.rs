@@ -55,6 +55,7 @@ pub(super) const PARSED: &[(TableDefinition<&str, &[u8]>, Parses)] = &[
     (MAILBOXES, is::<Mailbox>),
     (MAILBOX_LOG, is::<MailboxChangeEntry>),
     (MAILBOX_PURGED, is::<mailbox_plane::Purged>),
+    (MAILBOX_SERVER_NAMES, is::<ServerName>),
     (MAIL_PERSONAL_BOUNCES, is::<mail_personal::Bounces>),
 ];
 

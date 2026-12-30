@@ -2,6 +2,10 @@ use super::*;
 
 const HOST: &str = "mbx-1.mail.jkbase.test";
 
+fn at_host() -> MailHosts {
+    MailHosts::one(HOST.into())
+}
+
 /// The text of every element, by its path; it must be well-formed.
 fn read(xml: &str) -> Vec<(String, String)> {
     let mut reader = Reader::from_str(xml);
@@ -49,7 +53,7 @@ fn asks(xml: &str) -> Option<String> {
 
 #[test]
 fn thunderbird_is_told_the_servers_with_tls_and_no_address() {
-    let xml = read(&autoconfig("a.example", HOST));
+    let xml = read(&autoconfig("a.example", &at_host()));
     assert_eq!(all(&xml, "domain"), ["a.example"]);
     assert_eq!(all(&xml, "hostname"), [HOST; 3]);
     assert_eq!(all(&xml, "port"), ["993", "465", "587"]);
@@ -59,7 +63,7 @@ fn thunderbird_is_told_the_servers_with_tls_and_no_address() {
 
 #[test]
 fn outlook_is_told_the_servers_with_tls() {
-    let xml = read(&autodiscover("jo@a.example", HOST));
+    let xml = read(&autodiscover("jo@a.example", &at_host()));
     assert_eq!(all(&xml, "Type"), ["IMAP", "SMTP"]);
     assert_eq!(all(&xml, "Server"), [HOST; 2]);
     assert_eq!(all(&xml, "Port"), ["993", "465"]);
@@ -72,8 +76,8 @@ fn an_address_stays_text() {
     // `&` and `'` may be in a local part.
     let address = "a&b'c@a.example";
     for xml in [
-        autodiscover(address, HOST),
-        apple_profile("jkbase.test", address, HOST),
+        autodiscover(address, &at_host()),
+        apple_profile("jkbase.test", address, &at_host()),
     ] {
         assert!(xml.contains("a&amp;b&apos;c@a.example"), "{xml}");
         assert!(!xml.contains(address));
@@ -165,7 +169,7 @@ fn what_is_no_question_is_refused() {
 
 #[test]
 fn the_profile_covers_mail_calendars_and_contacts_without_a_password() {
-    let text = apple_profile("jkbase.test", "jo@a.example", HOST);
+    let text = apple_profile("jkbase.test", "jo@a.example", &at_host());
     // Its document type is Apple's, by name.
     let xml = read(&text);
     let keys = all(&xml, "key");
@@ -204,7 +208,7 @@ fn the_profile_covers_mail_calendars_and_contacts_without_a_password() {
 #[test]
 fn a_profile_replaces_only_the_same_mailboxs() {
     let ids = |address: &str| {
-        let text = apple_profile("jkbase.test", address, HOST);
+        let text = apple_profile("jkbase.test", address, &at_host());
         let xml = read(&text);
         let mut out = Vec::new();
         for pair in xml.windows(2) {

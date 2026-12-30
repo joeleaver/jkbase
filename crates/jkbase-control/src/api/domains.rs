@@ -338,6 +338,18 @@ pub(super) async fn add_domain(
     if crate::store::host_is_reserved(&host) {
         return conflict(format!("'{host}' is a reserved name"));
     }
+    // It would take the name from mail programs. Another owner's is none of the caller's business,
+    // and whoever proves the DNS is theirs gets it.
+    match state.store.mailbox_server_name(&host) {
+        Ok(Some(l)) if l.plane.tenant_id == tenant.id => {
+            return conflict(format!(
+                "'{host}' is the name of your mail servers; remove it there first (jkbase mail \
+                 mailboxes server-name rm {host})"
+            ));
+        }
+        Ok(_) => {}
+        Err(e) => return internal_error(e),
+    }
     if let Some(other) = foreign_active_owner(&state, &tenant.id, &ownership_conflicts(&host, kind))
     {
         return conflict(format!(
@@ -588,6 +600,10 @@ pub(super) async fn remove_domain(
         Ok(true) => state.mail.changed(),
         Ok(false) => {}
         Err(e) => tracing::warn!(error = %e, host = %host, "mail domain cascade failed; GC will retry"),
+    }
+    // So do the mail server names under it.
+    if let Err(e) = load_server_names(&state) {
+        tracing::warn!(error = %e, "mail server names not read");
     }
     info!(project = %id, host = %host, "domain removed");
     StatusCode::NO_CONTENT.into_response()

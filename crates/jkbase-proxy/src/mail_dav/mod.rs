@@ -28,6 +28,7 @@ use exchange::{Exchange, forgetful};
 use hyper::body::{Body, Bytes, Incoming};
 use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
+use jkbase_common::mail_names::MailNames;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -126,6 +127,8 @@ pub struct MailDavConfig {
     pub sessions: Arc<MailSessions>,
     /// The same as the mail ports': a wrong password counts wherever it was tried.
     pub standings: Arc<Standings>,
+    /// The readable names, beside the `.mail.<domain>` ones.
+    pub names: MailNames,
     pub limits: DavLimits,
     pub vm_port: u16,
 }
@@ -187,7 +190,7 @@ impl MailDav {
 
     /// Whether this host is a mail name, known or not: then nobody else answers for it.
     pub(crate) fn owns(&self, hostname: &str) -> bool {
-        hostname.ends_with(&self.name_suffix)
+        hostname.ends_with(&self.name_suffix) || self.config.names.has(hostname)
     }
 
     /// Answer a request for a host that is [`Self::owns`]'s. Never logs what the client sent.
@@ -234,10 +237,7 @@ impl MailDav {
             later(StatusCode::TOO_MANY_REQUESTS, why, Duration::from_secs(60))
         })?;
 
-        let id = hostname.strip_suffix(&self.name_suffix);
-        let id = id.filter(|id| !id.is_empty() && !id.contains('.'));
-        let id = id.ok_or_else(|| refuse(StatusCode::NOT_FOUND, "not a mail name"))?;
-        let route = self.find(id)?;
+        let route = self.find(hostname)?;
         if let Target::WellKnown(to) = target {
             return Ok(redirect(to));
         }
@@ -275,7 +275,7 @@ impl MailDav {
             known,
         );
         let slot = Arc::new(slot.map_err(|_| unavailable("no slot"))?);
-        if self.find(id)? != route {
+        if self.find(hostname)? != route {
             return Err(unavailable("closed while connecting"));
         }
 
@@ -318,8 +318,8 @@ impl MailDav {
             })
     }
 
-    fn find(&self, id: &str) -> Result<MailRoute, Refusal> {
-        match self.config.backend.find(id) {
+    fn find(&self, name: &str) -> Result<MailRoute, Refusal> {
+        match self.config.backend.find_name(name, &self.name_suffix) {
             MailLookup::Serve(route) => Ok(route),
             MailLookup::TryAgain => Err(unavailable("closed for now")),
             MailLookup::Unknown => Err(refuse(StatusCode::NOT_FOUND, "unknown mail name")),

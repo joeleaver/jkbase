@@ -9,10 +9,11 @@
 
 use super::mail::{RecordCheck, TenantDnsRecord};
 use super::mailbox_access::{mail_host, platform};
+use super::mailbox_server_names::hosts_for;
 use super::mailbox_setup::{guarded, too_often};
 use super::*;
 use crate::mail::client_setup::{
-    PORTS, apple_profile, autoconfig, autodiscover, autodiscover_address,
+    MailHosts, PORTS, apple_profile, autoconfig, autodiscover, autodiscover_address,
 };
 use crate::store::MailDomain;
 use axum::Form;
@@ -39,7 +40,7 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
 /// Whose settings are asked for.
 struct Found {
     address: String,
-    host: String,
+    hosts: MailHosts,
 }
 
 /// The settings for `address`, or the one answer to all that have none.
@@ -50,8 +51,10 @@ fn find(state: &AppState, address: Option<&str>) -> Result<Found, Box<Response>>
     let address = address.ok_or_else(none)?;
     let plane = state.store.mail_setup_plane(&address);
     let plane = plane.map_err(|e| Box::new(super::mail::mail_internal(e)))?;
-    let host = mail_host(state, &plane.ok_or_else(none)?);
-    Ok(Found { address, host })
+    let plane = plane.ok_or_else(none)?;
+    let domain = address.rsplit_once('@').map_or("", |(_, d)| d);
+    let hosts = hosts_for(state, &plane, domain);
+    Ok(Found { address, hosts })
 }
 
 fn document(kind: &'static str, body: String) -> Response {
@@ -80,7 +83,7 @@ async fn thunderbird(
     match find(&state, asked.emailaddress.as_deref()) {
         Ok(f) => {
             let domain = f.address.rsplit_once('@').map_or("", |(_, d)| d);
-            document("application/xml", autoconfig(domain, &f.host))
+            document("application/xml", autoconfig(domain, &f.hosts))
         }
         Err(e) => *e,
     }
@@ -99,7 +102,7 @@ async fn outlook(
         return StatusCode::BAD_REQUEST.into_response();
     };
     match find(&state, Some(&address)) {
-        Ok(f) => document("application/xml", autodiscover(&f.address, &f.host)),
+        Ok(f) => document("application/xml", autodiscover(&f.address, &f.hosts)),
         Err(e) => *e,
     }
 }
@@ -120,7 +123,7 @@ async fn apple(
     }
     match find(&state, Some(&b.address)) {
         Ok(f) => {
-            let profile = apple_profile(&platform(&state), &f.address, &f.host);
+            let profile = apple_profile(&platform(&state), &f.address, &f.hosts);
             let name = [(
                 header::CONTENT_DISPOSITION,
                 "attachment; filename=\"mailbox.mobileconfig\"",
@@ -150,7 +153,7 @@ pub(super) fn srv_records(
     let Some(plane) = plane.filter(|p| p.state.keeps_names()) else {
         return Ok(Vec::new());
     };
-    let host = mail_host(state, &plane.mbx_id);
+    let hosts = hosts_for(state, &plane.mbx_id, &md.domain);
     let record = |service: &str, port: u16, host: &str, purpose| TenantDnsRecord {
         name: format!("_{service}._tcp.{}", md.domain),
         rtype: "SRV",
@@ -160,10 +163,10 @@ pub(super) fn srv_records(
     };
     const PROGRAMS: &str = "mail programs set themselves up";
     let mut out = vec![
-        record("imaps", PORTS.imaps, &host, PROGRAMS),
-        record("submissions", PORTS.submissions, &host, PROGRAMS),
-        record("caldavs", PORTS.https, &host, PROGRAMS),
-        record("carddavs", PORTS.https, &host, PROGRAMS),
+        record("imaps", PORTS.imaps, &hosts.imap, PROGRAMS),
+        record("submissions", PORTS.submissions, &hosts.smtp, PROGRAMS),
+        record("caldavs", PORTS.https, &hosts.dav, PROGRAMS),
+        record("carddavs", PORTS.https, &hosts.dav, PROGRAMS),
     ];
     // On the platform's own domain Outlook asks there anyway.
     let platform = platform(state);
@@ -188,15 +191,31 @@ fn same_server(answer: &str, want: &str) -> bool {
     server(answer).is_some_and(|a| Some(a) == server(want))
 }
 
+/// `record`'s value with the name that always works, which is as good as a readable one.
+fn at_default(record: &str, default: &str) -> Option<String> {
+    let (rest, host) = record.rsplit_once(' ')?;
+    (!host.starts_with("autodiscover.")).then(|| format!("{rest} {default}"))
+}
+
 /// Look `records` up in public DNS, all at once. Only names under the customer's own domain are
 /// asked for, and nothing an answer names is looked up or connected to.
-pub(super) async fn check_srv(state: &AppState, records: Vec<TenantDnsRecord>) -> Vec<RecordCheck> {
+pub(super) async fn check_srv(
+    state: &AppState,
+    project_id: &str,
+    records: Vec<TenantDnsRecord>,
+) -> Vec<RecordCheck> {
+    let plane = state.store.mailbox_plane(project_id).ok().flatten();
+    let default = plane.map(|p| mail_host(state, &p.mbx_id));
     let ask = |r: &TenantDnsRecord| tokio::spawn((state.dns_lookup)(r.name.clone(), "SRV"));
     let asked: Vec<_> = records.iter().map(ask).collect();
     let mut out = Vec::with_capacity(records.len());
     for (r, answer) in records.into_iter().zip(asked) {
+        let also = default.as_ref().and_then(|d| at_default(&r.value, d));
+        let good = |a: &str| {
+            same_server(a, &r.value) || also.as_ref().is_some_and(|w| same_server(a, w))
+        };
         let result = match answer.await.map_err(anyhow::Error::from).flatten() {
-            Ok(answers) if answers.iter().any(|a| same_server(a, &r.value)) => "ok",
+            Ok(answers) if answers.iter().any(|a| good(a)) => "ok",
             Ok(_) => "missing",
             Err(e) => {
                 tracing::warn!(error = %e, name = %r.name, "mail verify DNS lookup failed");

@@ -2,7 +2,7 @@
 
 use crate::cli::Args;
 use anyhow::Result;
-use jkbase_control::store::{AcmeOrderBudget, Store};
+use jkbase_control::store::{AcmeOrderBudget, DomainStatus, Store};
 use jkbase_proxy::DomainMap;
 use jkbase_proxy::tls::CertManager;
 use std::path::Path;
@@ -140,7 +140,7 @@ pub(crate) async fn setup(
 }
 
 /// The cert manager's per-tenant order gate: charge each tenant cert order (by domain-map
-/// key) to the owning tenant's persisted budget. Unknown host, or a store error, denies
+/// key, or mail server name) to the owning tenant's persisted budget. Unknown host, or a store error, denies
 /// (fail closed; a store error retries shortly).
 fn tenant_order_gate(
     store: Store,
@@ -149,10 +149,19 @@ fn tenant_order_gate(
     use jkbase_proxy::tls::OrderPermit;
     Arc::new(move |host: &str| {
         let now = jkbase_control::auth::timestamp();
-        let Ok(Some(rec)) = store.get_domain(host) else {
+        let owner = match store.get_domain(host) {
+            Ok(Some(rec)) if rec.status == DomainStatus::Active => Some(rec.tenant_id),
+            // Then it is a mail server name; whoever claims the host without proof doesn't pay.
+            Ok(_) => match store.mailbox_server_name(host) {
+                Ok(name) => name.map(|l| l.plane.tenant_id),
+                Err(_) => None,
+            },
+            Err(_) => None,
+        };
+        let Some(owner) = owner else {
             return OrderPermit::Denied { retry_at: None };
         };
-        match store.charge_tenant_acme_order(&rec.tenant_id, now, &budget) {
+        match store.charge_tenant_acme_order(&owner, now, &budget) {
             Ok(None) => OrderPermit::Allowed,
             Ok(Some(t)) => OrderPermit::Denied { retry_at: Some(t) },
             Err(e) => {

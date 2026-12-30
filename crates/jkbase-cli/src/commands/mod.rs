@@ -24,6 +24,7 @@ mod mailbox_export;
 mod mailbox_held;
 mod mailbox_off;
 mod mailbox_restored;
+mod mailbox_server_name;
 mod mailbox_upgrade;
 mod project;
 mod quota;

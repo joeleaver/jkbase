@@ -65,6 +65,7 @@ mod mailbox_export;
 mod mailbox_held;
 mod mailbox_off;
 mod mailbox_restored;
+mod mailbox_server_names;
 mod mailbox_setup;
 mod mailbox_disks;
 mod mailbox_upgrade;
@@ -101,6 +102,7 @@ pub use errors::*;
 use git::*;
 use l4::*;
 use mail::*;
+pub use mailbox_server_names::{load_server_names, server_names_loop};
 pub use mailbox_export::{ExportNotBegun, ExportRequest, ExportStatus, MailExport};
 pub use mail::{MailDomainResponse, MailVerifyResponse, TenantDnsRecord};
 use mail_approval::*;
@@ -421,6 +423,8 @@ mod mailbox_export_tests;
 mod mailbox_held_tests;
 #[cfg(test)]
 mod mailbox_off_tests;
+#[cfg(test)]
+mod mailbox_server_names_tests;
 #[cfg(test)]
 mod mailbox_upgrade_tests;
 #[cfg(test)]

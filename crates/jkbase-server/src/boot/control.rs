@@ -42,12 +42,17 @@ pub(crate) fn app_state(
         // An explicit request (verify / re-verify) re-arms a backed-off or abandoned
         // wildcard; the reconcile loop honours the backoff.
         let cm_req = cm.clone();
+        state.mail_names = cm.mail_names();
         state.cert_request = Some(Arc::new(move |host: String| cm_req.request_cert(host)));
         let cm_status = cm.clone();
         state.cert_status = Some(Arc::new(move |host: &str| {
             use jkbase_control::api::CertState;
             use jkbase_proxy::tls::HostCertState;
+            // One that has expired is loaded still, and no use to anybody.
+            let live = cm_status.host_cert_live(host);
             match cm_status.cert_state(host) {
+                HostCertState::Issued if !live => CertState::Missing,
+                HostCertState::RenewalFailed { retry_at } if !live => CertState::Failed { retry_at },
                 HostCertState::Missing => CertState::Missing,
                 HostCertState::Issued => CertState::Issued,
                 HostCertState::Failed { retry_at } => CertState::Failed { retry_at },

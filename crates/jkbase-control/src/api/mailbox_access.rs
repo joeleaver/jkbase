@@ -4,9 +4,10 @@
 //! **An app password is in one answer, once,** and a setup link's secret too: neither is in a log
 //! or an error, and no cache may keep the answer.
 
+use super::mailbox_server_names::{hosts_for, hosts_of_project};
 use super::mailboxes::{Gives, change, not_available, not_enabled, refusal};
 use super::*;
-use crate::mail::client_setup::PORTS;
+use crate::mail::client_setup::{MailHosts, PORTS};
 use crate::store::{
     AppPasswordState, By, Mailbox, MailboxPlane, MailboxRefusal, app_password_name,
 };
@@ -96,21 +97,21 @@ pub(super) fn platform(state: &AppState) -> String {
     jkbase_common::routing::normalize_host(&state.platform_domain)
 }
 
-/// The one name of the plane's servers, for all protocols.
+/// The name of the plane's servers that always works, for all protocols.
 pub(super) fn mail_host(state: &AppState, mbx_id: &str) -> String {
     format!("{mbx_id}.mail.{}", platform(state))
 }
 
-fn settings_of(state: &AppState, mbx_id: &str) -> ClientSettings {
-    let at = |port, security| MailServer {
-        host: mail_host(state, mbx_id),
+fn settings_at(hosts: &MailHosts) -> ClientSettings {
+    let at = |host: &str, port, security| MailServer {
+        host: host.into(),
         port,
         security,
     };
     ClientSettings {
-        imap: at(PORTS.imaps, "tls"),
-        smtp: at(PORTS.submissions, "tls"),
-        smtp_starttls: at(PORTS.submission, "starttls"),
+        imap: at(&hosts.imap, PORTS.imaps, "tls"),
+        smtp: at(&hosts.smtp, PORTS.submissions, "tls"),
+        smtp_starttls: at(&hosts.smtp, PORTS.submission, "starttls"),
     }
 }
 
@@ -171,12 +172,14 @@ pub(super) async fn make_password(
         return Err(PasswordError::Unavailable);
     };
     let made = access.add_password(what).await?;
+    let domain = made.address.rsplit_once('@').map_or("", |(_, d)| d);
+    let settings = settings_at(&hosts_for(state, mbx_id, domain));
     Ok(NewPasswordAnswer {
         tag: made.tag,
         name: made.name,
         address: made.address,
         password: made.secret,
-        settings: settings_of(state, mbx_id),
+        settings,
     })
 }
 
@@ -341,7 +344,10 @@ async fn client_settings(
         return project_not_found(&id);
     }
     match state.store.mailbox_plane(&id) {
-        Ok(Some(p)) => Json(settings_of(&state, &p.mbx_id)).into_response(),
+        Ok(Some(p)) => match hosts_of_project(&state, &p.mbx_id) {
+            Ok(hosts) => Json(settings_at(&hosts)).into_response(),
+            Err(e) => internal_error(e),
+        },
         Ok(None) => not_enabled(&id),
         Err(e) => internal_error(e),
     }

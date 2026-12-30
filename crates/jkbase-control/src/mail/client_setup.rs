@@ -35,10 +35,31 @@ pub const PORTS: Ports = Ports {
     https: 443,
 };
 
+/// The names a program is told.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailHosts {
+    pub imap: String,
+    pub smtp: String,
+    /// Calendars and contacts.
+    pub dav: String,
+}
+
+impl MailHosts {
+    /// One name for everything.
+    pub fn one(host: String) -> Self {
+        Self {
+            imap: host.clone(),
+            smtp: host.clone(),
+            dav: host,
+        }
+    }
+}
+
 /// Thunderbird's `config-v1.1.xml` for all of `domain`. The program puts the address in itself.
-pub fn autoconfig(domain: &str, host: &str) -> String {
-    let (domain, host) = (escape(domain), escape(host));
-    let server = |tag: &str, kind: &str, port: u16, socket: &str| {
+pub fn autoconfig(domain: &str, hosts: &MailHosts) -> String {
+    let domain = escape(domain);
+    let server = |tag: &str, kind: &str, host: &str, port: u16, socket: &str| {
+        let host = escape(host);
         format!(
             r#"    <{tag} type="{kind}">
       <hostname>{host}</hostname>
@@ -60,16 +81,17 @@ pub fn autoconfig(domain: &str, host: &str) -> String {
 {}{}{}  </emailProvider>
 </clientConfig>
 "#,
-        server("incomingServer", "imap", PORTS.imaps, "SSL"),
-        server("outgoingServer", "smtp", PORTS.submissions, "SSL"),
-        server("outgoingServer", "smtp", PORTS.submission, "STARTTLS"),
+        server("incomingServer", "imap", &hosts.imap, PORTS.imaps, "SSL"),
+        server("outgoingServer", "smtp", &hosts.smtp, PORTS.submissions, "SSL"),
+        server("outgoingServer", "smtp", &hosts.smtp, PORTS.submission, "STARTTLS"),
     )
 }
 
 /// Outlook's settings for `address`.
-pub fn autodiscover(address: &str, host: &str) -> String {
-    let (address, host) = (escape(address), escape(host));
-    let protocol = |kind: &str, port: u16| {
+pub fn autodiscover(address: &str, hosts: &MailHosts) -> String {
+    let address = escape(address);
+    let protocol = |kind: &str, host: &str, port: u16| {
+        let host = escape(host);
         format!(
             "      <Protocol>
         <Type>{kind}</Type>
@@ -96,8 +118,8 @@ pub fn autodiscover(address: &str, host: &str) -> String {
   </Response>
 </Autodiscover>
 "#,
-        protocol("IMAP", PORTS.imaps),
-        protocol("SMTP", PORTS.submissions),
+        protocol("IMAP", &hosts.imap, PORTS.imaps),
+        protocol("SMTP", &hosts.smtp, PORTS.submissions),
     )
 }
 
@@ -207,7 +229,7 @@ fn dict(entries: &[(&str, Plist)]) -> String {
 
 /// Apple's profile (`.mobileconfig`) for `address`: mail, calendars and contacts. Not signed, and
 /// the device asks for the password as it installs it.
-pub fn apple_profile(platform: &str, address: &str, host: &str) -> String {
+pub fn apple_profile(platform: &str, address: &str, hosts: &MailHosts) -> String {
     use Plist::{Is, Number, Text};
     let whole = profile_id(platform, address, "profile");
     let base = format!("{platform}.mailbox.{whole}");
@@ -236,7 +258,7 @@ pub fn apple_profile(platform: &str, address: &str, host: &str) -> String {
                 "IncomingMailServerAuthentication",
                 Text("EmailAuthPassword"),
             ),
-            ("IncomingMailServerHostName", Text(host)),
+            ("IncomingMailServerHostName", Text(&hosts.imap)),
             ("IncomingMailServerPortNumber", Number(PORTS.imaps)),
             ("IncomingMailServerUseSSL", Is(true)),
             ("IncomingMailServerUsername", Text(address)),
@@ -244,7 +266,7 @@ pub fn apple_profile(platform: &str, address: &str, host: &str) -> String {
                 "OutgoingMailServerAuthentication",
                 Text("EmailAuthPassword"),
             ),
-            ("OutgoingMailServerHostName", Text(host)),
+            ("OutgoingMailServerHostName", Text(&hosts.smtp)),
             ("OutgoingMailServerPortNumber", Number(PORTS.submissions)),
             ("OutgoingMailServerUseSSL", Is(true)),
             ("OutgoingMailServerUsername", Text(address)),
@@ -256,7 +278,7 @@ pub fn apple_profile(platform: &str, address: &str, host: &str) -> String {
         "com.apple.caldav.account",
         &[
             ("CalDAVAccountDescription", Text(address)),
-            ("CalDAVHostName", Text(host)),
+            ("CalDAVHostName", Text(&hosts.dav)),
             ("CalDAVPort", Number(PORTS.https)),
             ("CalDAVUseSSL", Is(true)),
             ("CalDAVUsername", Text(address)),
@@ -267,7 +289,7 @@ pub fn apple_profile(platform: &str, address: &str, host: &str) -> String {
         "com.apple.carddav.account",
         &[
             ("CardDAVAccountDescription", Text(address)),
-            ("CardDAVHostName", Text(host)),
+            ("CardDAVHostName", Text(&hosts.dav)),
             ("CardDAVPort", Number(PORTS.https)),
             ("CardDAVUseSSL", Is(true)),
             ("CardDAVUsername", Text(address)),

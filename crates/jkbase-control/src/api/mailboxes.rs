@@ -291,6 +291,7 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         .merge(super::mailbox_export::routes())
         .merge(super::mailbox_held::routes())
         .merge(super::mailbox_off::routes())
+        .merge(super::mailbox_server_names::routes())
         .merge(super::mailbox_upgrade::routes())
         .merge(super::mailbox_disks::routes())
         .merge(super::mailbox_restored::routes())

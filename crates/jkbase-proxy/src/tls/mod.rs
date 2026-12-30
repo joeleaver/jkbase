@@ -46,6 +46,7 @@ use acme::obtain_account;
 use anyhow::Result;
 use health::{ISSUE_HEALTH_FILE, IssueHealthBook, TokenBucket, load_health};
 use instant_acme::Account;
+use jkbase_common::mail_names::MailNames;
 use resolver::Resolver;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -144,6 +145,9 @@ pub struct CertManager {
     mx_enabled: std::sync::atomic::AtomicBool,
     /// Keep the `*.mail.{domain}` cert (the mail ports are on): [`Self::enable_mail_cert`].
     mail_enabled: std::sync::atomic::AtomicBool,
+    /// Customers' mail server names: each gets a certificate like a custom domain's, but only while
+    /// DNS leads here.
+    mail_names: MailNames,
     /// Keep the `*.files.{domain}` cert: [`Self::enable_files_cert`].
     files_enabled: std::sync::atomic::AtomicBool,
     /// Keep the `*.signed.{domain}` cert: [`Self::enable_signed_cert`].
@@ -186,6 +190,7 @@ impl CertManager {
             tenant_bucket: Mutex::new(tenant_bucket),
             mx_enabled: std::sync::atomic::AtomicBool::new(false),
             mail_enabled: std::sync::atomic::AtomicBool::new(false),
+            mail_names: MailNames::default(),
             files_enabled: std::sync::atomic::AtomicBool::new(false),
             signed_enabled: std::sync::atomic::AtomicBool::new(false),
         });
@@ -217,6 +222,11 @@ impl CertManager {
     /// HTTP-01 challenge body for `token`, if one is currently outstanding.
     pub async fn challenge_response(&self, token: &str) -> Option<String> {
         self.challenges.read().await.get(token).cloned()
+    }
+
+    /// The list of mail server names this manager goes by, for whoever keeps it.
+    pub fn mail_names(&self) -> MailNames {
+        self.mail_names.clone()
     }
 
     /// Whether a per-host certificate has been issued and loaded for `host`.

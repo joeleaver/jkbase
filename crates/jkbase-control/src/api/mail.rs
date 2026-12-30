@@ -365,7 +365,7 @@ pub(super) async fn verify_mail_domain(
         }
     }
     // Mail works without these: they say nothing about the domain's status.
-    checks.extend(check_srv(&state, programs).await);
+    checks.extend(check_srv(&state, &id, programs).await);
     Json(MailVerifyResponse {
         domain,
         status,
