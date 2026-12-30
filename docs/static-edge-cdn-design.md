@@ -189,12 +189,17 @@ choice by `Accept-Encoding` in `jkbase-routing/src/encoding.rs`. What the points
   checksum, a copy must have the size its index says; anything else is as if there were none. So nothing is
   synced to disk, which the hard disks would feel.
 - **Who:** one thread, one file at a time, for the projects the edge serves (not those only compared).
-  Projects take turns of 30 s. A running server finds existing deployments the same way as new ones.
-- **Limits:** files from 1 KiB to 128 MiB; per version the 4,000 largest and 1 GiB; per project 20 minutes of
-  CPU a day; per run 5 minutes of CPU and 1 GiB of memory. A copy must save a tenth. None are made while the
+  Accounts take turns of 30 s, and an account's projects within them. A running server finds existing deployments the same way as new ones.
+- **Limits:** files from 1 KiB to 128 MiB; per version the 4,000 largest and 1 GiB; 20 minutes of
+  CPU a day per project and an hour per account, which deleting projects doesn't give back; per run 5 minutes of CPU and 1 GiB of memory. A copy must save a tenth. None are made while the
   host's disk has less than 15 % free. Copies of versions no longer live: 2 GiB a project.
 - **Storage:** the live version's copies are billed, but no quota check counts them. They are made only as far
   as the project has room, and dropped (looked at every 10 minutes) when it needs that room itself.
+- **Disk priority:** the lowest CPU priority, but not the idle I/O class: making and removing files in that
+  class makes everybody's commits wait (`jkbase_pace::priority`). The ops cgroup's `io.max` is the brake.
+- **Off the edge:** a project the edge no longer serves, or compresses, gets no new copies. Those there are
+  stay for its return, and still go with their version or when the project needs the room.
+- **304:** a visitor who still has the uncompressed file is told to keep it, even if they accept a copy.
 - **The child** has the original as stdin and the copy as stdout, and nothing else: its own user, no network,
   and a seccomp list of calls without `open` or `socket`. It reads each copy back and compares the hash.
 - **Compressed answers have no `Last-Modified` and no `Accept-Ranges`.** The agent and the edge can both answer

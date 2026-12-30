@@ -1,7 +1,7 @@
 //! Compressed copies: made by the real maker and its confined child, asked for over HTTP.
 
 use super::*;
-use jkbase_proxy::edge::{Maker, Program, Room};
+use jkbase_proxy::edge::{CopiesHost, Maker, Program, Room};
 use std::path::Path;
 
 /// Text that shrinks, different for each `seed`.
@@ -11,20 +11,37 @@ fn text(seed: &str) -> Vec<u8> {
         .into_bytes()
 }
 
-/// Make every copy there is to make, with `room` bytes for [`PROJECT`].
+/// One account with `room` bytes for [`PROJECT`], and any number for its others.
+struct Account {
+    room: u64,
+}
+
+impl CopiesHost for Account {
+    fn owner(&self, _: &str) -> anyhow::Result<String> {
+        Ok("someone".into())
+    }
+
+    fn room(&self, project: &str) -> anyhow::Result<Room> {
+        Ok(Room {
+            bytes: if project == PROJECT {
+                self.room
+            } else {
+                u64::MAX
+            },
+            disk_full: false,
+        })
+    }
+}
+
+/// Make every copy there is to make.
 fn make(s: &Setup, room: u64) {
     let program = Program {
         path: env!("CARGO_BIN_EXE_jkbase-compress-static").into(),
         args: Vec::new(),
         cgroup: None,
     };
-    let room = Box::new(move |project: &str| {
-        Ok(Room {
-            bytes: if project == PROJECT { room } else { u64::MAX },
-            disk_full: false,
-        })
-    });
-    let mut maker = Maker::new(&s.edge, &s.hosting, program, room).unwrap();
+    let host = Box::new(Account { room });
+    let mut maker = Maker::new(&s.edge, &s.hosting, program, host).unwrap();
     while maker.round() {}
 }
 
@@ -144,6 +161,13 @@ async fn a_browser_gets_the_copy_it_accepts() {
     let same = ask(&s, "GET", "/app.js", &[BR, ("If-None-Match", &etag)]).await;
     assert_eq!((same.status, same.etag()), (304, etag.clone()));
     assert_eq!(same.header("vary").as_deref(), Some("Accept-Encoding"));
+    assert_eq!(same.header("content-encoding"), None);
+    // Who has the file as it is keeps it, by its tag or its date.
+    let date = plain.header("last-modified").unwrap();
+    for held in [("If-None-Match", plain.etag()), ("If-Modified-Since", date)] {
+        let kept = ask(&s, "GET", "/app.js", &[BR, (held.0, &held.1)]).await;
+        assert_eq!((kept.status, kept.etag()), (304, plain.etag()));
+    }
     let other = ask(&s, "GET", "/app.js", &[("If-None-Match", &etag)]).await;
     assert_eq!(
         (other.status, &other.body),

@@ -1,10 +1,15 @@
 //! Makes the compressed copies in the background, for the projects the edge serves.
 //!
-//! One file of one project at a time, on one thread, so all projects together never take more than
-//! one core. Projects take turns of [`SLICE`], and each has [`CPU_A_DAY`]: a tenant who deploys new
-//! large files all day pays with their own copies, not with anybody else's. What a turn achieved is
-//! in the index, so nothing about a project's files stays in memory between turns, and a restart
-//! loses at most one.
+//! One file of one project at a time, on one thread, so all of them together never take more than
+//! one core. Accounts take turns of [`SLICE`], and within one its projects do. Each project has
+//! [`CPU_A_DAY`] and each account [`ACCOUNT_CPU_A_DAY`], whatever projects it deletes and makes: a
+//! tenant who deploys new large files all day pays with their own copies, not with anybody else's.
+//! What a turn achieved is in the index, so nothing about a project's files stays in memory between
+//! turns, and a restart loses at most one.
+//!
+//! The thread is at the lowest CPU priority but not in the idle I/O class, nor are its children:
+//! they change the file system, and everybody's commits would wait for that
+//! (`jkbase_pace::priority`). The ops cgroup holds their traffic down.
 //!
 //! Nothing waits for the disk to have a copy (`fsync` per file would stall the hard disks): a copy
 //! cut short by a power failure has the wrong size, which the edge and the next [`sweep`] see, and
@@ -17,7 +22,6 @@ use super::child_run::Ended;
 pub use super::child_run::Program;
 use super::tree::{self, Candidate};
 use super::{copy_name, read_index, size_of};
-use jkbase_common::served_deployment::ServedDeployment;
 use jkbase_common::static_copies::{self, Hash, Index, Record, TreeId};
 use jkbase_routing::encoding::Encoding;
 use std::collections::{HashMap, HashSet};
@@ -31,12 +35,13 @@ use std::time::{Duration, Instant};
 
 /// How long a project's turn lasts; the file it is at is finished.
 const SLICE: Duration = Duration::from_secs(30);
-/// Most CPU time spent on one project in [`DAY`].
+/// Most CPU time spent on one project, and on all of one account's, in [`DAY`].
 const CPU_A_DAY: Duration = Duration::from_secs(20 * 60);
+const ACCOUNT_CPU_A_DAY: Duration = Duration::from_secs(60 * 60);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// How often a project whose copies are made is asked whether it still has room for them.
 const LOOK_AGAIN: Duration = Duration::from_secs(10 * 60);
-/// And one that had none, or where something failed.
+/// And one that had none, used up its CPU time, or where something failed.
 const TRY_AGAIN: Duration = Duration::from_secs(60 * 60);
 /// So many files failing end a turn.
 const MOST_FAILURES: usize = 3;
@@ -52,25 +57,58 @@ pub struct Room {
     pub disk_full: bool,
 }
 
-/// Asked before each turn. Reads the disk: only from the maker's thread.
-pub type AskRoom = Box<dyn Fn(&str) -> anyhow::Result<Room> + Send>;
+/// What the maker asks of the server. It may read the disk: only the maker's thread asks.
+pub trait Host: Send {
+    /// The account that pays for `project`.
+    fn owner(&self, project: &str) -> anyhow::Result<String>;
+    fn room(&self, project: &str) -> anyhow::Result<Room>;
+}
 
 pub struct Maker {
     edge: Arc<EdgeInner>,
     hosting: OwnedFd,
     program: Program,
-    room: AskRoom,
+    host: Box<dyn Host>,
     seen: HashMap<String, Seen>,
+    accounts: HashMap<String, Used>,
 }
 
-/// What is remembered of a project, for [`DAY`] from its first turn.
-struct Seen {
+/// CPU time used since the first turn, for [`DAY`].
+struct Used {
     since: Instant,
     cpu: Duration,
+}
+
+impl Used {
+    fn none() -> Self {
+        Self {
+            since: Instant::now(),
+            cpu: Duration::ZERO,
+        }
+    }
+
+    fn holds(&self) -> bool {
+        self.since.elapsed() < DAY
+    }
+}
+
+/// What is remembered of a project.
+struct Seen {
+    used: Used,
     deployment: String,
+    /// Whether it gets new copies: the edge serves it, compressed.
+    making: bool,
     next: Instant,
+    /// When its last turn ended: the longest ago goes first.
+    last: Option<Instant>,
     /// The deployments' folder at the last [`sweep`]: it changes when a version comes or goes.
     swept: Option<TreeId>,
+}
+
+/// The CPU time of one turn.
+struct Cpu {
+    used: Duration,
+    most: Duration,
 }
 
 /// How a project's turn ended.
@@ -81,7 +119,7 @@ enum Turn {
     Complete,
     /// No room, or a failure that may pass.
     Later,
-    /// Nothing left of its [`CPU_A_DAY`].
+    /// Nothing left of its CPU time.
     Spent,
 }
 
@@ -91,68 +129,99 @@ impl Maker {
         edge: &StaticEdge,
         hosting_dir: &Path,
         program: Program,
-        room: AskRoom,
+        host: Box<dyn Host>,
     ) -> io::Result<Self> {
         Ok(Self {
             edge: edge.inner.clone(),
             hosting: beneath::open_base(hosting_dir)?,
             program,
-            room,
+            host,
             seen: HashMap::new(),
+            accounts: HashMap::new(),
         })
     }
 
-    /// Give each project that has something to do a turn. `true`: there is more to do.
+    /// Give each account with something to do a turn. `true`: there is more to do.
     pub fn round(&mut self) -> bool {
         // A deploy takes the project off the table for a moment: what it used is kept all the same.
-        self.seen.retain(|_, s| s.since.elapsed() < DAY);
-        let mut more = false;
-        for (id, served) in self.edge.served.all() {
-            if !self.edge.switch.compresses() {
-                return false;
-            }
-            if self.edge.mode_for(&id) == EdgeMode::Serve {
-                more |= self.turn(&id, &served);
-            }
-        }
-        more
-    }
-
-    fn turn(&mut self, id: &str, served: &ServedDeployment) -> bool {
+        self.seen.retain(|_, s| s.used.holds());
+        self.accounts.retain(|_, a| a.holds());
         let now = Instant::now();
-        let mut seen = self.seen.remove(id).unwrap_or_else(|| Seen {
-            since: now,
-            cpu: Duration::ZERO,
-            deployment: String::new(),
-            next: now,
-            swept: None,
-        });
-        if seen.deployment != served.deployment_id {
-            seen.deployment = served.deployment_id.clone();
-            seen.next = now;
+        let compresses = self.edge.switch.compresses();
+        let mut due = Vec::new();
+        for (id, served) in self.edge.served.all() {
+            let making = compresses && self.edge.mode_for(&id) == EdgeMode::Serve;
+            let seen = self.seen.entry(id.clone()).or_insert_with(|| Seen {
+                used: Used::none(),
+                deployment: String::new(),
+                making,
+                next: now,
+                last: None,
+                swept: None,
+            });
+            if seen.deployment != served.deployment_id || seen.making != making {
+                seen.deployment = served.deployment_id.clone();
+                seen.making = making;
+                seen.next = now;
+            }
+            if seen.next <= now {
+                due.push((seen.last, id, served.version));
+            }
         }
+        due.sort();
+        let mut had_one = HashSet::new();
         let mut more = false;
-        if seen.next <= now {
-            let turn = self
-                .look(id, served.version, &mut seen)
-                .unwrap_or_else(|e| {
+        for (_, id, version) in due {
+            let owner = match self.host.owner(&id) {
+                Ok(owner) => owner,
+                Err(e) => {
                     tracing::warn!(project_id = id, error = %format!("{e:#}"),
-                    "static files not compressed for now");
-                    Turn::Later
-                });
-            more = turn == Turn::More;
-            seen.next = match turn {
-                Turn::More => now,
-                Turn::Complete => now + LOOK_AGAIN,
-                Turn::Later => now + TRY_AGAIN,
-                Turn::Spent => seen.since + DAY,
+                        "static files not compressed: whose are they?");
+                    if let Some(seen) = self.seen.get_mut(&id) {
+                        seen.next = now + TRY_AGAIN;
+                    }
+                    continue;
+                }
             };
+            if had_one.insert(owner.clone()) {
+                more |= self.turn(&id, version, owner);
+            } else {
+                more = true;
+            }
         }
-        self.seen.insert(id.to_string(), seen);
         more
     }
 
-    fn look(&self, id: &str, version: u64, seen: &mut Seen) -> anyhow::Result<Turn> {
+    fn turn(&mut self, id: &str, version: u64, owner: String) -> bool {
+        let Some(mut seen) = self.seen.remove(id) else {
+            return false;
+        };
+        let by_all = self.accounts.get(&owner).map_or(Duration::ZERO, |a| a.cpu);
+        let mut cpu = Cpu {
+            used: Duration::ZERO,
+            most: (CPU_A_DAY.saturating_sub(seen.used.cpu))
+                .min(ACCOUNT_CPU_A_DAY.saturating_sub(by_all)),
+        };
+        let turn = self.look(id, version, &mut seen, &mut cpu);
+        seen.used.cpu += cpu.used;
+        (self.accounts.entry(owner).or_insert_with(Used::none)).cpu += cpu.used;
+        let turn = turn.unwrap_or_else(|e| {
+            tracing::warn!(project_id = id, error = %format!("{e:#}"),
+                "static files not compressed for now");
+            Turn::Later
+        });
+        let now = Instant::now();
+        seen.last = Some(now);
+        seen.next = match turn {
+            Turn::More => now,
+            Turn::Complete => now + LOOK_AGAIN,
+            Turn::Later | Turn::Spent => now + TRY_AGAIN,
+        };
+        self.seen.insert(id.to_string(), seen);
+        turn == Turn::More
+    }
+
+    fn look(&self, id: &str, version: u64, seen: &mut Seen, cpu: &mut Cpu) -> anyhow::Result<Turn> {
         let version = format!("v{version}");
         let deployments = format!("{id}/deployments");
         let (Some(project), Some(versions)) = (
@@ -164,6 +233,10 @@ impl Maker {
         let Some(tree) = beneath::open_dir(versions.as_fd(), &version) else {
             return Ok(Turn::Later);
         };
+        // Without new ones to make, those there are still go when unused or in the project's way.
+        if !seen.making && beneath::open_dir(project.as_fd(), static_copies::DIR).is_none() {
+            return Ok(Turn::Complete);
+        }
         let Some(copies) = Copies::open(&project)? else {
             return Ok(Turn::Later);
         };
@@ -175,7 +248,7 @@ impl Maker {
         }
         let mut index = read_index(copies.dir.as_fd(), &version, tree_id)
             .unwrap_or_else(|| Index::new(tree_id, false, Vec::new()));
-        let room = (self.room)(id)?;
+        let room = self.host.room(id)?;
         if index.copies_bytes() > room.bytes {
             tracing::info!(
                 project_id = id,
@@ -190,7 +263,7 @@ impl Maker {
             copies.sweep(&versions, &version)?;
             return Ok(Turn::Later);
         }
-        if index.complete {
+        if index.complete || !seen.making {
             return Ok(Turn::Complete);
         }
         if room.disk_full {
@@ -212,7 +285,7 @@ impl Maker {
         let mut turn = Turn::Complete;
         let mut failed = Vec::new();
         for file in todo {
-            if seen.cpu >= CPU_A_DAY {
+            if cpu.used >= cpu.most {
                 turn = Turn::Spent;
                 break;
             }
@@ -226,7 +299,7 @@ impl Maker {
                 turn = Turn::Later;
                 continue;
             }
-            match self.record(&tree, file, &copies, &mut known, &mut seen.cpu) {
+            match self.record(&tree, file, &copies, &mut known, &mut cpu.used) {
                 Ok(Some(record)) => {
                     records.push(record);
                     stored = stored.saturating_add(record.brotli + record.gzip);
@@ -242,7 +315,11 @@ impl Maker {
                 }
             }
         }
-        index = Index::new(tree_id, turn == Turn::Complete && failed.is_empty(), records);
+        index = Index::new(
+            tree_id,
+            turn == Turn::Complete && failed.is_empty(),
+            records,
+        );
         copies.write_index(&version, &index)?;
         if let Some(e) = failed.pop() {
             return Err(e.into());
@@ -256,7 +333,7 @@ impl Maker {
                 compressed = made.clone().count(),
                 original_bytes = made.map(|r| r.size).sum::<u64>(),
                 copies_bytes = index.copies_bytes(),
-                cpu_secs_today = seen.cpu.as_secs(),
+                cpu_secs_today = (seen.used.cpu + cpu.used).as_secs(),
                 "static files compressed"
             );
         }
@@ -458,7 +535,12 @@ impl Copies {
             }
             wanted.insert(static_copies::index_name(&version));
         }
-        for name in files.keys().filter(|n| !wanted.contains(*n)) {
+        let unwanted = files.keys().filter(|n| !wanted.contains(*n));
+        for (i, name) in unwanted.enumerate() {
+            // Thousands at once would be one long commit for everybody.
+            if i % 50 == 49 {
+                std::thread::sleep(Duration::from_millis(250));
+            }
             match std::fs::remove_file(in_dir(&self.dir, name)) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
                 _ => {}

@@ -373,6 +373,8 @@ fn file_response(
         .map_or(RangeOutcome::Full, |spec| parse_range(spec, size));
     let copy = (known.as_ref())
         .filter(|_| range == RangeOutcome::Full)
+        // Who still has the file as it is keeps it.
+        .filter(|_| !not_modified(conds, &plain_etag, activated))
         .and_then(|known| {
             let (encoding, len) = ctx.req.accept.choose(known.copies())?;
             Some((encoding, known.open(encoding)?, len, known))
@@ -408,6 +410,8 @@ fn file_response(
     set(&mut headers, header::ETAG, &etag);
 
     if not_modified(conds, &etag, activated) {
+        // The `ETag` says which; a cache mustn't put this on what it has.
+        headers.remove(header::CONTENT_ENCODING);
         return finish(
             StatusCode::NOT_MODIFIED,
             headers,

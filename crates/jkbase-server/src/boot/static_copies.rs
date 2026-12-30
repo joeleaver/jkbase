@@ -2,9 +2,11 @@
 //! made, and the child it starts for each file.
 
 use crate::disk_io_priority::OPS_CGROUP;
+use anyhow::{Context, Result};
 use jkbase_common::storage::project_reserved_bytes;
 use jkbase_control::store::Store;
-use jkbase_proxy::edge::{self, Maker, Program, Room, StaticEdge};
+use jkbase_pace::priority;
+use jkbase_proxy::edge::{self, CopiesHost, Maker, Program, Room, StaticEdge};
 use jkbase_substrate::fs_room;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -24,6 +26,29 @@ pub(crate) fn run_if_child() {
     }
 }
 
+struct Projects {
+    data_dir: PathBuf,
+    store: Store,
+}
+
+impl CopiesHost for Projects {
+    fn owner(&self, project: &str) -> Result<String> {
+        let found = self.store.get_project(project)?;
+        let owner = found.context("no such project")?.tenant_id;
+        // One from before accounts is on its own.
+        Ok(owner.unwrap_or_else(|| format!("project {project}")))
+    }
+
+    fn room(&self, project: &str) -> Result<Room> {
+        let most = self.store.get_quota(project)?.storage_bytes_max;
+        let disk = fs_room::statvfs(&self.data_dir)?;
+        Ok(Room {
+            bytes: most.saturating_sub(project_reserved_bytes(&self.data_dir, project)),
+            disk_full: disk.f_bavail as u64 * 100 < disk.f_blocks as u64 * DISK_FREE_PERCENT,
+        })
+    }
+}
+
 /// Without it the edge sends files as they are: a host that can't confine the work doesn't do it.
 pub(crate) fn start(edge: &StaticEdge, data_dir: &Path, store: &Store) {
     let cgroup = Path::new("/sys/fs/cgroup").join(OPS_CGROUP);
@@ -37,16 +62,11 @@ pub(crate) fn start(edge: &StaticEdge, data_dir: &Path, store: &Store) {
         args: vec![CHILD.into()],
         cgroup: Some(cgroup),
     };
-    let (dir, store) = (data_dir.to_path_buf(), store.clone());
-    let room = Box::new(move |project: &str| {
-        let most = store.get_quota(project)?.storage_bytes_max;
-        let disk = fs_room::statvfs(&dir)?;
-        Ok(Room {
-            bytes: most.saturating_sub(project_reserved_bytes(&dir, project)),
-            disk_full: disk.f_bavail as u64 * 100 < disk.f_blocks as u64 * DISK_FREE_PERCENT,
-        })
+    let host = Box::new(Projects {
+        data_dir: data_dir.to_path_buf(),
+        store: store.clone(),
     });
-    let maker = match Maker::new(edge, &data_dir.join("hosting"), program, room) {
+    let maker = match Maker::new(edge, &data_dir.join("hosting"), program, host) {
         Ok(maker) => maker,
         Err(e) => return error!(error = %e, "static files are not compressed"),
     };
@@ -58,8 +78,10 @@ pub(crate) fn start(edge: &StaticEdge, data_dir: &Path, store: &Store) {
 }
 
 fn run(mut maker: Maker) {
-    // The children inherit it.
-    if let Err(e) = jkbase_pace::priority::lower_this_thread() {
+    // The children inherit it. Not the idle I/O class: they and this thread change the file system.
+    let lowered =
+        priority::lower_this_thread().and_then(|()| priority::normal_io_for_this_thread());
+    if let Err(e) = lowered {
         return error!(error = %e, "static files are not compressed: the thread can't be lowered");
     }
     loop {

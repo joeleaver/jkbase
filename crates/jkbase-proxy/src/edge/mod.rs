@@ -41,7 +41,7 @@ mod tests;
 pub(crate) mod visitor;
 
 pub use copies::child::run as compress_child;
-pub use copies::maker::{AskRoom, Maker, Program, Room};
+pub use copies::maker::{Host as CopiesHost, Maker, Program, Room};
 pub use limits::ReadLimitsConfig;
 pub use meter::{DeclinedSnapshot, EdgeMeter, EdgeStats, EdgeStatsSnapshot};
 pub(crate) use sleeping::answer_sleeping;
