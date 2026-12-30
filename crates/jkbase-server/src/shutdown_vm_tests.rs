@@ -72,6 +72,7 @@ async fn a_vm_that_is_waking_is_hibernated_too() {
     let (_guest, disk) = h.sleeping(id, &[ATTACH]).await;
     let woken = tokio::spawn(h.wake(id));
     while !disk.attaching.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(!woken.is_finished(), "the wake ended before its disk");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let (outcome, ()) = tokio::join!(pass(&h, Instant::now()), async {
@@ -92,6 +93,7 @@ async fn a_vm_that_a_wake_deploys_is_hibernated_too() {
     h.unallocate(id).await;
     let woken = tokio::spawn(h.wake(id));
     while !disk.attaching.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(!woken.is_finished(), "the wake ended before its disk");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let (outcome, ()) = tokio::join!(pass(&h, Instant::now()), async {
