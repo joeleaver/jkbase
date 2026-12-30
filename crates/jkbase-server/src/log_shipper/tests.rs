@@ -291,13 +291,14 @@ async fn a_line_too_long_to_take_holds_up_none_after_it() {
         row(3, &long, &long),
         line(4, &whole),
         line(5, "after"),
+        line(6, &("A".repeat(2000) + &"\\".repeat(LOGS_ANSWER_MAX))),
     ];
     h.vm("p", Agent::Old, &Arc::new(Shared::new(lines))).await;
     let ip = running_ip(&*h.platform.lock().await, "p", 1).unwrap();
     h.shipper.ship("p", &ip).await;
 
     let stored = h.stored("p");
-    assert_eq!(stored.len(), 5);
+    assert_eq!(stored.len(), 6);
     let rows = stored[..3].iter().map(|l| serde_json::from_str(l).unwrap());
     let rows: Vec<EgressEvent> = rows.collect();
     for row in &rows {
@@ -309,6 +310,7 @@ async fn a_line_too_long_to_take_holds_up_none_after_it() {
     assert!(short(&rows[1].dest_host) && rows[1].method == "GET");
     assert!(short(&rows[2].dest_host) && short(&rows[2].method));
     assert!(stored[3] == whole && stored[4] == "after");
+    assert!(short(&stored[5]));
 }
 
 /// An old agent that can't answer at all while some lines are in what it is asked for. Those are lost,

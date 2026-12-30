@@ -243,6 +243,11 @@ async fn get_past(addr: &str, cursor: Option<&Cursor>, pace: Duration) -> anyhow
     }
     // Only up to a line that was seen: a cursor past the newest would miss all until that number.
     let mut answer = found.ok_or_else(|| anyhow::anyhow!("nothing after it yet"))?;
+    // Nothing is given up that can be had by now.
+    tokio::time::sleep(pace).await;
+    if let Ok(all) = ask(addr, cursor, false, PATIENT).await {
+        return Ok(all);
+    }
     let first = answer.lines.iter().map(|l| l.seq).min().unwrap_or(0);
     let lost = first.saturating_sub(from.saturating_add(1));
     if lost > 0 {

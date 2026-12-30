@@ -24,6 +24,14 @@ const LONGEST_LINE: usize = 257 * 1024 * 1024;
 /// the host should look at it.
 const LONG_LINE_RATE: usize = 64 * 1024 * 1024;
 
+/// What a piece of it counts for at least: one of a byte costs the host as much work.
+const LEAST_FRAME: usize = 1024;
+
+/// After how many bytes more of such a line the host looks whether it has all of it, and how long it may
+/// be shortened. Looking reads all that is kept again, which a guest that sends byte by byte would
+/// otherwise have the host do for each.
+const LOOK: usize = 64 * 1024;
+
 /// How much is kept of what stands between two quotes in such a line, and what follows it then. No host
 /// name that leads anywhere is as long, and none has a character of the mark.
 const KEPT: usize = 1000;
@@ -84,19 +92,28 @@ pub(super) async fn ask(
         let mut short = Shortener::default();
         short.feed(&read);
         drop(read);
-        let (began, mut more) = (Instant::now(), 0);
+        let (began, mut more, mut unseen) = (Instant::now(), 0, LOOK);
         loop {
-            if let Some(mut answer) = first_lines(&short.out) {
-                // Those after it are shortened too, and needn't be.
-                answer.lines.truncate(1);
-                return Ok(answer);
+            if unseen >= LOOK {
+                if let Some(mut answer) = first_lines(&short.out) {
+                    // Those after it are shortened too, and needn't be.
+                    answer.lines.truncate(1);
+                    return Ok(answer);
+                }
+                anyhow::ensure!(short.out.len() <= LOOK, "not a line of an agent");
+                unseen = 0;
             }
-            anyhow::ensure!(short.out.len() <= LOGS_ANSWER_MAX, "not a line of an agent");
             anyhow::ensure!(more <= LONGEST_LINE, "an endless line");
-            let frame = body.frame().await.context("an answer without an end")??;
+            let Some(frame) = body.frame().await else {
+                anyhow::ensure!(unseen > 0, "an answer without an end");
+                unseen = LOOK;
+                continue;
+            };
+            let frame = frame?;
             let bytes = frame.data_ref().map_or(&[][..], |d| d);
             short.feed(bytes);
-            more += bytes.len();
+            more += bytes.len().max(LEAST_FRAME);
+            unseen += bytes.len();
             let due = Duration::from_secs_f64(more as f64 / LONG_LINE_RATE as f64);
             tokio::time::sleep_until(began + due).await;
         }
@@ -161,7 +178,8 @@ struct Shortener {
     plain: usize,
     /// The rest up to the next quote is left out.
     cut: bool,
-    /// The backslashes just left out: they belong to the quote, if one is next.
+    /// The backslashes just left out: they belong to the quote, if one is next. Counted by fours: that
+    /// many are one of the text in a row's own string, and as good as none to the quote.
     slashes: usize,
 }
 
@@ -169,7 +187,8 @@ impl Shortener {
     fn feed(&mut self, bytes: &[u8]) {
         for &b in bytes {
             if self.cut && b != b'"' {
-                self.slashes = if b == b'\\' { self.slashes + 1 } else { 0 };
+                let slash = b == b'\\';
+                self.slashes = if slash { (self.slashes + 1) % 4 } else { 0 };
                 continue;
             }
             if std::mem::take(&mut self.cut) {
