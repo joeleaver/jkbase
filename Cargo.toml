@@ -105,6 +105,7 @@ tracing-appender = "0.2"
 axum = "0.8"
 redb = "2"
 flate2 = "1"
+brotli = "9"
 tar = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 instant-acme = "0.8"
@@ -191,4 +192,11 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.module-lattice]
+opt-level = 3
+
+# Compresses at its slowest level in the static edge's tests.
+[profile.dev.package.brotli]
+opt-level = 3
+
+[profile.dev.package.brotli-decompressor]
 opt-level = 3

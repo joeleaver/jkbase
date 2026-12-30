@@ -2,7 +2,9 @@
 //! still go to the VM while the edge works on the blocking pool.
 
 use hyper::HeaderMap;
+use hyper::header::ACCEPT_ENCODING;
 use jkbase_routing::Method;
+use jkbase_routing::encoding::AcceptEncoding;
 use jkbase_routing::policy::Conditionals;
 
 /// The conditional and range headers, owned.
@@ -52,6 +54,7 @@ pub(crate) struct EdgeRequest {
     /// `X-Jkbase-Site`).
     pub(crate) host_site: Option<String>,
     pub(crate) conds: OwnedConds,
+    pub(crate) accept: AcceptEncoding,
 }
 
 impl EdgeRequest {
@@ -69,6 +72,9 @@ impl EdgeRequest {
             upgrade: jkbase_wsproxy::is_upgrade_request(req.headers()),
             host_site: host_site.map(str::to_string),
             conds: OwnedConds::from_headers(req.headers()),
+            accept: AcceptEncoding::parse(
+                (req.headers().get_all(ACCEPT_ENCODING).iter()).filter_map(|v| v.to_str().ok()),
+            ),
         }
     }
 
@@ -81,6 +87,8 @@ impl EdgeRequest {
     /// validators. The edge's `ETag` and `Last-Modified` differ from the VM's by design, so a VM
     /// 304 (or an `If-Range` it honoured) would otherwise always look like a difference.
     ///
+    /// And as if it accepted no compressed copy: the VM sends files as they are.
+    ///
     /// `vm_confirmed`: the VM answered 304. A validator that matches wins over a `Range` (RFC
     /// 9110 §13.2.2), so the VM never looked at the range, and what it confirmed is the whole
     /// file. (A 304 to a request with no validator confirms nothing: its range stays, and the
@@ -88,6 +96,7 @@ impl EdgeRequest {
     pub(crate) fn for_comparison(&self, vm_confirmed: bool) -> Self {
         let mut r = self.clone();
         let asked = r.conds.if_none_match.is_some() || r.conds.if_modified_since.is_some();
+        r.accept = AcceptEncoding::default();
         r.conds.if_none_match = None;
         r.conds.if_modified_since = None;
         r.conds.if_range = None;

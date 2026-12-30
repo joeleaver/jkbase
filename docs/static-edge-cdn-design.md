@@ -1,7 +1,7 @@
 # Serving static files and large files without the VM
 
-> Status: Part A is built, except compression and content-hash `ETag`s: static files of running and sleeping
-> projects, under limits, with a switch that needs no restart. Which projects it serves is the operator's
+> Status: Part A is built: static files of running and sleeping projects, compressed, under limits, with a
+> switch that needs no restart. Which projects it serves is the operator's
 > setting; the way there is in `static-edge-rollout.md`. Part B is a proposal. Written 2026-12-17 from `main` at `0074de6`.
 > Decisions still open are in "Decisions for Joe".
 
@@ -180,9 +180,32 @@ process with far more access opens it. A raw `POST /deploy` upload can contain s
 
 On the Overboard card's figures, Playweft's engine drops from 37.8 MB to 9.1 MB with Brotli.
 
+**Built:** `jkbase-proxy/src/edge/copies/`, the layout on disk in `jkbase-common/src/static_copies.rs`, the
+choice by `Accept-Encoding` in `jkbase-routing/src/encoding.rs`. What the points above left open:
+
+- **Where:** `hosting/<project>/compressed/`, so whatever deletes the project deletes them, an older server
+  too. Beside the copies there is an index per version: the hash of each file's path and content, and the
+  sizes of its copies. An index names the folder it was made for (inode and change time) and carries a
+  checksum, a copy must have the size its index says; anything else is as if there were none. So nothing is
+  synced to disk, which the hard disks would feel.
+- **Who:** one thread, one file at a time, for the projects the edge serves (not those only compared).
+  Projects take turns of 30 s. A running server finds existing deployments the same way as new ones.
+- **Limits:** files from 1 KiB to 128 MiB; per version the 4,000 largest and 1 GiB; per project 20 minutes of
+  CPU a day; per run 5 minutes of CPU and 1 GiB of memory. A copy must save a tenth. None are made while the
+  host's disk has less than 15 % free. Copies of versions no longer live: 2 GiB a project.
+- **Storage:** the live version's copies are billed, but no quota check counts them. They are made only as far
+  as the project has room, and dropped (looked at every 10 minutes) when it needs that room itself.
+- **The child** has the original as stdin and the copy as stdout, and nothing else: its own user, no network,
+  and a seccomp list of calls without `open` or `socket`. It reads each copy back and compares the hash.
+- **Compressed answers have no `Last-Modified` and no `Accept-Ranges`.** The agent and the edge can both answer
+  for a project, and a date is the same for every encoding: with one, `If-Range` could join two.
+- **Brotli's level** is 11 up to 64 MiB and 9 above. Its best level takes about ten times as long.
+
 ### Headers
 
-- `ETag` becomes the content hash. Until the hash is known, use deployment ID, size and path. Today's form,
+- `ETag` is the content hash, with the encoding added for a copy (**built**, with compression). Until the hash
+  is known, and for files that get no copies (those are never read through just for a hash, as the disks are
+  busy enough), use deployment ID, size and path. Today's form,
   modification time plus size, is safe only because copying into the VM image resets the time. The host's
   copy keeps the time from the tenant's upload, and a reproducible build repeats it, so browsers would keep an
   old page.
@@ -775,7 +798,7 @@ ferropress's scheduled posts need a timer that wakes it when one is due, not the
 |---|---|---|
 | 1 | Shared routing and file rules; version table; proxy serving with compare mode; metering | Makes card `cmv9sks500002k8f2vrg9kms0` (agent streaming) matter only for the fallback |
 | 2 | Memory cache, read limits, background wake | |
-| 3 | Compression job and content-hash `ETag` | Card `cmrcm5ses0003k4f3gkh49x7b` |
+| 3 | Compression job and content-hash `ETag`. **Built** | Card `cmrcm5ses0003k4f3gkh49x7b` |
 | 4 | Header settings per site | Card `cmr2j82ne00l3k4f31g1sivl7` |
 | 5 | Count `storage.` downloads: shown for a month, then enforced | **Built:** counting and showing. Enforcing is a separate change |
 | 6 | Access map; public and signed files: `[storage.public]`, `[storage.private]`, `[storage.signed]`, `[[storage.upload]]`, CLI `storage cp/ls/rm`, `*.files.jkbase.app`, tenant domains | |

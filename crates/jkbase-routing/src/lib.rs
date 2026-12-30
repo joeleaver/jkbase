@@ -20,6 +20,7 @@
 //!
 //! - [`policy`] decides a resolved file's headers (Content-Type, Cache-Control, ranges and
 //!   conditionals) from its name and the request alone, so both answer with the same headers.
+//! - [`encoding`] says which files have compressed copies and which one a client takes.
 //! - [`headers`] checks the response headers a site declares and picks a path's.
 //!
 //! [`Caller::Edge`] is the proxy's view: anything it cannot answer with certainty — the
@@ -27,6 +28,7 @@
 //! unsure of — is [`Decision::Vm`], so the VM stays the correct fallback for everything.
 
 mod decide;
+pub mod encoding;
 pub mod headers;
 pub mod policy;
 mod request_path;
