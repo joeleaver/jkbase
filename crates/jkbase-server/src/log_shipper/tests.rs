@@ -1,6 +1,6 @@
 use super::*;
 use crate::agent_client::tests::{assert_host_shaped, recording_agent};
-use jkbase_common::logs::{LOGS_ANSWER_MAX, LogLine, LogsResponse};
+use jkbase_common::logs::{EGRESS_STREAM, EgressEvent, LOGS_ANSWER_MAX, LogLine, LogsResponse};
 use std::sync::Mutex as Shared;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -173,7 +173,9 @@ async fn bad_guests_delay_nobody_and_an_old_agent_is_not_asked_faster() {
     tokio::spawn(log_shipper_loop(h.platform.clone(), h.shipper.clone()));
 
     until("the bad ones asked", || {
-        [&silent, &dribbles].iter().all(|s| !s.lock().unwrap().asked.is_empty())
+        [&silent, &dribbles]
+            .iter()
+            .all(|s| !s.lock().unwrap().asked.is_empty())
     })
     .await;
     let began = Instant::now();
@@ -197,12 +199,17 @@ async fn a_flush_during_a_wait_loses_and_doubles_nothing() {
     tokio::spawn(log_shipper_loop(h.platform.clone(), h.shipper.clone()));
     until("a question that waits", || {
         let seen = seen.lock().unwrap();
-        seen.asked.last().is_some_and(|(_, q)| q.contains("since=1&boot=b&wait="))
+        seen.asked
+            .last()
+            .is_some_and(|(_, q)| q.contains("since=1&boot=b&wait="))
     })
     .await;
     // More than one answer holds.
     let long = "x".repeat(LOGS_ANSWER_MAX / 3);
-    lines.lock().unwrap().extend((2..=8).map(|seq| line(seq, &long)));
+    lines
+        .lock()
+        .unwrap()
+        .extend((2..=8).map(|seq| line(seq, &long)));
     let ip = running_ip(&*h.platform.lock().await, "p", 1).unwrap();
     let state = VmLifecycle::Hibernating;
     h.platform.lock().await.vm_states.insert("p".into(), state);
@@ -234,4 +241,34 @@ async fn a_flush_during_a_wait_loses_and_doubles_nothing() {
     // As the next server reads them.
     let cursors = load_cursors(&h.dir.path().join("cursors.json"));
     assert_eq!((&*cursors["p"].boot_id, cursors["p"].seq), ("c", 2));
+}
+
+/// A row that a function made longer than the host takes, from an agent that keeps it whole. It gets
+/// past it, and the row still says where the request went.
+#[tokio::test]
+async fn a_line_too_long_to_take_holds_up_none_after_it() {
+    let h = Host::new();
+    let event = |method: &str| {
+        serde_json::json!({
+            "function": "f", "dest_host": "a\",\"method\":\"b", "dest_port": 443, "dest_ip": null,
+            "verdict": "allow", "method": method, "count": 1,
+        })
+    };
+    // In the order an agent writes the fields.
+    let row: EgressEvent = serde_json::from_value(event(&"A".repeat(3 * LOGS_ANSWER_MAX))).unwrap();
+    let mut long = line(1, &serde_json::to_string(&row).unwrap());
+    long.stream = EGRESS_STREAM.into();
+    let quotes = line(2, &"\"\\é".repeat(LOGS_ANSWER_MAX));
+    let lines = Arc::new(Shared::new(vec![long, quotes, line(3, "after")]));
+    h.vm("p", Agent::Old, &lines).await;
+    let ip = running_ip(&*h.platform.lock().await, "p", 1).unwrap();
+    h.shipper.ship("p", &ip).await;
+
+    let stored = h.stored("p");
+    assert_eq!(stored.len(), 3);
+    let row: EgressEvent = serde_json::from_str(&stored[0]).unwrap();
+    assert_eq!(row.dest_host, "a\",\"method\":\"b");
+    assert_eq!(row.method, "A".repeat(32));
+    assert!(stored[1].starts_with("\"\\é") && stored[1].len() < 5000);
+    assert_eq!(stored[2], "after");
 }

@@ -41,6 +41,7 @@ pub struct EgressEvent {
     #[serde(default)]
     pub dest_ip: Option<String>,
     pub verdict: Verdict,
+    /// At most [`EGRESS_METHOD_MAX`] characters of it: the function makes it up.
     pub method: String,
     /// How many times this exact `(function, dest_host, port, verdict)` coalesced into this
     /// row (P0-DOS-EGRESS-EVENT-BUFFER: a tight loop is one row + count, not N DoS rows).
@@ -78,6 +79,9 @@ pub enum Verdict {
 /// writes it; the guest output drains hardcode `stdout`/`stderr`, so a guest cannot forge
 /// or bury egress rows (P0-OBS-STREAM-RESERVED).
 pub const EGRESS_STREAM: &str = "egress";
+
+/// How much of a request's method an egress row keeps. The longest registered one has 17.
+pub const EGRESS_METHOD_MAX: usize = 32;
 
 /// Response body returned by the agent's `GET /_jkbase/logs` endpoint.
 ///

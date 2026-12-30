@@ -9,7 +9,8 @@
 //!
 //! Each VM has a task of its own with one question at a time, bounded in time and size
 //! ([`mod@ask`]), so a guest that is silent, dribbles or floods keeps nobody waiting but itself, and
-//! whatever it answers it isn't asked faster than [`PACE`].
+//! whatever it answers it isn't asked faster than [`PACE`], but for a few questions ([`CATCH_UP`])
+//! after a full answer.
 //!
 //! Deduplication uses a per-project cursor of `(agent boot_id, agent seq)`. The
 //! agent assigns a monotonic seq per process incarnation and exposes a `boot_id`
@@ -43,6 +44,10 @@ use tracing::{debug, warn};
 /// The least time between two questions to one VM, and after an answer with lines: what an app says
 /// meanwhile comes in one answer. Also how often the VMs that run are looked up.
 const PACE: Duration = Duration::from_secs(2);
+
+/// How many questions may follow at once on answers that were cut: an app that says more in [`PACE`] than
+/// one answer holds would lose what its agent can't keep.
+const CATCH_UP: usize = 4;
 
 /// How often a flush asks, at most: a full buffer of long lines takes several answers, and its callers
 /// bound the whole of it in time.
@@ -140,6 +145,7 @@ impl LogShipper {
         // Only what the last answer said. A guest that lies about it gains nothing: the pace is the
         // same.
         let mut waits = false;
+        let mut caught_up = 0;
         loop {
             // Asked for each time: by now the address may be another VM's.
             let Some(ip) = running_ip(&*platform.lock().await, &id, vm) else {
@@ -147,7 +153,7 @@ impl LogShipper {
             };
             let cursor = self.cursor(&id).await;
             let began = Instant::now();
-            let mut quiet = false;
+            let (mut quiet, mut cut) = (false, false);
             match ask(&agent_addr(&ip), cursor.as_ref(), waits).await {
                 Ok(answer) => {
                     // Still the same VM at the same address, so the answer is its own. One that
@@ -156,11 +162,16 @@ impl LogShipper {
                         return;
                     }
                     waits = answer.waits;
-                    quiet = answer.lines.is_empty();
+                    (quiet, cut) = (answer.lines.is_empty(), answer.cut);
                     self.land(&id, cursor, answer).await;
                 }
                 Err(e) => debug!(project = %id, ip, error = %e, "log fetch failed"),
             }
+            if cut && caught_up < CATCH_UP {
+                caught_up += 1;
+                continue;
+            }
+            caught_up = 0;
             // After a quiet wait at once, so that the next line finds a question open.
             let from = if quiet { began } else { Instant::now() };
             tokio::time::sleep_until(from + PACE).await;

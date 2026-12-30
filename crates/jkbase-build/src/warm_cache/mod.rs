@@ -60,9 +60,8 @@ pub(super) fn is_seal_captured_toolchain(toolchain: &Path) -> bool {
         .is_some_and(|s| SEAL_CAPTURED_TOOLCHAINS.contains(&s))
 }
 
-/// Get-or-create the per-`(project,language)` cache lock (the `LogShipper::project_lock`
-/// pattern). Held across a target's `BuildVm::run_returning_cache` AND its promotion, so the
-/// cache image is never moved into two jails at once and two promotions never interleave.
+/// Get-or-create the per-`(project,language)` cache lock. Held across a target's
+/// `BuildVm::run_returning_cache` AND its promotion, so the cache image is never moved into two jails at once and two promotions never interleave.
 async fn cache_lock(deps: &BuildDeps, key: &str) -> Arc<tokio::sync::Mutex<()>> {
     lock_for(&deps.cache_locks, key).await
 }

@@ -15,7 +15,7 @@
 //! collide the shipper cursor and the egress audit trail would fail **open**
 //! (unobserved egress while the operator believes it is observed).
 
-use jkbase_common::logs::{EGRESS_STREAM, EgressEvent, LOGS_ANSWER_MAX, LogLine, Verdict};
+use jkbase_common::logs::{EGRESS_METHOD_MAX, EGRESS_STREAM, EgressEvent, LOGS_ANSWER_MAX, LogLine, Verdict};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -74,6 +74,7 @@ pub struct LogSink {
     /// versa) sharing the ONE `seq` source below so the host's `(boot_id, seq)` cursor stays
     /// a single ordered space across both (P0-OBS-UNIFIED-SINK).
     egress: Mutex<EgressBuf>,
+    /// The newest line's.
     ///
     /// Taken only under the lock of the buffer the line goes into: a reader holds both locks, so
     /// every line below the newest it sees is there too. The host never asks again for one below.
@@ -142,6 +143,10 @@ impl LogSink {
     pub async fn push_egress(&self, mut event: EgressEvent) {
         if event.count == 0 {
             event.count = 1;
+        }
+        // The one field of a row without a bound of its own. The host takes only so much at once.
+        if let Some((end, _)) = event.method.char_indices().nth(EGRESS_METHOD_MAX) {
+            event.method = event.method[..end].to_string();
         }
         let mut eb = self.egress.lock().await;
         // Windowed coalescing: scan the most recent rows for a matching key.
