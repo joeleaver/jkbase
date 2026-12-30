@@ -64,10 +64,16 @@ pub struct LogShipper {
     book: Arc<Mutex<Book>>,
     /// The task that asks each running VM, with the VM's incarnation.
     asking: std::sync::Mutex<HashMap<String, (u64, AbortHandle)>>,
+    /// [`PACE`], or a test's.
+    pace: Duration,
 }
 
 impl LogShipper {
     pub fn new(log_store: LogStore, cursor_path: PathBuf) -> Arc<Self> {
+        Self::paced(log_store, cursor_path, PACE)
+    }
+
+    fn paced(log_store: LogStore, cursor_path: PathBuf, pace: Duration) -> Arc<Self> {
         let cursors = load_cursors(&cursor_path);
         Arc::new(Self {
             book: Arc::new(Mutex::new(Book {
@@ -76,6 +82,7 @@ impl LogShipper {
                 cursors,
             })),
             asking: Default::default(),
+            pace,
         })
     }
 
@@ -160,7 +167,7 @@ impl LogShipper {
                 Ok(answer) => Ok(answer),
                 Err(e) => {
                     debug!(project = %id, ip, error = %e, "log fetch failed");
-                    get_past(&addr, cursor.as_ref(), PACE).await
+                    get_past(&addr, cursor.as_ref(), self.pace).await
                 }
             };
             match answer {
@@ -183,7 +190,7 @@ impl LogShipper {
             caught_up = 0;
             // After a quiet wait at once, so that the next line finds a question open.
             let from = if quiet { began } else { Instant::now() };
-            tokio::time::sleep_until(from + PACE).await;
+            tokio::time::sleep_until(from + self.pace).await;
         }
     }
 }
@@ -339,7 +346,7 @@ pub(crate) async fn log_shipper_loop(
     shipper: Arc<LogShipper>,
 ) {
     loop {
-        tokio::time::sleep(PACE).await;
+        tokio::time::sleep(shipper.pace).await;
 
         let running: HashMap<String, u64> = {
             let plat = platform.lock().await;

@@ -6,6 +6,9 @@ use jkbase_common::logs::{
 use std::sync::Mutex as Shared;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+/// Short, and still long beside what a question takes here.
+const TEST_PACE: Duration = Duration::from_millis(300);
+
 fn line(seq: u64, text: &str) -> LogLine {
     LogLine {
         server: "web".into(),
@@ -50,7 +53,7 @@ impl Host {
         let store = jkbase_control::store::Store::open(&dir.path().join("s.redb")).unwrap();
         let logs = LogStore::new(dir.path().join("logs"));
         Self {
-            shipper: LogShipper::new(logs.clone(), dir.path().join("cursors.json")),
+            shipper: LogShipper::paced(logs.clone(), dir.path().join("cursors.json"), TEST_PACE),
             platform: Arc::new(Mutex::new(PlatformState::for_test(dir.path(), store))),
             logs,
             dir,
@@ -199,7 +202,7 @@ async fn bad_guests_delay_nobody_and_an_old_agent_is_not_asked_faster() {
     let asked = &old.lock().unwrap().asked;
     assert!(asked.iter().all(|(_, q)| !q.contains("wait")), "{asked:?}");
     for two in asked.windows(2) {
-        assert!(two[1].0 - two[0].0 >= PACE - Duration::from_millis(100));
+        assert!(two[1].0 - two[0].0 >= TEST_PACE - Duration::from_millis(50));
     }
     assert_eq!(h.stored("c-old"), ["one"]);
 }
@@ -219,7 +222,7 @@ async fn a_flush_during_a_wait_loses_and_doubles_nothing() {
     })
     .await;
     // More than one answer holds.
-    let long = "x".repeat(LOGS_ANSWER_MAX / 3);
+    let long = "x".repeat(LOGS_ANSWER_MAX / 5);
     lines
         .lock()
         .unwrap()
@@ -262,7 +265,7 @@ async fn a_flush_during_a_wait_loses_and_doubles_nothing() {
 #[tokio::test]
 async fn a_line_too_long_to_take_holds_up_none_after_it() {
     let h = Host::new();
-    let long = "A".repeat(3 * LOGS_ANSWER_MAX);
+    let long = "A".repeat(LOGS_ANSWER_MAX + 256 * 1024);
     let row = |seq, host: &str, method: &str| {
         let row = EgressEvent {
             function: "f".into(),
@@ -291,10 +294,7 @@ async fn a_line_too_long_to_take_holds_up_none_after_it() {
     ];
     h.vm("p", Agent::Old, &Arc::new(Shared::new(lines))).await;
     let ip = running_ip(&*h.platform.lock().await, "p", 1).unwrap();
-    // A flush has little time, and this test's build is slow: as often as it takes.
-    for _ in 0..5 {
-        h.shipper.ship("p", &ip).await;
-    }
+    h.shipper.ship("p", &ip).await;
 
     let stored = h.stored("p");
     assert_eq!(stored.len(), 5);
