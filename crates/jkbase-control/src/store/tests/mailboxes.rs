@@ -81,11 +81,12 @@ fn enabling_needs_the_operators_approval_and_repeats_do_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let s = Store::open(&dir.path().join("c.redb")).unwrap();
     let go = |t| s.enable_mailboxes("a", t, ROOM, NOW).unwrap();
-    assert_eq!(go("t1"), PlaneEnable::ProjectGone);
+    let no = PlaneEnable::Refused;
+    assert_eq!(go("t1"), no(EnableRefusal::ProjectGone));
     mail_sender(&s, "a", "t1", "a.example", false, NOW);
-    assert_eq!(go("t2"), PlaneEnable::ProjectGone);
+    assert_eq!(go("t2"), no(EnableRefusal::ProjectGone));
     s.revoke_mail("a", "", NOW).unwrap();
-    assert_eq!(go("t1"), PlaneEnable::NotApproved);
+    assert_eq!(go("t1"), no(EnableRefusal::NotApproved));
     assert_eq!(add(&s, "jo@a.example"), Err(MailboxRefusal::NotApproved));
     s.approve_mail("a", "", NOW).unwrap();
     assert_eq!(add(&s, "jo@a.example"), Err(MailboxRefusal::NotEnabled));

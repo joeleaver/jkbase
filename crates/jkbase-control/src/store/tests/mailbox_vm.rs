@@ -137,9 +137,11 @@ fn the_budget_is_never_promised_twice() {
     for p in &names {
         mail_sender(&s, p, "t", &format!("{p}.example"), false, NOW);
     }
-    let no = |reserved_mib, budget_mib| PlaneEnable::NoRoom {
-        reserved_mib,
-        budget_mib,
+    let no = |reserved_mib, budget_mib| {
+        PlaneEnable::Refused(EnableRefusal::NoRoom {
+            reserved_mib,
+            budget_mib,
+        })
     };
     assert_eq!(enable(&s, "p0", "t", 0), no(0, 0));
     assert_eq!(enable(&s, "p0", "t", SHARE - 1), no(0, SHARE - 1));
