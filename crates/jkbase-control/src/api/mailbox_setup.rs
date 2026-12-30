@@ -105,7 +105,7 @@ const PAGE_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'sel
                            frame-ancestors 'none'";
 
 /// Nothing from elsewhere, in no frame, kept nowhere, and the address is told to nobody.
-pub(super) fn guarded(kind: &'static str, body: &'static str) -> Response {
+pub(super) fn guarded(kind: &'static str, body: impl Into<Body>) -> Response {
     const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
                           connect-src 'self'; base-uri 'none'; form-action 'none'; \
                           frame-ancestors 'none'";
@@ -117,17 +117,29 @@ pub(super) fn guarded(kind: &'static str, body: &'static str) -> Response {
         (header::X_FRAME_OPTIONS, "DENY"),
         (header::CACHE_CONTROL, "no-store"),
     ];
-    (headers, body).into_response()
+    (headers, body.into()).into_response()
+}
+
+/// The mail server is a changed Stalwart under the AGPL: its users are told where its source is.
+/// `address` is a plain https URL ([`AppState::mail_source_page`]), so nothing in it needs escaping.
+fn source_offer(address: &str) -> String {
+    format!(
+        r#"<p id="source">
+        The mail server is a modified version of Stalwart, free software under the GNU AGPL,
+        version 3. You can get the complete source of the version you use, free of charge:
+        <a href="{address}" target="_blank" rel="noopener noreferrer">{address}</a>
+      </p>"#
+    )
 }
 
 async fn page(State(state): State<Arc<AppState>>) -> Response {
     if !state.mailboxes {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let mut page = guarded(
-        "text/html; charset=utf-8",
-        include_str!("setup_page/setup.html"),
-    );
+    let source = state.mail_source_page.as_deref().map(source_offer);
+    let page = include_str!("setup_page/setup.html");
+    let page = page.replace("<!-- source -->", source.as_deref().unwrap_or_default());
+    let mut page = guarded("text/html; charset=utf-8", page);
     // Its one form asks for the Apple profile.
     let policy = HeaderValue::from_static(PAGE_POLICY);
     let headers = page.headers_mut();

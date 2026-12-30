@@ -462,7 +462,7 @@ pub use mail::{
     mail_facts_of, mail_plan, newer_mail_layers, plan_of_image as mail_plan_of, sweep_mail_temp,
     write_mail_image, write_new_mail_image,
 };
-pub use mail_source::SourceOffer;
+pub use mail_source::{SourceOffer, source_page};
 #[cfg(any(test, feature = "test-support"))]
 pub use metadata::build_metadata_image;
 pub use metadata::try_read_layer_paths;

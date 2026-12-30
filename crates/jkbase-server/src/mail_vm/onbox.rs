@@ -124,6 +124,7 @@ async fn server() {
                 unpublished: std::env::var("JKB_ONBOX_SOURCE")
                     .ok()
                     .map(|address| format!("shop={address}")),
+                on_request: None,
             },
         },
     );

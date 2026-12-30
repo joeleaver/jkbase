@@ -383,6 +383,24 @@ async fn the_page_brings_everything_itself_and_tells_nobody() {
     }
 }
 
+/// The offer the licence asks for, once there is an address.
+#[tokio::test]
+async fn the_page_names_the_source_of_the_mail_server() {
+    let (st, _) = with_jo("mbx-source").await;
+    let mut st = Arc::into_inner(st).unwrap();
+    st.mail_source_page = Some("https://example.com/source.md".into());
+    let app = super::mailbox_setup::routes().with_state(Arc::new(st));
+    let req = axum::http::Request::get("/mail/setup");
+    let req = req.body(axum::body::Body::empty()).unwrap();
+    let r = app.oneshot(req).await.unwrap();
+    let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    assert!(
+        body.contains(r#"href="https://example.com/source.md""#),
+        "{body}"
+    );
+}
+
 #[tokio::test]
 async fn a_refusal_names_the_rule() {
     let (st, _) = with_jo("mbx-pw-rule").await;

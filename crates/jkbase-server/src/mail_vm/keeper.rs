@@ -188,6 +188,7 @@ impl Keeper {
                     args.mail_source_url.as_deref(),
                     args.mail_source_template.clone(),
                     args.mail_unpublished_source.clone(),
+                    args.mail_source_on_request.clone(),
                 ),
             },
             room: Arc::default(),
