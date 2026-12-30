@@ -266,7 +266,19 @@ impl CdnProvider for StandIn {
     async fn purge_file(&self, host: &str, path: &str) -> Result<(), CdnError> {
         tokio::task::yield_now().await;
         self.call("purge file", None, |_| ())?;
-        self.lock().calls.push(format!("  {host}{path}"));
+        let mut s = self.lock();
+        // As Bunny does with an address that is on none of the key's zones.
+        let known = s
+            .zones
+            .values()
+            .any(|z| z.hostnames.iter().any(|h| h.name == host));
+        if !known {
+            return Err(CdnError::Forbidden {
+                call: "purge file",
+                status: 403,
+            });
+        }
+        s.calls.push(format!("  {host}{path}"));
         Ok(())
     }
 

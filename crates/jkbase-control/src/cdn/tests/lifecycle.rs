@@ -46,10 +46,18 @@ async fn setting_up_survives_a_crash_at_every_call() {
             let failed = !w.bunny.still_to_fail();
             w.check();
             w.restart();
+            // A file changes before the zone has its hostname: Bunny would refuse the purge.
+            (w.cdn.purge("a", CdnPurge::File("/x".into()))).unwrap();
+            let unnamed = w.zone(11).hostnames.is_empty();
+            w.bunny.calls();
+            while w.cdn.purge_round().await.unwrap() {}
+            assert!(!unnamed || !w.bunny.calls().contains(&"purge file".into()));
             w.cdn.pass(NOW + 60).await;
             assert_eq!(w.phase("a"), Some(CdnPhase::Serving), "call {n}, {done}");
             let z = w.zone(11);
             assert!(!z.blocked && z.cap == 2 * TB && z.hostnames.len() == 1);
+            while w.cdn.purge_round().await.unwrap() {}
+            assert!(!w.store.cdn_purges_waiting("a").unwrap());
             w.check();
             if !failed {
                 break;

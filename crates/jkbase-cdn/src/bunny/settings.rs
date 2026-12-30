@@ -152,7 +152,7 @@ fn is_none(v: &Value) -> bool {
     match v {
         Value::Null => true,
         Value::Bool(b) => !b,
-        Value::Number(n) => n.as_i64().is_some_and(|n| n <= 0),
+        Value::Number(n) => n.as_f64().is_some_and(|n| n <= 0.0),
         Value::String(s) => s.is_empty(),
         Value::Array(a) => a.is_empty(),
         Value::Object(o) => o.is_empty(),
@@ -171,7 +171,7 @@ pub(super) fn differences(zone: &Json, w: &Wanted) -> Vec<String> {
         let same = match zone.get(read_as) {
             // Missing: we can't say that it is safe.
             None => false,
-            Some(have) => have == want || (is_empty(have) && is_empty(want)),
+            Some(have) => is_same(have, want) || (is_empty(have) && is_empty(want)),
         };
         if !same {
             out.push(name.clone());
@@ -183,6 +183,14 @@ pub(super) fn differences(zone: &Json, w: &Wanted) -> Vec<String> {
         }
     }
     out
+}
+
+/// Bunny returns some numbers as `0.0` that were set as `0`; to `Value` those differ.
+fn is_same(have: &Value, want: &Value) -> bool {
+    match (have, want) {
+        (Value::Number(h), Value::Number(w)) => h.as_f64() == w.as_f64(),
+        _ => have == want,
+    }
 }
 
 /// "Nothing given", which Bunny returns as either.

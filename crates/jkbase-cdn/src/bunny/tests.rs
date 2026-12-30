@@ -61,12 +61,15 @@ async fn answer(
         ("GET", "") => return axum::Json(f.zone.clone()).into_response(),
         ("POST", "") => {
             for (k, v) in body.as_object().unwrap() {
-                let k = if k == "EnableWebpVary" {
-                    "EnableWebPVary"
-                } else {
-                    k
+                let k = match k.as_str() {
+                    "EnableWebpVary" => "EnableWebPVary",
+                    k => k,
                 };
-                f.zone[k] = v.clone();
+                // As Bunny does: these two read back as `0.0`, whatever they were set as.
+                f.zone[k] = match k {
+                    "LimitRatePerSecond" | "LimitRateAfter" => json!(v.as_f64()),
+                    _ => v.clone(),
+                };
             }
             return axum::Json(f.zone.clone()).into_response();
         }

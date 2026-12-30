@@ -2,6 +2,7 @@
 //! id only when the zone is read again.
 
 use super::Rules;
+use super::model::whole;
 use crate::Wanted;
 use jkbase_common::cdn::ORIGIN_SECRET_HEADER;
 use serde_json::{Value, json};
@@ -101,7 +102,7 @@ pub(super) fn same(have: &Value, want: &Value) -> bool {
     let list = |v: &Value, k: &str| v[k].as_array().cloned().unwrap_or_default();
     let action = |v: &Value| {
         (
-            v["ActionType"].as_u64(),
+            whole(&v["ActionType"]),
             text(v, "ActionParameter1"),
             text(v, "ActionParameter2"),
             text(v, "ActionParameter3"),
@@ -109,14 +110,14 @@ pub(super) fn same(have: &Value, want: &Value) -> bool {
     };
     let trigger = |v: &Value| {
         (
-            v["Type"].as_u64(),
-            v["PatternMatchingType"].as_u64(),
+            whole(&v["Type"]),
+            whole(&v["PatternMatchingType"]),
             list(v, "PatternMatches"),
             text(v, "Parameter1"),
         )
     };
     have["Enabled"].as_bool() == want["Enabled"].as_bool()
-        && have["TriggerMatchingType"].as_u64() == want["TriggerMatchingType"].as_u64()
+        && whole(&have["TriggerMatchingType"]) == whole(&want["TriggerMatchingType"])
         && action(have) == action(want)
         && list(have, "ExtraActions")
             .iter()
