@@ -7,7 +7,7 @@ import { state } from "./state.js";
 // Everything here lives on `state.mail`, which `resetMail` replaces whole: an answer that comes
 // after the project or tab changed belongs to an object nobody reads any more.
 // A part is `null` before it is asked for, then `{loading, data, error}`; `data` null means the
-// server has none (404). A secret (app password, setup link, sending key) is in `mail.secret`
+// server has none (404), and `none` is what it said to that. A secret (app password, setup link, sending key) is in `mail.secret`
 // alone, only until it is dismissed or the page changes.
 
 export var GIB = 1024 * 1024 * 1024;
@@ -58,7 +58,7 @@ function fetchPart(mail, holder, part, path, then) {
   }, function(e) {
     if (stale()) return;
     if (e.status === 404) {
-      holder[part] = { data: null };
+      holder[part] = { data: null, none: e.data };
       if (then) then(null);
     } else {
       holder[part] = { error: e.message };

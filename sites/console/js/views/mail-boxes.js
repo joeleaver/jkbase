@@ -66,12 +66,17 @@ function addForm(project, off) {
       "Add mailbox"));
 }
 
-function enable(project) {
+// `why`: what the server would refuse it with now. An older server doesn't say, so it is tried.
+function enable(project, why) {
   return [
     h("div", { className: "domain-hint" }, "This project has no mailboxes yet."),
-    h("div", { className: "mail-row" },
+    why ? cannot(why) : h("div", { className: "mail-row" },
       button("Turn on mailboxes", function() { enablePlane(project.id); }, { key: "enable", kind: "btn-primary" })),
   ];
+}
+
+function cannot(why) {
+  return h("div", { className: "mail-warn" }, why.charAt(0).toUpperCase() + why.slice(1) + ".");
 }
 
 function switchOn(project, off) {
@@ -106,7 +111,7 @@ export function renderMailboxes(project) {
   return card("Mailboxes", "Mail, calendars and contacts for the mail programs your people use. There is no webmail.",
     said("boxes"),
     part(mail.plane, function() { loadPlane(project.id); render(); }, function(plane) {
-      if (!plane) return enable(project);
+      if (!plane) return enable(project, (mail.plane.none || {}).cannot_enable);
       var off = plane.available === false;
       var stopped = plane.state === "off" || plane.state === "revoked";
       return [
@@ -114,7 +119,7 @@ export function renderMailboxes(project) {
           "Mailboxes are switched off on this platform. Nothing new can be made and no mail arrives; " +
           "what is here is kept.") : null,
         PLANE[plane.state] ? h("div", { className: "mail-warn" }, PLANE[plane.state]) : null,
-        stopped ? switchOn(project, off) : null,
+        stopped ? (plane.cannot_enable && !off ? cannot(plane.cannot_enable) : switchOn(project, off)) : null,
         part(mail.boxes, function() { loadBoxes(project.id); render(); }, function(list) {
           list = list || [];
           var used = list.filter(function(m) { return m.state !== "deleted"; }).length;
