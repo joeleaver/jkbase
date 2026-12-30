@@ -196,7 +196,8 @@ choice by `Accept-Encoding` in `jkbase-routing/src/encoding.rs`. What the points
 - **Storage:** the live version's copies are billed, but no quota check counts them. They are made only as far
   as the project has room, and dropped (looked at every 10 minutes) when it needs that room itself.
 - **Disk priority:** the lowest CPU priority, but not the idle I/O class: making and removing files in that
-  class makes everybody's commits wait (`jkbase_pace::priority`). The ops cgroup's `io.max` is the brake.
+  class makes everybody's commits wait (`jkbase_pace::priority`). The ops cgroup's `io.max` is the brake on the child, which reads and writes the files; the thread itself only
+  lists folders and moves files.
 - **Off the edge:** a project the edge no longer serves, or compresses, gets no new copies. Those there are
   stay for its return, and still go with their version or when the project needs the room.
 - **304:** a visitor who still has the uncompressed file is told to keep it, even if they accept a copy.

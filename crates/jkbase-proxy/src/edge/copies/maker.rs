@@ -9,7 +9,8 @@
 //!
 //! The thread is at the lowest CPU priority but not in the idle I/O class, nor are its children:
 //! they change the file system, and everybody's commits would wait for that
-//! (`jkbase_pace::priority`). The ops cgroup holds their traffic down.
+//! (`jkbase_pace::priority`). The ops cgroup holds the children's
+//! traffic down; the thread itself only lists folders and moves files.
 //!
 //! Nothing waits for the disk to have a copy (`fsync` per file would stall the hard disks): a copy
 //! cut short by a power failure has the wrong size, which the edge and the next [`sweep`] see, and
