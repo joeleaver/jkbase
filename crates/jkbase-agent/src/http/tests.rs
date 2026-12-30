@@ -15,6 +15,7 @@ use tokio::net::TcpListener;
 
 mod disk;
 mod hanging;
+mod logs;
 mod site_headers;
 
 /// Serve `serve_dir` through the agent's real request handler on a loopback port.

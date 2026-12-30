@@ -33,7 +33,8 @@ pub struct LogLine {
 pub struct EgressEvent {
     /// The function that made the request.
     pub function: String,
-    /// Guest-requested authority host (pre-DNS), e.g. `"api.stripe.com"`.
+    /// Guest-requested authority host (pre-DNS), e.g. `"api.stripe.com"`. One longer than any real name
+    /// is shortened, which a `…` in it shows: no host name has that.
     pub dest_host: String,
     pub dest_port: u16,
     /// Pinned/observed IP, if known (the vetted dial target, or the first resolved address
@@ -41,6 +42,7 @@ pub struct EgressEvent {
     #[serde(default)]
     pub dest_ip: Option<String>,
     pub verdict: Verdict,
+    /// The function makes it up, so it is shortened like `dest_host`.
     pub method: String,
     /// How many times this exact `(function, dest_host, port, verdict)` coalesced into this
     /// row (P0-DOS-EGRESS-EVENT-BUFFER: a tight loop is one row + count, not N DoS rows).
@@ -88,4 +90,17 @@ pub const EGRESS_STREAM: &str = "egress";
 pub struct LogsResponse {
     pub boot_id: String,
     pub lines: Vec<LogLine>,
+    /// The agent can wait for a line: asked with `&boot=<its boot_id>&wait=<seconds>` as well, it
+    /// answers when it has one newer than `since`, or empty when the time is up. An agent from before
+    /// that says nothing here and answers at once whatever it is asked, so the host asks it plainly.
+    #[serde(default)]
+    pub waits: bool,
 }
+
+/// The longest an agent waits for a line, and what the host asks for.
+pub const LOGS_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How much of one answer the host takes. It keeps the whole lines of a longer one and asks again from
+/// there. The longest line an agent keeps (64 KiB, six times that if all of it is escaped) fits,
+/// and so does any egress row: the agent bounds its fields.
+pub const LOGS_ANSWER_MAX: usize = 1024 * 1024;

@@ -159,8 +159,7 @@ pub struct BuildDeps {
     /// `build_vm` MOVES the single image into the jail and hands one back, which is then
     /// promoted, so two concurrent same-key targets (or a target and the cache sweep)
     /// would race the path and its `.meta`. Entries created lazily; bounded by
-    /// project×language cardinality (never evicted). The `LogShipper::project_lock`
-    /// pattern.
+    /// project×language cardinality (never evicted).
     pub cache_locks: Arc<CacheLocks>,
     /// Sparse logical size of a per-`(project,language)` build cache image (`vde`);
     /// grows on demand, billed by ACTUAL blocks against the project storage quota. A build's

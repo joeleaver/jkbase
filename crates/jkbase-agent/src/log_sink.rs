@@ -15,10 +15,12 @@
 //! collide the shipper cursor and the egress audit trail would fail **open**
 //! (unobserved egress while the operator believes it is observed).
 
-use jkbase_common::logs::{EGRESS_STREAM, EgressEvent, LogLine, Verdict};
+use jkbase_common::logs::{EGRESS_STREAM, EgressEvent, LOGS_ANSWER_MAX, LogLine, Verdict};
+use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::Mutex;
+use std::time::Duration;
+use tokio::sync::{Mutex, Notify};
 
 /// Ring-buffer cap. Bounds the agent's resident log memory; the host shipper
 /// pulls continuously so eviction only loses lines the host never polled.
@@ -40,6 +42,9 @@ const EGRESS_COALESCE_WINDOW: usize = 128;
 /// evicted under a flood, so the existence-of-flood signal survives even when individual
 /// (attack-noise) deny rows are dropped (review M-2/L-1).
 const EGRESS_DROPPED_MARKER_HOST: &str = "(egress-events-dropped)";
+
+/// The longest text a field of an egress row keeps whole. No name that DNS can look up is longer.
+const EGRESS_FIELD_MAX: usize = 255;
 
 /// A buffered egress event with its assigned cursor position. Kept as the typed struct (not
 /// a pre-serialized `LogLine`) so repeated identical events coalesce in place.
@@ -73,7 +78,15 @@ pub struct LogSink {
     /// versa) sharing the ONE `seq` source below so the host's `(boot_id, seq)` cursor stays
     /// a single ordered space across both (P0-OBS-UNIFIED-SINK).
     egress: Mutex<EgressBuf>,
+    /// The newest line's.
+    ///
+    /// Taken only under the lock of the buffer the line goes into: a reader holds both locks, so
+    /// every line below the newest it sees is there too. The host never asks again for one below.
     seq: AtomicU64,
+    /// Rung for each new `seq`, and by a question that begins to wait.
+    news: Notify,
+    /// The number of the newest question that waits. Only that one does: any before it ends.
+    waiting: AtomicU64,
     /// Identifies this agent process incarnation. Stable across snapshot restore
     /// (the in-memory buffer survives the freeze), regenerated on cold boot — which
     /// is how the host shipper detects that the `seq` counter has reset.
@@ -89,6 +102,8 @@ impl LogSink {
             buffer: Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES)),
             egress: Mutex::new(EgressBuf::default()),
             seq: AtomicU64::new(0),
+            news: Notify::new(),
+            waiting: AtomicU64::new(0),
             boot_id: generate_boot_id(),
             wrong_passwords: Default::default(),
         }
@@ -101,8 +116,8 @@ impl LogSink {
     /// Append a line, assigning it the next `seq`. Evicts the oldest line once the
     /// ring is full.
     pub async fn push(&self, server: &str, stream: &str, line: String) {
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         let mut buf = self.buffer.lock().await;
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         if buf.len() >= MAX_LOG_LINES {
             buf.pop_front();
         }
@@ -113,6 +128,8 @@ impl LogSink {
             timestamp: now_secs(),
             seq,
         });
+        drop(buf);
+        self.news.notify_waiters();
     }
 
     /// Record a function egress decision into the reserved `stream == "egress"` channel.
@@ -131,6 +148,7 @@ impl LogSink {
         if event.count == 0 {
             event.count = 1;
         }
+        bound(&mut event);
         let mut eb = self.egress.lock().await;
         // Windowed coalescing: scan the most recent rows for a matching key.
         let start = eb.ring.len().saturating_sub(EGRESS_COALESCE_WINDOW);
@@ -171,6 +189,8 @@ impl LogSink {
             timestamp: now_secs(),
             event,
         });
+        drop(eb);
+        self.news.notify_waiters();
     }
 
     /// Collect the egress ring as `LogLine`s, plus the dropped-marker row if any rows were
@@ -229,7 +249,8 @@ impl LogSink {
     }
 
     /// Return all buffered lines (app output + egress events) with `seq` strictly greater
-    /// than `since`, in `seq` order — the host shipper's incremental cursor.
+    /// than `since`, in `seq` order — the host shipper's incremental cursor. No more than the host
+    /// takes at once ([`LOGS_ANSWER_MAX`]) and a line, the oldest first.
     pub async fn get_logs_since(&self, since: u64) -> Vec<LogLine> {
         let mut merged: Vec<LogLine> = {
             let buf = self.buffer.lock().await;
@@ -245,13 +266,72 @@ impl LogSink {
                 .collect()
         };
         merged.sort_by_key(|l| l.seq);
+        let mut size = 0;
+        let fits = merged.iter().take_while(|l| {
+            let before = size;
+            size += l.line.len();
+            before <= LOGS_ANSWER_MAX
+        });
+        let fits = fits.count();
+        merged.truncate(fits);
         merged
+    }
+
+    /// [`Self::get_logs_since`], once there is a line. Empty after `wait`, or as soon as another
+    /// question begins to wait: the host has one at a time, so this one's asker is gone (its
+    /// connection may be from before a snapshot, and never end by itself).
+    pub async fn wait_for_logs(&self, since: u64, wait: Duration) -> Vec<LogLine> {
+        let mine = self.waiting.fetch_add(1, Ordering::SeqCst) + 1;
+        self.news.notify_waiters();
+        let up = tokio::time::sleep(wait);
+        tokio::pin!(up);
+        loop {
+            // Before the look, so that no line falls between the two.
+            let news = self.news.notified();
+            tokio::pin!(news);
+            news.as_mut().enable();
+            let lines = self.get_logs_since(since).await;
+            if !lines.is_empty() || self.waiting.load(Ordering::SeqCst) != mine {
+                return lines;
+            }
+            tokio::select! {
+                () = news => {}
+                () = &mut up => return Vec::new(),
+            }
+        }
     }
 }
 
 impl Default for LogSink {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Bound every text in a row, here where all rows come in: a function chooses what is in them, the host
+/// takes only so much at once, and the ring keeps hundreds. Names each field, so that a new one has to be
+/// thought of.
+fn bound(event: &mut EgressEvent) {
+    let EgressEvent {
+        function,
+        dest_host,
+        dest_port: _,
+        dest_ip,
+        verdict: _,
+        method,
+        count: _,
+        bytes_out: _,
+        bytes_in: _,
+        status: _,
+    } = event;
+    for text in [function, dest_host, method].into_iter().chain(dest_ip) {
+        if text.len() > EGRESS_FIELD_MAX {
+            // With its length and hash, so that two that begin alike stay two rows.
+            let hash = Sha256::digest(text.as_bytes());
+            let hash: String = hash[..8].iter().map(|b| format!("{b:02x}")).collect();
+            let start = &text[..text.floor_char_boundary(EGRESS_FIELD_MAX)];
+            *text = format!("{start}…(shortened from {} bytes, {hash})", text.len());
+        }
     }
 }
 
@@ -362,6 +442,21 @@ mod tests {
         sorted.sort_unstable();
         assert_eq!(seqs, sorted, "merged output is seq-ordered");
         assert_eq!(all.first().unwrap().line, "boot", "app line keeps seq 1");
+
+        // However long what a function sends is, its row is short, and another host's is another row.
+        for end in ["x", "y"] {
+            let mut long = ev(&("a".repeat(LOGS_ANSWER_MAX) + end), Verdict::Error);
+            long.method = "M".repeat(LOGS_ANSWER_MAX);
+            sink.push_egress(long.clone()).await;
+            sink.push_egress(long).await;
+        }
+        let long = sink.get_logs(2).await;
+        for l in &long {
+            let row: EgressEvent = serde_json::from_str(&l.line).unwrap();
+            assert_eq!((row.count, row.verdict), (2, Verdict::Error));
+            assert!(row.dest_host.starts_with("aaa") && row.dest_host.contains('…'));
+            assert!(l.line.len() < 1000);
+        }
 
         // since-cursor returns only newer rows from BOTH buffers.
         let after_first = sink.get_logs_since(all[0].seq).await;

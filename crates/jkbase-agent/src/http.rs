@@ -16,10 +16,12 @@ use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper::{Request, Response, StatusCode};
 use jkbase_common::disk_check::DISK_FIELD;
+use jkbase_common::logs::LOGS_WAIT;
 use jkbase_routing::{
     Caller, ControlEndpoint, Decision, Method, Request as RoutingRequest, StaticRoot,
 };
 use std::sync::Arc;
+use std::time::Duration;
 use tracing::{error, info};
 
 pub(crate) async fn handle_request(
@@ -255,7 +257,16 @@ pub(crate) async fn logs_response(
     // unified sink directly: it carries both server output and function egress
     // events under one `(boot_id, seq)` cursor space.
     let lines = if let Some(since) = param("since=") {
-        state.log_sink.get_logs_since(since).await
+        // Only the host that knows this boot waits: another boot's `since` says nothing about the
+        // lines here, and it has to hear of the new one now.
+        let known = in_query(req.uri(), "boot=") == Some(state.log_sink.boot_id());
+        match param("wait=").filter(|_| known) {
+            Some(secs) => {
+                let wait = Duration::from_secs(secs).min(LOGS_WAIT);
+                state.log_sink.wait_for_logs(since, wait).await
+            }
+            None => state.log_sink.get_logs_since(since).await,
+        }
     } else {
         let limit = param("limit=").unwrap_or(200) as usize;
         state.log_sink.get_logs(limit).await
@@ -264,6 +275,7 @@ pub(crate) async fn logs_response(
     let resp = jkbase_common::logs::LogsResponse {
         boot_id: state.log_sink.boot_id().to_string(),
         lines,
+        waits: true,
     };
     json_response(&resp)
 }
@@ -277,9 +289,13 @@ pub(crate) fn wrong_passwords_response(
     json_response(&sink.wrong_passwords.since(since, sink.boot_id()))
 }
 
-fn number_in_query(uri: &hyper::Uri, key: &str) -> Option<u64> {
+fn in_query<'a>(uri: &'a hyper::Uri, key: &str) -> Option<&'a str> {
     let mut params = uri.query().unwrap_or("").split('&');
-    params.find_map(|p| p.strip_prefix(key))?.parse().ok()
+    params.find_map(|p| p.strip_prefix(key))
+}
+
+fn number_in_query(uri: &hyper::Uri, key: &str) -> Option<u64> {
+    in_query(uri, key)?.parse().ok()
 }
 
 fn json_response(body: &impl serde::Serialize) -> Response<Full<Bytes>> {

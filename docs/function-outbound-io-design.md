@@ -529,7 +529,7 @@ path/header/body, so this is enforced by type, not discipline.
 ```
 guest --send_request--> agent (classify, verdict) --LogSink::push(fn,"egress",json)-->
   bounded VecDeque (monotonic seq, per-boot) --GET /_jkbase/logs?since--> [host PULLS]
-  LogShipper::ship ((boot_id,seq) dedup, 2s poll + flush-on-hibernate) --> LogStore::append
+  LogShipper::ship ((boot_id,seq) dedup, a question that waits for lines + flush-on-hibernate) --> LogStore::append
   --> host-side filter stream=="egress" --> EgressManifest projection (read-only)
 ```
 
