@@ -442,6 +442,9 @@ pub struct AppState {
     /// The host's memory for mail VMs, in MiB (jkbase-server `--mail-vm-budget-mib`): each plane
     /// reserves its VM's share when it is enabled. `0` ⇒ none can be.
     pub mail_vm_budget_mib: u64,
+    /// The page that says how a mailbox's user gets the source of the mail server (docs/mail-source.md),
+    /// checked to be a plain https URL. `None` ⇒ the setup page names none.
+    pub mail_source_page: Option<String>,
     /// The plain file with the store's list of needs (docs/start-check.md), for a request that adds
     /// one. `None` (tests) ⇒ nothing that needs it can be granted.
     pub needs_file: Option<PathBuf>,
@@ -519,6 +522,7 @@ impl AppState {
             signups: Default::default(),
             mailboxes: false,
             mail_vm_budget_mib: 0,
+            mail_source_page: None,
             needs_file: None,
             mail_edge_addr: None,
             platform_domain: "jkbase.app".to_string(),

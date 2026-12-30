@@ -1160,8 +1160,9 @@ The URL leads to the running version's release in a public repository (Joe, 2026
 [mail-layer.md](mail-layer.md), "Publish the source"). Each has an archive by fork commit, which the layer names: our source with every dependency's, and the build
 instructions. rhypedb is MIT or Apache-2.0, so linking it is fine. **Files under Stalwart's enterprise licence alone (77
 [M]), and the parts of other files marked so, are left out**, and the bake builds *from the archive*, which proves it is complete without them. An old archive stays
-as long as a VM runs its layer. The licence needs it published before the first user other than the operator. Until a
-layer's source is, the server starts it for the operator's own project alone ([mail-vm.md](mail-vm.md#the-address-of-the-source)). The fork's own history is never published: upstream's
+as long as a VM runs its layer. Until a layer's source
+is published, any mailbox user gets it on request, free (Joe, 2026-12-30: publishing isn't a condition for customers), and the server
+starts it only on the offer to do so, to one project or to all ([mail-vm.md](mail-vm.md#the-address-of-the-source)). The fork's own history is never published: upstream's
 has files under the enterprise licence alone.
 
 ### 8.5 Export
@@ -1232,7 +1233,9 @@ to take a mail VM down:
 mailboxes, their passwords, the letters held for them, those of theirs accepted for sending that haven't gone yet, and their log, and the plane is put on record as deleted. The keeper then removes the VM
 and the mail disk, as it does after a project's deletion, and asks again each round until they are gone: a crash in between loses
 nothing, and no disk is deleted that the store doesn't name. Enabled again, the project gets new, empty
-mailboxes under another `mbx_id`, whose VM waits until the old one's files are gone.
+mailboxes under another `mbx_id`, whose VM waits until the old one's files are gone. That works for 10 deletions within
+60 days: each leaves a record for that long, which every start of a mail VM reads. After that enabling is refused, with the date from
+which it works again; deleting, and switching off and on, never are.
 
 What stays: the project, its website, deployments, database and app disk; its mail domains with their keys, app mail and `[mail.inbound]`; the approval; the
 platform's domain, if it was granted (§9); how many mailboxes an operator lets it have; a pause of its sending. The copies made so far follow

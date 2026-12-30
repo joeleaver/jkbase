@@ -18,7 +18,7 @@ platform has its first mailbox only an operator can switch them on.
 | `iptables` with the `mangle` table and conntrack, `ebtables` with `nat`, `ebtables-save` | The fence is made with them, and no VM starts without it |
 | Kernel, rootfs and layers that every user can read and only root can write, on the filesystem of `<data-dir>` | They are hard-linked into the jail. A start names the file that isn't |
 | The mail layer in the store | `tools/ship-stalwart-layer.sh <host>`; `runtimes.stalwart` in `<data-dir>/baselayers/platform.json` |
-| `JKBASE_MAIL_SOURCE_TEMPLATE`, or `JKBASE_MAIL_UNPUBLISHED_SOURCE`, and `JKBASE_MAIL_SOURCE_URL` | Where users get the source of the mail server that runs, [below](#the-address-of-the-source). Without the right one no VM starts |
+| `JKBASE_MAIL_SOURCE_TEMPLATE`, or `JKBASE_MAIL_SOURCE_ON_REQUEST` or `JKBASE_MAIL_UNPUBLISHED_SOURCE`, and `JKBASE_MAIL_SOURCE_URL` | Where users get the source of the mail server that runs, [below](#the-address-of-the-source). Without the right one no VM starts |
 | `--smtp-hostname` on the mail edge | Without it the edge takes no mail from outside, for mailboxes either. **The server doesn't check it:** the edge says what its build can do, not how it is set up. Steps 3 and 6 of the [activation runbook](mail-activation-runbook.md) |
 | `JKBASE_MAIL_VM_BUDGET_MIB` | Memory for all of them together, 640 for each. 0, the default, lets no project have mailboxes |
 
@@ -29,18 +29,25 @@ Users are owed the source of the very version their mail server runs (AGPL §13)
 | Setting | Value | For |
 |---|---|---|
 | `JKBASE_MAIL_SOURCE_TEMPLATE` | `https://github.com/joeleaver/jkbase-mail-server/releases/tag/{tag}` | Layers whose source is published |
-| `JKBASE_MAIL_UNPUBLISHED_SOURCE` | `<project>=https://github.com/joeleaver/jkbase/blob/main/docs/mail-source.md` | The operator's own project (here `www`), while its layer's source isn't |
-| `JKBASE_MAIL_SOURCE_URL` | A plain address without `{tag}`: `https://github.com/joeleaver/jkbase/blob/main/docs/mail-source.md` until the source is published, then `https://github.com/joeleaver/jkbase-mail-server/releases` | Going back to a server from before the other two |
+| `JKBASE_MAIL_SOURCE_ON_REQUEST` | `https://github.com/joeleaver/jkbase/blob/main/docs/mail-source.md` | Every project approved for mail, while its layer's source isn't published: the page says how a user asks for it |
+| `JKBASE_MAIL_UNPUBLISHED_SOURCE` | `<project>=https://github.com/joeleaver/jkbase/blob/main/docs/mail-source.md` | The same for one project alone, the operator's own (here `www`) |
+| `JKBASE_MAIL_SOURCE_URL` | A plain address without `{tag}`: `https://github.com/joeleaver/jkbase/blob/main/docs/mail-source.md` until the source is published, then `https://github.com/joeleaver/jkbase-mail-server/releases` | Going back to a server from before the others |
 
 - **The server fills in `{tag}` for each VM from the layer that VM has**, so while an upgrade is under way, and VMs of two layers run
   side by side, each names its own source. A template without `{tag}`, or that isn't plain `https`, starts no new VM on a
   published layer, and the server says so in its log when it starts.
 - `ship-stalwart-layer.sh` leaves a record beside each layer, `<data-dir>/baselayers/sha256-<hash>.source.json`: version,
   commit, the archive's SHA-256, and whether it is `published`. It is found by the layer's hash, so it can't be another's. No record counts as not published.
-- **A layer whose source isn't published starts for the project in `JKBASE_MAIL_UNPUBLISHED_SOURCE` and for no other**, whose mailboxes then fail
-  with "the source of this mail layer isn't published yet". Each such start is in the log. The page it names says that the source
-  isn't out, and that the operator gives it to whoever has a mailbox. Name only a project in which nobody else has one, and take
-  the setting away before that project is deleted: its name could become somebody else's.
+- **A layer whose source isn't published starts only on an offer to give it on request.** With neither setting, the default,
+  mailboxes on it fail with "the source of this mail layer isn't published yet". Each such start is in the log.
+  - `JKBASE_MAIL_SOURCE_ON_REQUEST` makes the offer to every project. **It lets nobody in:** which projects get mailboxes is
+    still the operator's approval for mail, asked when they are switched on and at each start of a VM. Approval for app mail is
+    the same approval. Whoever sets it owes the source to any mailbox user who asks, so keep the archive of every layer that
+    runs ([mail-layer.md](mail-layer.md)).
+  - `JKBASE_MAIL_UNPUBLISHED_SOURCE` makes it to one project alone, and is that project's address if both are set. Take it away
+    before that project is deleted: its name could become somebody else's.
+- **The mailbox setup page** (`/mail/setup`) is one for all projects, so it names `JKBASE_MAIL_SOURCE_ON_REQUEST`, or without it
+  `JKBASE_MAIL_SOURCE_URL`.
 - **A mailbox that had begun is never stopped over any of this**, also when its VM has to boot again: while the settings give no
   right address, it keeps the one it has, with an error in the log. Its address is looked at when the server starts; if it is another, the VM
   restarts once, cold, with the same layer and mail. An upgrade needs the right address for the new
@@ -48,12 +55,16 @@ Users are owed the source of the very version their mail server runs (AGPL §13)
 - **A restored mailbox gets the newest layer its project may run:** the store's, or else the one its VM had. `restore-disk --mail --replace`
   refuses, and leaves the disk that is there, if it may run neither. It reads the same settings from its environment.
 - **Before going back to an older server, `JKBASE_MAIL_SOURCE_URL` must be set,** and plain. Older servers know only that one: they
-  give it to every mail VM as it is, and restart each once for it; without it, or with `{tag}` in it, no mail VM boots. This server offers
-  it to nobody, and says in its log when it starts if it is missing or not plain. An older server doesn't know the exception either: it starts
+  give it to every mail VM as it is, and restart each once for it; without it, or with `{tag}` in it, no mail VM boots. This server gives
+  it to no mail VM, only to the setup page if there is no offer to all, and says in its log when it starts if it is missing or not plain. An older server doesn't know the exception either: it starts
   any project's mailboxes on the layer in the store.
+- **Going back to a server that knows the exception but not `JKBASE_MAIL_SOURCE_ON_REQUEST`** (bbf6c43d is one) stops no
+  mailbox: it ignores the setting, and a VM that had begun keeps its address and starts again. Until you go forward again it refuses what is new
+  on an unpublished layer for projects other than the one in `JKBASE_MAIL_UNPUBLISHED_SOURCE`: first starts, upgrades to such a
+  layer, and restores of a mailbox whose VM's image is gone. So leave that setting and `JKBASE_MAIL_SOURCE_URL` as they are.
 
 **When the source is published:** ship the same layer again, without the exception, which puts its record right; set
-`JKBASE_MAIL_SOURCE_TEMPLATE`, and `JKBASE_MAIL_SOURCE_URL` to the releases; restart the server; look at the greeting; take `JKBASE_MAIL_UNPUBLISHED_SOURCE` away. An older layer that a VM still runs
+`JKBASE_MAIL_SOURCE_TEMPLATE`, and `JKBASE_MAIL_SOURCE_URL` to the releases; restart the server; look at the greeting; take `JKBASE_MAIL_UNPUBLISHED_SOURCE` and `JKBASE_MAIL_SOURCE_ON_REQUEST` away. An older layer that a VM still runs
 needs its record put right too: ship it from a store that has it, then the newest again, or upgrade that VM first.
 
 ## The first mailbox

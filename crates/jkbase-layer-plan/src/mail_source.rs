@@ -4,14 +4,16 @@
 //! **The address comes from the layer the VM has**, not from what is newest: during an upgrade VMs of
 //! two layers run side by side. `tools/ship-stalwart-layer.sh` leaves a record beside each layer's blob
 //! of the source it was built from, and whether anyone can download that. While they can't, the
-//! layer starts for one project alone, the operator's own.
+//! layer starts only on an offer: a page that says how its users get the source from the operator. The
+//! operator makes it to its own project alone, or to every project. **This is no gate for who gets
+//! mailboxes:** that is the project's mail approval, which the store asks at each start.
 
 use crate::{LayerPlan, mail_facts_of, mail_plan, mail_plan_of};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use jkbase_common::mailbox::{MailboxFacts, is_source_url};
 use serde::Deserialize;
 use std::path::Path;
-use tracing::{error, warn};
+use tracing::{error, info, warn};
 
 /// In the address, the name of a published version.
 const TAG: &str = "{tag}";
@@ -46,25 +48,39 @@ impl Record {
     }
 }
 
-/// The operator's two settings about it.
+/// The page that says how a user gets the source, for the mailbox setup page, which is the same for
+/// all: the offer to every project, or else the address that is about all versions
+/// (`--mail-source-url`). One that no mail VM would take is left out; the log has it
+/// ([`SourceOffer::new`]).
+pub fn source_page(on_request: Option<&str>, all_versions: Option<&str>) -> Option<String> {
+    let mut given = [on_request, all_versions].into_iter().flatten();
+    given.find(|url| is_source_url(url)).map(Into::into)
+}
+
+/// The operator's settings about it.
 #[derive(Clone, Default)]
 pub struct SourceOffer {
     /// `--mail-source-template`: an address with [`TAG`] in it.
     pub published: Option<String>,
     /// `--mail-unpublished-source`: `<project>=<address>`.
     pub unpublished: Option<String>,
+    /// `--mail-source-on-request`: an address, for every project without one of its own.
+    pub on_request: Option<String>,
 }
 
 impl SourceOffer {
-    /// `older`: `--mail-source-url`, which servers from before the template use, and this one doesn't.
+    /// `older`: `--mail-source-url`, which servers from before the template give to every mail VM, and
+    /// this one to none.
     pub fn new(
         older: Option<&str>,
         published: Option<String>,
         unpublished: Option<String>,
+        on_request: Option<String>,
     ) -> Self {
         let offer = Self {
             published,
             unpublished,
+            on_request,
         };
         for wrong in offer.wrong(older) {
             error!("{wrong} (docs/mail-vm.md, \"The address of the source\")");
@@ -76,8 +92,9 @@ impl SourceOffer {
     fn wrong(&self, older: Option<&str>) -> Vec<String> {
         const KEPT: &str = "Mail VMs keep the address they have, and no new one starts on";
         let mut wrong = Vec::new();
-        // With the exception alone nothing is published yet, and nothing is wrong.
-        if (self.published.is_some() || (older.is_some() && self.unpublished.is_none()))
+        // With an offer alone nothing is published yet, and nothing is wrong.
+        let offers = self.unpublished.is_some() || self.on_request.is_some();
+        if (self.published.is_some() || (older.is_some() && !offers))
             && let Err(e) = self.published_at("v0")
         {
             wrong.push(format!(
@@ -91,9 +108,12 @@ impl SourceOffer {
                 "JKBASE_MAIL_UNPUBLISHED_SOURCE: {e:#}. {KEPT} an unpublished layer"
             ));
         }
-        if (self.published.is_some() || self.unpublished.is_some())
-            && !older.is_some_and(is_source_url)
-        {
+        if let Some(Err(e)) = self.on_request() {
+            wrong.push(format!(
+                "JKBASE_MAIL_SOURCE_ON_REQUEST: {e:#}. {KEPT} an unpublished layer by it"
+            ));
+        }
+        if (self.published.is_some() || offers) && !older.is_some_and(is_source_url) {
             wrong.push(
                 "JKBASE_MAIL_SOURCE_URL isn't a plain https URL: after going back to an older server no \
                  mail VM would start"
@@ -165,6 +185,15 @@ impl SourceOffer {
             .context("--mail-unpublished-source is not <project>=<plain https URL>")
     }
 
+    /// The address for every project. `None`: no such offer is made.
+    fn on_request(&self) -> Option<Result<&str>> {
+        let address = self.on_request.as_deref()?;
+        Some(match is_source_url(address) {
+            true => Ok(address),
+            false => Err(anyhow!("--mail-source-on-request is not a plain https URL")),
+        })
+    }
+
     /// As [`Self::address`]; if the settings give none, `kept`, what this VM was given with these very
     /// layers. A setting that is wrong now stops no mailbox that had begun, also when its VM has to
     /// boot again.
@@ -190,13 +219,17 @@ impl SourceOffer {
         if let Some(record) = record.as_ref().filter(|r| r.published) {
             return self.published_at(&record.tag()?);
         }
-        match self.own() {
-            Ok((own, address)) if own == project => {
-                warn!(%project, layer = %blob.display(), "the source of this mail layer isn't published: only the operator's own mailboxes may run on it");
-                Ok(address.into())
-            }
-            _ => bail!("the source of this mail layer isn't published yet"),
+        if let Ok((own, address)) = self.own()
+            && own == project
+        {
+            warn!(%project, layer = %blob.display(), "the source of this mail layer isn't published: it runs on the offer to the operator's own project");
+            return Ok(address.into());
         }
+        let address = self
+            .on_request()
+            .context("the source of this mail layer isn't published yet")??;
+        info!(%project, layer = %blob.display(), "the source of this mail layer isn't published: it runs on the offer to give it on request");
+        Ok(address.into())
     }
 }
 
@@ -233,6 +266,7 @@ mod tests {
         let offer = SourceOffer {
             published: Some("https://example.com/tag/{tag}".into()),
             unpublished: Some("own=https://example.com/ask".into()),
+            on_request: None,
         };
         // An older server gives its one setting to the VMs as it is.
         assert!(offer.wrong(Some("https://example.com/all")).is_empty());
@@ -253,6 +287,40 @@ mod tests {
             assert!(offer.address(plan, "shop").is_err());
             assert!(SourceOffer::default().address(plan, "own").is_err());
         }
+        // To every project, beside the older setting or alone; a published layer names its own.
+        let all = SourceOffer {
+            on_request: Some("https://example.com/all".into()),
+            ..offer.clone()
+        };
+        assert!(all.wrong(Some("https://example.com/all")).is_empty());
+        assert_eq!(
+            all.address(&held, "own").unwrap(),
+            "https://example.com/ask"
+        );
+        assert_eq!(
+            all.address(&held, "shop").unwrap(),
+            "https://example.com/all"
+        );
+        assert!(
+            all.address(&old, "shop")
+                .unwrap()
+                .ends_with("-aaaaaaaaaaaa")
+        );
+        let alone = |address: &str| SourceOffer {
+            on_request: Some(address.into()),
+            ..SourceOffer::default()
+        };
+        let right = alone("https://example.com/all");
+        assert_eq!(
+            right.address(&unknown, "own").unwrap(),
+            "https://example.com/all"
+        );
+        assert!(right.wrong(Some("https://example.com/all")).is_empty());
+        for bad in ["", "http://example.com/all", "https://example.com/?a=\"b"] {
+            assert!(alone(bad).address(&held, "shop").is_err(), "{bad}");
+            assert_eq!(alone(bad).wrong(Some("https://example.com/all")).len(), 1);
+            assert_eq!(source_page(Some(bad), None), None);
+        }
         // One address for all versions would soon be wrong for some.
         let fixed = SourceOffer {
             published: Some("https://example.com/source".into()),
@@ -262,6 +330,7 @@ mod tests {
         let not_https = SourceOffer {
             published: Some("http://example.com/tag/{tag}".into()),
             unpublished: Some("own=http://example.com/ask".into()),
+            on_request: None,
         };
         assert!(not_https.address(&old, "own").is_err());
         assert!(not_https.address(&held, "own").is_err());
@@ -271,7 +340,7 @@ mod tests {
         assert!(fixed.address_or(&old, "shop", None).is_err());
         let right = SourceOffer {
             published: Some("https://example.com/tag/{tag}".into()),
-            unpublished: None,
+            ..SourceOffer::default()
         };
         assert!(
             right

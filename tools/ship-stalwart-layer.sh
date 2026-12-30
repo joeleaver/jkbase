@@ -13,7 +13,7 @@
 #   3. swaps `runtimes.stalwart` alone in the host's platform.json (platform-json-swap.py: backup,
 #      every other entry unchanged, atomic).
 # With --unpublished-for-operator a layer whose source isn't published goes too, and its record says so:
-# the server then starts it for the operator's own project alone (docs/mail-vm.md). Ship it again once
+# the server then starts it only on an offer to give the source on request (docs/mail-vm.md). Ship it again once
 # the source is out, and the record is put right; it never goes back.
 # Nothing restarts, and the old blob stays. Keep the source archive the entry names
 # (docs/mail-layer.md): it is owed to the layer's users.
@@ -64,7 +64,7 @@ if ! "$REPO_ROOT/tools/stalwart/source-published.sh" "$COMMIT" "$VERSION" "$SOUR
     [ "$UNPUBLISHED" = 1 ] ||
         { echo "[ship] its source isn't published (docs/mail-layer.md): not shipped" >&2; exit 1; }
     PUBLISHED=false
-    echo "[ship] SOURCE NOT PUBLISHED: this layer will start for the operator's own project alone" >&2
+    echo "[ship] SOURCE NOT PUBLISHED: this layer will start only on an offer to give it on request (docs/mail-vm.md)" >&2
 fi
 RECORD="${FILE%.erofs}.source.json"
 printf '{"version": "%s", "commit": "%s", "sha256": "%s", "published": %s}\n' \

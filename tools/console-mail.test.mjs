@@ -202,6 +202,21 @@ test("approved with nothing set up offers to set it up, and shows why it can't",
   assert.match(page(), /mailboxes aren't available now/);
 });
 
+test("where mailboxes can't be switched on, the reason stands in the button's place", async () => {
+  const why = "mailboxes can't be switched on now";
+  await open({
+    ...approvalIs("approved"),
+    "GET /mail/plane": [404, { error: "none", cannot_enable: why }],
+  });
+  assert.match(page(), /no mailboxes yet.*Mailboxes can't be switched on now\./);
+  assert.equal(buttons("Turn on mailboxes").length, 0);
+  await open(normal({
+    "GET /mail/plane": [200, { state: "off", available: true, max_mailboxes: 10, cannot_enable: why }],
+  }));
+  assert.match(page(), /Mailboxes can't be switched on now\./);
+  assert.equal(buttons("Switch mailboxes on").length, 0);
+});
+
 test("an approved project shows every part", async () => {
   await open(normal());
   await click("Manage");

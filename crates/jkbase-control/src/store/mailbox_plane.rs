@@ -1,6 +1,7 @@
 //! Managed mailboxes: a project's **plane** (docs/managed-mailboxes-design.md §8.1), the one row
 //! that says it has mailboxes and names their VM, beside the change log and the record of what was
-//! purged. The mailboxes are in [`super::mailboxes`], who gets mail in [`super::mailbox_rcpt`].
+//! purged. It is made in [`super::mailbox_enable`]. The mailboxes are in [`super::mailboxes`], who gets
+//! mail in [`super::mailbox_rcpt`].
 //!
 //! **Bound to the project's incarnation:** a plane counts only while the project has the tenant
 //! *and* the generation it was made for, re-read in every transaction. So a project name taken
@@ -12,8 +13,6 @@ use super::mail_inbound_gate::GateTables;
 use super::mailbox_vm::VmFacts;
 use super::txn::ReadTxn;
 use super::*;
-use jkbase_common::mailbox::MAIL_VM_SHARE_MIB;
-use jkbase_common::needs::MAILBOXES as MAILBOXES_NEED;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -93,23 +92,6 @@ pub struct MailboxPlane {
     pub created_unix: u64,
 }
 
-/// Outcome of [`Store::enable_mailboxes`].
-#[derive(Debug, PartialEq, Eq)]
-pub enum PlaneEnable {
-    Enabled(MailboxPlane),
-    /// It already was; nothing written.
-    Already(MailboxPlane),
-    ProjectGone,
-    NotApproved,
-    /// The platform has no mailbox yet, and no operator asked: until then only one switches them on.
-    First,
-    /// The host has no memory left for another mail VM.
-    NoRoom {
-        reserved_mib: u64,
-        budget_mib: u64,
-    },
-}
-
 /// One change to a project's mailboxes. Never a secret.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MailboxChangeEntry {
@@ -141,6 +123,10 @@ pub(super) struct Purged {
     /// memory it holds until that is known ([`super::mailbox_vm`]).
     #[serde(default)]
     pub(super) project_id: Option<String>,
+    /// A plane's only: [`Project::generation`] of the project it was made for. `None` in rows from
+    /// before it was kept, or written again by a server from then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) generation: Option<String>,
     #[serde(default)]
     pub(super) vm_recorded: bool,
     #[serde(default)]
@@ -265,96 +251,6 @@ impl Store {
         Self::plane_bound_in(txn, &project)
     }
 
-    /// Give `project_id` mailboxes, or start them again after they were off, revoked or failed.
-    /// What an earlier incarnation of the project left is dropped first. The VM's memory is
-    /// reserved in the same transaction, out of `budget_mib` for the whole host.
-    ///
-    /// Until the platform's first mailbox (the need `mailboxes`) only by an operator: what is
-    /// switched on takes memory and leaves a row some older builds can't read, for a project that
-    /// can't make a mailbox itself yet.
-    pub fn enable_mailboxes_by(
-        &self,
-        project_id: &str,
-        tenant_id: &str,
-        operator: bool,
-        budget_mib: u64,
-        now: u64,
-    ) -> Result<PlaneEnable> {
-        let txn = self.db.begin_write()?;
-        if !Self::project_owned_in(&txn, project_id, tenant_id)? {
-            return Ok(PlaneEnable::ProjectGone);
-        }
-        if !Self::mail_approved_in(
-            &txn.open_table(MAIL_APPROVALS)?,
-            &txn.open_table(PROJECTS)?,
-            project_id,
-            tenant_id,
-        )? {
-            return Ok(PlaneEnable::NotApproved);
-        }
-        let mut plane = match Self::plane_bound_in(&txn, project_id)? {
-            Some(p) => match p.state {
-                PlaneState::Unknown => return Ok(PlaneEnable::Already(p)),
-                PlaneState::Starting | PlaneState::On | PlaneState::Upgrading
-                    // Without memory, from before that was reserved: as if it were new.
-                    if p.reserved_mem_mib > 0 =>
-                {
-                    return Ok(PlaneEnable::Already(p));
-                }
-                _ => p,
-            },
-            None => {
-                Self::drop_plane_in(&txn, project_id, now)?;
-                let generation = {
-                    let projects = txn.open_table(PROJECTS)?;
-                    let row = projects.get(project_id)?.context("the project is gone")?;
-                    decode::<Project>(row.value())?.generation
-                };
-                MailboxPlane {
-                    mbx_id: auth::generate_mailbox_id("mbx"),
-                    project_id: project_id.into(),
-                    tenant_id: tenant_id.into(),
-                    generation: generation.context("the project has no generation")?,
-                    state: PlaneState::Off,
-                    state_seq: 0,
-                    failure: None,
-                    vm_recorded: false,
-                    disk_made: false,
-                    disk_made_unix: None,
-                    layer: None,
-                    settings_version: 0,
-                    reserved_mem_mib: 0,
-                    shut: false,
-                    silent: None,
-                    upgrade: None,
-                    restore: None,
-                    max_mailboxes: Self::kept_mailbox_limit_in(&txn, project_id)?
-                        .unwrap_or(Self::DEFAULT_MAX_MAILBOXES),
-                    created_unix: now,
-                }
-            }
-        };
-        if !operator && !Self::needs_in(&txn, &MAILBOXES_NEED)? {
-            return Ok(PlaneEnable::First);
-        }
-        // What it still holds is its own.
-        let more = MAIL_VM_SHARE_MIB.saturating_sub(plane.reserved_mem_mib);
-        let reserved_mib = Self::mail_vm_memory_in(&txn)?.reserved_mib;
-        if more > 0 && reserved_mib.saturating_add(more.into()) > budget_mib {
-            return Ok(PlaneEnable::NoRoom {
-                reserved_mib,
-                budget_mib,
-            });
-        }
-        plane.reserved_mem_mib += more;
-        plane.go(PlaneState::Starting);
-        Self::put_plane_in(&txn, &plane)?;
-        let who = if operator { "operator" } else { tenant_id };
-        Self::log_mailbox_change_in(&txn, &plane.mbx_id, entry(now, who, "enable"))?;
-        txn.commit()?;
-        Ok(PlaneEnable::Enabled(plane))
-    }
-
     /// Operator: how many mailboxes the project may have. `None` if it has no plane. A lower
     /// number than it has now only stops new ones.
     pub fn set_max_mailboxes(
@@ -402,6 +298,8 @@ impl Store {
         #[derive(Deserialize)]
         struct Named {
             mbx_id: String,
+            #[serde(default)]
+            generation: Option<String>,
         }
         let (plane, vm): (Named, _) = {
             let mut planes = txn.open_table(MAILBOX_PLANE)?;
@@ -429,6 +327,7 @@ impl Store {
         let purged = Purged {
             at_unix: now,
             project_id: Some(project_id.into()),
+            generation: plane.generation,
             deletion: None,
             vm_recorded: vm.vm_recorded,
             reserved_mem_mib,

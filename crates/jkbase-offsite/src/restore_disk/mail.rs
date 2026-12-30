@@ -589,8 +589,8 @@ impl Placer<'_> {
         let may = self.source.may_restore(&layers, image, &plane.project_id);
         may.context(
             "its mail server couldn't start on the copy, so the disk that is here stays. Ship a mail layer \
-             it may run, or give this command the server's JKBASE_MAIL_SOURCE_TEMPLATE and \
-             JKBASE_MAIL_UNPUBLISHED_SOURCE",
+             it may run, or give this command the server's JKBASE_MAIL_SOURCE_TEMPLATE, \
+             JKBASE_MAIL_UNPUBLISHED_SOURCE and JKBASE_MAIL_SOURCE_ON_REQUEST",
         )
     }
 

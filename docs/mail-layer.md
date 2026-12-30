@@ -23,7 +23,7 @@ tools/ship-stalwart-layer.sh <host>
    The entry also has `engine_version`, `source_commit` and `source_sha256`. A full bake keeps it.
 
 4. **Ship:** refused until anyone can download the source the layer was built from, with the SHA-256 it names. The one
-   exception, `--unpublished-for-operator`, is for the operator's own mailbox: [mail-vm.md](mail-vm.md#the-address-of-the-source).
+   exception, `--unpublished-for-operator`, ships one that isn't; the server starts it only on an offer to give the source on request: [mail-vm.md](mail-vm.md#the-address-of-the-source).
 
 **Keep the archive that was built**, and never delete its release, for as long as any VM runs its layer: it is the source we
 have to offer. One packed again with other tools here may have other bytes.
@@ -35,7 +35,8 @@ to be published at `github.com/joeleaver/jkbase-mail-server`: one commit, one ta
 release for each version. The repository has the source without the libraries; the release has the whole archive. The checkout's own
 history is never pushed: upstream's has files under the enterprise licence alone.
 
-**Nothing is published yet** (2026-12-29). It has to be before the first mailbox of anyone else.
+**Nothing is published yet** (2026-12-30). Publishing isn't a condition for customers' mailboxes: until then any mailbox user
+who asks gets the source, free ([mail-source.md](mail-source.md), [mail-vm.md](mail-vm.md#the-address-of-the-source)).
 
 Each VM names the tag of the layer it has: [mail-vm.md](mail-vm.md#the-address-of-the-source).
 

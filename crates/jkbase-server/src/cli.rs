@@ -353,8 +353,9 @@ pub(crate) struct Args {
     pub(crate) mail_vm_budget_mib: u64,
 
     /// Where a server from before `--mail-source-template` offers the source of the mail server, a plain
-    /// https URL. This one offers no user that address: it keeps it for going back to such a server,
-    /// which boots no mail VM without it.
+    /// https URL. This one gives it to no mail VM: it keeps it for going back to such a server, which
+    /// boots none without it. The mailbox setup page names it while `--mail-source-on-request` is
+    /// not set.
     #[arg(long, env = "JKBASE_MAIL_SOURCE_URL")]
     pub(crate) mail_source_url: Option<String>,
 
@@ -364,11 +365,17 @@ pub(crate) struct Args {
     #[arg(long, env = "JKBASE_MAIL_SOURCE_TEMPLATE")]
     pub(crate) mail_source_template: Option<String>,
 
-    /// `<project>=<https URL>`: the operator's own project, whose mail VM alone may run a layer whose
-    /// source isn't published, and the page that says so, offered in place of the source. For every
-    /// other project such a layer isn't started.
+    /// `<project>=<https URL>`: the operator's own project, whose mail VM may run a layer whose
+    /// source isn't published, and the page that says so, offered in place of the source. For any
+    /// other project such a layer isn't started without `--mail-source-on-request`.
     #[arg(long, env = "JKBASE_MAIL_UNPUBLISHED_SOURCE")]
     pub(crate) mail_unpublished_source: Option<String>,
+
+    /// Where the users of every project's mailboxes read how they get the source of a mail layer that
+    /// isn't published, on request and free: a plain https URL. Such a layer then runs for each project
+    /// approved for mail; the project in `--mail-unpublished-source` keeps its own address.
+    #[arg(long, env = "JKBASE_MAIL_SOURCE_ON_REQUEST")]
+    pub(crate) mail_source_on_request: Option<String>,
 
     /// The platform's own public/uplink IP(s) (comma-separated) — where the proxy /
     /// control API / object-store terminate. Stamped into each VM's `_platform.json` as the

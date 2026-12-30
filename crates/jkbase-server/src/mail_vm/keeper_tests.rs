@@ -34,6 +34,7 @@ pub(in crate::mail_vm) fn rig_of(dir: tempfile::TempDir, store: Store) -> Rig {
         source: SourceOffer {
             published: None,
             unpublished: Some("shop=https://example.com/source".into()),
+            on_request: None,
         },
     };
     let keeper = Keeper::for_test(Arc::new(Mutex::new(plat)), dir.path(), about);

@@ -206,8 +206,10 @@ async fn another_customer_gets_the_same_404_everywhere() {
 async fn without_the_operators_approval() {
     let st = ready("mbx-appr", true);
     st.store.revoke_mail("a", "", 1).unwrap();
-    let (s, _) = call(&st, "t1", "POST", PLANE, j!({})).await;
+    let (s, v) = call(&st, "t1", "POST", PLANE, j!({})).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
+    let (_, none) = call(&st, "t1", "GET", PLANE, j!({})).await;
+    assert_eq!(none["cannot_enable"], v["error"]);
 }
 
 #[tokio::test]
@@ -257,8 +259,15 @@ async fn what_only_the_operator_sees() {
     let (s, _) = call(&st, "t2", "POST", "/projects/b/mail/plane", j!({})).await;
     assert_eq!(s, StatusCode::OK);
     let full = call(&st, "t1", "POST", PLANE, j!({})).await;
+    let none = call(&st, "t1", "GET", PLANE, j!({})).await;
+    assert_eq!(none.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        none.1["cannot_enable"], full.1["error"],
+        "told before it is tried"
+    );
     Arc::get_mut(&mut st).unwrap().mailboxes = false;
     assert_eq!(full, call(&st, "t1", "POST", PLANE, j!({})).await);
+    assert_eq!(none, call(&st, "t1", "GET", PLANE, j!({})).await);
     assert_eq!(full.0, StatusCode::SERVICE_UNAVAILABLE);
 
     let seen = st.store.mailbox_plane("b").unwrap().unwrap();
@@ -276,6 +285,42 @@ async fn what_only_the_operator_sees() {
         said += &v.to_string();
     }
     assert!(!said.contains(secret.expose()));
+}
+
+/// Each deletion leaves a record that every start of a mail VM reads.
+#[tokio::test]
+async fn mailboxes_cant_be_made_and_deleted_without_end() {
+    let st = ready("mbx-again", true);
+    let t1 = |m, p, b| call(&st, "t1", m, p, b);
+    let off = async || t1("POST", "/projects/a/mail/plane/disable", j!({})).await.0;
+    for _ in 0..Store::MAX_PLANES_DELETED {
+        assert_eq!(t1("POST", PLANE, j!({})).await.0, StatusCode::OK);
+        // Off and on again is free.
+        assert_eq!(off().await, StatusCode::OK);
+        assert_eq!(t1("POST", PLANE, j!({})).await.0, StatusCode::OK);
+        assert_eq!(off().await, StatusCode::OK);
+        let (s, _) = t1("DELETE", PLANE, j!({"confirm": "a"})).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+    }
+    let (s, v) = t1("POST", PLANE, j!({})).await;
+    let why = v["error"].as_str().unwrap();
+    assert_eq!(s, StatusCode::CONFLICT, "{why}");
+    assert!(
+        why.contains(" UTC") && why.contains("mailboxes disable"),
+        "{why}"
+    );
+    assert_eq!(t1("GET", PLANE, j!({})).await.1["cannot_enable"], why);
+    // Nobody else's, and over once the records are.
+    let (s, _) = call(&st, "t2", "POST", "/projects/b/mail/plane", j!({})).await;
+    assert_eq!(s, StatusCode::OK);
+    let now = crate::auth::timestamp();
+    let later = |secs| {
+        st.store
+            .enable_refusal("a", "t1", ROOM, now + secs)
+            .unwrap()
+    };
+    assert!(later(Store::PURGED_KEPT_SECS - 60).is_some());
+    assert_eq!(later(Store::PURGED_KEPT_SECS + 1), None);
 }
 
 /// The project's files are measured, its mail disk once.

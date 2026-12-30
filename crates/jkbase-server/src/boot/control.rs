@@ -33,6 +33,10 @@ pub(crate) fn app_state(
     state.mailboxes = crate::mail_vm::switched_on(store, args.mail_vm_budget_mib)?;
     state.mail_edge_addr = super::mail::edge_http_addr(args)?;
     state.mail_vm_budget_mib = args.mail_vm_budget_mib;
+    state.mail_source_page = crate::layer_plan::source_page(
+        args.mail_source_on_request.as_deref(),
+        args.mail_source_url.as_deref(),
+    );
     state.needs_file = Some(args.data_dir.join(jkbase_control::store::NEEDS_FILE));
     state.routing_table = Some(routing_table.clone());
     state.domain_map = Some(domain_map.clone());

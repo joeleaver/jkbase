@@ -52,6 +52,10 @@ struct Args {
     #[arg(long, env = "JKBASE_MAIL_UNPUBLISHED_SOURCE")]
     mail_unpublished_source: Option<String>,
 
+    /// The server's --mail-source-on-request, for the same.
+    #[arg(long, env = "JKBASE_MAIL_SOURCE_ON_REQUEST")]
+    mail_source_on_request: Option<String>,
+
     /// The disk of the project's mail server instead of its app's: also with --all, and for the lists.
     #[arg(long)]
     mail: bool,
@@ -307,6 +311,7 @@ fn placer<'a>(
         source: SourceOffer {
             published: args.mail_source_template.clone(),
             unpublished: args.mail_unpublished_source.clone(),
+            on_request: args.mail_source_on_request.clone(),
         },
         born,
         #[cfg(test)]

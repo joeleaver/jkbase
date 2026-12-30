@@ -61,6 +61,7 @@ mod mail_marketing;
 mod mail_outbound;
 mod mail_platform_domain;
 mod mailbox_access;
+mod mailbox_enable;
 mod mailbox_export;
 mod mailbox_held;
 mod mailbox_off;

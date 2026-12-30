@@ -67,16 +67,15 @@ fn admin_status_of(a: &MailApproval) -> AdminApprovalStatus {
 
 /// The answer a tenant gets for any mail setup on a project that isn't mail-approved.
 pub(super) fn mail_not_approved(id: &str) -> Response {
-    (
-        StatusCode::FORBIDDEN,
-        Json(ErrorResponse {
-            error: format!(
-                "mail isn't enabled for project '{id}': a jkbase operator approves it first \
-                 (ask with: jkbase mail approval request --note \"what you'd use it for\")"
-            ),
-        }),
+    let error = not_approved(id);
+    (StatusCode::FORBIDDEN, Json(ErrorResponse { error })).into_response()
+}
+
+pub(super) fn not_approved(id: &str) -> String {
+    format!(
+        "mail isn't enabled for project '{id}': a jkbase operator approves it first (ask with: \
+         jkbase mail approval request --note \"what you'd use it for\")"
     )
-        .into_response()
 }
 
 fn no_approval(id: &str) -> Response {

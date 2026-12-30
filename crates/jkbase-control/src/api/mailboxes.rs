@@ -11,7 +11,7 @@ use super::git::data_dir;
 use super::*;
 use crate::store::{
     By, MailVmMemory, Mailbox, MailboxChange, MailboxChangeEntry, MailboxPlane, MailboxRefusal,
-    MailboxState, PlaneEnable, PlaneState, QueueDropped, StepsFailure, Upgrade, UpgradeStep,
+    MailboxState, PlaneState, QueueDropped, StepsFailure, Upgrade, UpgradeStep,
 };
 use jkbase_common::mailbox::MAIL_VM_SHARE_MIB;
 use jkbase_common::storage::{StorageInUse, storage_in_use};
@@ -28,6 +28,10 @@ pub struct PlaneStatus {
     pub restoring: bool,
     pub max_mailboxes: usize,
     pub created_unix: u64,
+    /// Of stopped ones, where it is asked for: why they can't be switched on again now, as a
+    /// sentence for the customer ([`super::mailbox_enable`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cannot_enable: Option<String>,
 }
 
 /// The operator's view.
@@ -155,6 +159,7 @@ pub(super) fn plane_status(p: &MailboxPlane, available: bool) -> PlaneStatus {
         restoring: p.in_restore(),
         max_mailboxes: p.max_mailboxes,
         created_unix: p.created_unix,
+        cannot_enable: None,
     }
 }
 
@@ -186,10 +191,11 @@ pub(super) fn not_available() -> Response {
 }
 
 pub(super) fn not_enabled(id: &str) -> Response {
-    answer(
-        StatusCode::NOT_FOUND,
-        format!("project '{id}' has no mailboxes (jkbase mail mailboxes enable)"),
-    )
+    answer(StatusCode::NOT_FOUND, no_mailboxes(id))
+}
+
+pub(super) fn no_mailboxes(id: &str) -> String {
+    format!("project '{id}' has no mailboxes (jkbase mail mailboxes enable)")
 }
 
 fn mib(b: u64) -> u64 {
@@ -272,10 +278,6 @@ pub(super) fn refusal(id: &str, r: MailboxRefusal) -> Response {
 pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route(
-            "/projects/{id}/mail/plane",
-            get(get_mailbox_plane).post(enable_mailbox_plane),
-        )
-        .route(
             "/projects/{id}/mail/mailboxes",
             get(list_mailboxes).post(add_mailbox),
         )
@@ -287,6 +289,7 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
             "/projects/{id}/mail/mailboxes/{address}/restore",
             post(restore_mailbox),
         )
+        .merge(super::mailbox_enable::routes())
         .merge(super::mailbox_access::routes())
         .merge(super::mailbox_export::routes())
         .merge(super::mailbox_held::routes())
@@ -304,64 +307,6 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         )
         // A change is a few addresses.
         .layer(DefaultBodyLimit::max(64 * 1024))
-}
-
-/// `GET /projects/{id}/mail/plane`
-pub(super) async fn get_mailbox_plane(
-    State(state): State<Arc<AppState>>,
-    Extension(tenant): Extension<Tenant>,
-    Path(id): Path<String>,
-) -> Response {
-    if !owns_project(&state, &tenant, &id) {
-        return project_not_found(&id);
-    }
-    match state.store.mailbox_plane(&id) {
-        Ok(Some(p)) => Json(plane_status(&p, state.mailboxes)).into_response(),
-        Ok(None) => not_enabled(&id),
-        Err(e) => internal_error(e),
-    }
-}
-
-/// `POST /projects/{id}/mail/plane`: give the project mailboxes. Repeating it changes nothing.
-/// Until the platform's first mailbox it takes the operator's token too.
-pub(super) async fn enable_mailbox_plane(
-    State(state): State<Arc<AppState>>,
-    Extension(tenant): Extension<Tenant>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
-    if !owns_project(&state, &tenant, &id) {
-        return project_not_found(&id);
-    }
-    if !state.mailboxes {
-        return not_available();
-    }
-    let (budget, now) = (state.mail_vm_budget_mib, crate::auth::timestamp());
-    let (store, operator) = (&state.store, state.is_admin_request(&headers));
-    match store.enable_mailboxes_by(&id, &tenant.id, operator, budget, now) {
-        Ok(PlaneEnable::Enabled(p)) => {
-            // Its letters' stream at the provider.
-            state.mail.changed();
-            Json(plane_status(&p, state.mailboxes)).into_response()
-        }
-        Ok(PlaneEnable::Already(p)) => Json(plane_status(&p, state.mailboxes)).into_response(),
-        Ok(PlaneEnable::ProjectGone) => project_not_found(&id),
-        Ok(PlaneEnable::NotApproved) => mail_not_approved(&id),
-        Ok(PlaneEnable::First) => first_mailbox::operator_enables(),
-        // How full the host is, is the operator's to know: the customer hears what it hears when
-        // the switch is off.
-        Ok(PlaneEnable::NoRoom {
-            reserved_mib,
-            budget_mib,
-        }) => {
-            tracing::warn!(
-                project = %id, reserved_mib, budget_mib, needs_mib = MAIL_VM_SHARE_MIB,
-                "mailboxes refused: over --mail-vm-budget-mib"
-            );
-            not_available()
-        }
-        Err(e) => internal_error(e),
-    }
 }
 
 /// `GET /projects/{id}/mail/mailboxes`: deleted ones included, until their purge.
