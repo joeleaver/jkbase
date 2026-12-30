@@ -306,6 +306,10 @@ was removed, and a start without it holds the CDN until `jkbase cdn resume`.
 one record of its own, a CNAME to the project's zone, and the zone fetches from `cdn-origin.<platform>`. The code: `jkbase-server/src/cdn_files/`
 (DNS, and which zone is whose), `jkbase-proxy/src/files/cdn.rs` (answering fetches), `jkbase-proxy/src/tls/cdn.rs` (certificates).
 
+**A first upload of many files** (a game's install) keeps hard disks busy, as each file is on the disk before its upload is answered:
+1,705 files, 1.22 GB together, uploaded six at a time to a server with two mirrored hard disks, took about 13 minutes and had
+other work waiting for the disks about 30% of the time. Upload two at a time, at a quiet hour, and before switching on.
+
 **Switching on** takes a few minutes, by itself: a certificate for that one name is ordered, uploaded, and only then DNS changed.
 `jkbase cdn --project NAME` says what it waits for.
 

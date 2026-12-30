@@ -24,7 +24,7 @@ impl RawZone {
             return Err(bad("not a zone"));
         };
         let zone: Json = zone.into_iter().collect();
-        if zone.get("Id").and_then(Value::as_u64) != Some(id.get()) {
+        if zone.get("Id").and_then(whole) != Some(id.get()) {
             return Err(bad("another zone than was asked for"));
         }
         if !matches!(
@@ -87,12 +87,8 @@ impl RawZone {
             id: self.id,
             cname,
             live: flag("Enabled").ok_or(bad("no Enabled"))? && flag("Suspended") != Some(true),
-            cap: get("MonthlyBandwidthLimit")
-                .as_u64()
-                .ok_or(bad("no monthly cap"))?,
-            used_this_month: get("MonthlyBandwidthUsed")
-                .as_u64()
-                .ok_or(bad("no monthly usage"))?,
+            cap: whole(get("MonthlyBandwidthLimit")).ok_or(bad("no monthly cap"))?,
+            used_this_month: bytes(get("MonthlyBandwidthUsed")).ok_or(bad("no monthly usage"))?,
             hostnames,
             rules: self.rules().len(),
             blocked: rules::is_blocked(self.rules()),
@@ -100,6 +96,14 @@ impl RawZone {
             differences,
         })
     }
+}
+
+/// A whole number, which Bunny may write as `5.0`. Any other fraction is no answer.
+pub(super) fn whole(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| {
+        let f = v.as_f64()?;
+        (f >= 0.0 && f.fract() == 0.0 && f <= (1u64 << 53) as f64).then_some(f as u64)
+    })
 }
 
 /// A count of bytes, which may come as a float.
