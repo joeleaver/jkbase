@@ -36,8 +36,9 @@ impl Cdn {
             }
             let whole = what == CdnPurge::Everything;
             // Bunny refuses an address that is on no zone, and goes on for a minute once the zone
-            // has it (measured). So it waits on record. Nothing old can come back: before the zone
-            // gets its hostname it refuses everybody and is purged whole.
+            // has it (measured). So it waits on record. Nothing old comes back: setting up shuts the
+            // zone and purges it whole before it opens. If it was still open (switched on again
+            // half-way off, or after a restore), what is cached runs out by itself meanwhile.
             let unnamed =
                 a.certificate.is_none() && matches!(a.phase, CdnPhase::Taken | CdnPhase::SettingUp);
             if !whole && unnamed {
