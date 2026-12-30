@@ -353,8 +353,9 @@ pub(crate) struct Args {
     pub(crate) mail_vm_budget_mib: u64,
 
     /// Where a server from before `--mail-source-template` offers the source of the mail server, a plain
-    /// https URL. This one offers no user that address: it keeps it for going back to such a server,
-    /// which boots no mail VM without it.
+    /// https URL. This one gives it to no mail VM: it keeps it for going back to such a server, which
+    /// boots none without it. The mailbox setup page names it while `--mail-source-on-request` is
+    /// not set.
     #[arg(long, env = "JKBASE_MAIL_SOURCE_URL")]
     pub(crate) mail_source_url: Option<String>,
 

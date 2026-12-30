@@ -123,6 +123,10 @@ pub(super) struct Purged {
     /// memory it holds until that is known ([`super::mailbox_vm`]).
     #[serde(default)]
     pub(super) project_id: Option<String>,
+    /// A plane's only: [`Project::generation`] of the project it was made for. `None` in rows from
+    /// before it was kept, or written again by a server from then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) generation: Option<String>,
     #[serde(default)]
     pub(super) vm_recorded: bool,
     #[serde(default)]
@@ -294,6 +298,8 @@ impl Store {
         #[derive(Deserialize)]
         struct Named {
             mbx_id: String,
+            #[serde(default)]
+            generation: Option<String>,
         }
         let (plane, vm): (Named, _) = {
             let mut planes = txn.open_table(MAILBOX_PLANE)?;
@@ -321,6 +327,7 @@ impl Store {
         let purged = Purged {
             at_unix: now,
             project_id: Some(project_id.into()),
+            generation: plane.generation,
             deletion: None,
             vm_recorded: vm.vm_recorded,
             reserved_mem_mib,

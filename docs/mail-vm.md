@@ -55,13 +55,13 @@ Users are owed the source of the very version their mail server runs (AGPL §13)
 - **A restored mailbox gets the newest layer its project may run:** the store's, or else the one its VM had. `restore-disk --mail --replace`
   refuses, and leaves the disk that is there, if it may run neither. It reads the same settings from its environment.
 - **Before going back to an older server, `JKBASE_MAIL_SOURCE_URL` must be set,** and plain. Older servers know only that one: they
-  give it to every mail VM as it is, and restart each once for it; without it, or with `{tag}` in it, no mail VM boots. This server offers
-  it to nobody, and says in its log when it starts if it is missing or not plain. An older server doesn't know the exception either: it starts
+  give it to every mail VM as it is, and restart each once for it; without it, or with `{tag}` in it, no mail VM boots. This server gives
+  it to no mail VM, only to the setup page if there is no offer to all, and says in its log when it starts if it is missing or not plain. An older server doesn't know the exception either: it starts
   any project's mailboxes on the layer in the store.
 - **Going back to a server that knows the exception but not `JKBASE_MAIL_SOURCE_ON_REQUEST`** (bbf6c43d is one) stops no
   mailbox: it ignores the setting, and a VM that had begun keeps its address and starts again. Until you go forward again it refuses what is new
   on an unpublished layer for projects other than the one in `JKBASE_MAIL_UNPUBLISHED_SOURCE`: first starts, upgrades to such a
-  layer, and restores onto one. So leave that setting and `JKBASE_MAIL_SOURCE_URL` as they are.
+  layer, and restores of a mailbox whose VM's image is gone. So leave that setting and `JKBASE_MAIL_SOURCE_URL` as they are.
 
 **When the source is published:** ship the same layer again, without the exception, which puts its record right; set
 `JKBASE_MAIL_SOURCE_TEMPLATE`, and `JKBASE_MAIL_SOURCE_URL` to the releases; restart the server; look at the greeting; take `JKBASE_MAIL_UNPUBLISHED_SOURCE` and `JKBASE_MAIL_SOURCE_ON_REQUEST` away. An older layer that a VM still runs

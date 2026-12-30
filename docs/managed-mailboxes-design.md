@@ -1160,8 +1160,9 @@ The URL leads to the running version's release in a public repository (Joe, 2026
 [mail-layer.md](mail-layer.md), "Publish the source"). Each has an archive by fork commit, which the layer names: our source with every dependency's, and the build
 instructions. rhypedb is MIT or Apache-2.0, so linking it is fine. **Files under Stalwart's enterprise licence alone (77
 [M]), and the parts of other files marked so, are left out**, and the bake builds *from the archive*, which proves it is complete without them. An old archive stays
-as long as a VM runs its layer. The licence needs it offered to every user. Until a
-layer's source is published, the server starts it only on an offer to give it on request, to one project or to all ([mail-vm.md](mail-vm.md#the-address-of-the-source)). The fork's own history is never published: upstream's
+as long as a VM runs its layer. Until a layer's source
+is published, any mailbox user gets it on request, free (Joe, 2026-12-30: publishing isn't a condition for customers), and the server
+starts it only on the offer to do so, to one project or to all ([mail-vm.md](mail-vm.md#the-address-of-the-source)). The fork's own history is never published: upstream's
 has files under the enterprise licence alone.
 
 ### 8.5 Export

@@ -173,26 +173,17 @@ impl Store {
     }
 
     /// When the project may have a new plane again, if it can't now. Its name may have been
-    /// another's: what was deleted before it was created is not its own doing.
+    /// another's: only what was deleted of this incarnation counts.
     fn deleted_too_often_in(txn: &impl ReadTxn, asked: Asked) -> Result<Option<u64>> {
-        let created = {
-            let projects = txn.read_table(PROJECTS)?;
-            let row = projects.get(asked.project_id)?;
-            let row = row.context("the project is gone")?;
-            decode::<Project>(row.value())?.created_at
-        };
+        let generation = Self::generation_in(txn, asked.project_id)?;
         let mut deleted = Vec::new();
         for e in txn.read_table(MAILBOX_PURGED)?.iter()? {
-            let (key, row) = e?;
-            // A mailbox's has a `|`. One that can't be read may be anybody's.
-            if key.value().contains('|') {
-                continue;
-            }
-            let Ok(p) = decode::<Purged>(row.value()) else {
+            // One that can't be read may be anybody's. A mailbox's has no generation.
+            let Ok(p) = decode::<Purged>(e?.1.value()) else {
                 continue;
             };
-            if p.project_id.as_deref() == Some(asked.project_id)
-                && p.at_unix >= created
+            if p.generation.as_ref() == Some(&generation)
+                && p.project_id.as_deref() == Some(asked.project_id)
                 && asked.now.saturating_sub(p.at_unix) <= Self::PURGED_KEPT_SECS
             {
                 deleted.push(p.at_unix);
@@ -204,18 +195,19 @@ impl Store {
         Ok(last.map(|at| at + Self::PURGED_KEPT_SECS + 1))
     }
 
+    fn generation_in(txn: &impl ReadTxn, project_id: &str) -> Result<String> {
+        let projects = txn.read_table(PROJECTS)?;
+        let row = projects.get(project_id)?.context("the project is gone")?;
+        let project: Project = decode(row.value())?;
+        project.generation.context("the project has no generation")
+    }
+
     fn new_plane_in(txn: &redb::WriteTransaction, asked: Asked) -> Result<MailboxPlane> {
-        let generation = {
-            let projects = txn.open_table(PROJECTS)?;
-            let row = projects.get(asked.project_id)?;
-            let row = row.context("the project is gone")?;
-            decode::<Project>(row.value())?.generation
-        };
         Ok(MailboxPlane {
             mbx_id: auth::generate_mailbox_id("mbx"),
             project_id: asked.project_id.into(),
             tenant_id: asked.tenant_id.into(),
-            generation: generation.context("the project has no generation")?,
+            generation: Self::generation_in(txn, asked.project_id)?,
             state: PlaneState::Off,
             state_seq: 0,
             failure: None,

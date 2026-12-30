@@ -69,7 +69,8 @@ pub struct SourceOffer {
 }
 
 impl SourceOffer {
-    /// `older`: `--mail-source-url`, which servers from before the template use, and this one doesn't.
+    /// `older`: `--mail-source-url`, which servers from before the template give to every mail VM, and
+    /// this one to none.
     pub fn new(
         older: Option<&str>,
         published: Option<String>,
