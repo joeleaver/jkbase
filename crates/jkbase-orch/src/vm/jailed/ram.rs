@@ -3,12 +3,12 @@
 //!
 //! - **P0-JAIL-RAM-1** The VMM may write, cut or grow them at any time, also while we read. It can
 //!   create nothing beside them (the directory is root's), its cgroup is charged for every page, and the
-//!   tmpfs has a size. A reader takes the length once, up to that size.
+//!   tmpfs has a size. A reader takes the length once, and no other than a whole snapshot's.
 //! - **P0-JAIL-RAM-2** Its limits are raised by that size for one snapshot. They come down only when the
 //!   files are empty: lowered over a full one, the kernel would kill the VM.
 
 use super::clear::Dir;
-use crate::vm::snapshot::Room;
+use crate::vm::snapshot::{Room, Sizes};
 use anyhow::{Context, Result, ensure};
 use std::fs::File;
 use std::io::Write;
@@ -22,7 +22,8 @@ use tracing::{error, warn};
 pub(super) const INSIDE: (&str, &str) = ("snap/ram/state", "snap/ram/mem");
 const STATE: &str = "state";
 const MEM: &str = "mem";
-/// What a snapshot may take beyond the guest's memory.
+/// What a snapshot may take beyond the guest's memory. Never change it while VMs may run that
+/// were started with another: by it a reader tells how large the guest is.
 pub(super) const BESIDES_GUEST: u64 = 64 << 20;
 /// The directory and the two files, with a little to spare.
 const INODES: u32 = 8;
@@ -173,10 +174,16 @@ impl Raised {
         self.files().mem.metadata().map_or(0, |m| m.blocks())
     }
 
-    /// Descriptors of the state and the memory, and how much they may have together.
-    pub(in crate::vm) fn to_read(&self) -> Result<(File, File, u64)> {
+    /// Descriptors of the state and the memory, and how long those have to be.
+    pub(in crate::vm) fn to_read(&self) -> Result<(File, File, Sizes)> {
         let files = self.files();
-        Ok((files.state.try_clone()?, files.mem.try_clone()?, files.size))
+        let sizes = Sizes {
+            // The tmpfs was made that much larger than the guest.
+            mem: (files.size.checked_sub(BESIDES_GUEST))
+                .context("the jail's tmpfs is too small")?,
+            most_state: BESIDES_GUEST,
+        };
+        Ok((files.state.try_clone()?, files.mem.try_clone()?, sizes))
     }
 
     /// The end, here and now. Blocks.

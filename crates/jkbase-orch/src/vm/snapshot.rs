@@ -116,10 +116,18 @@ pub fn files_in(dir: &Path) -> (PathBuf, PathBuf) {
 pub struct Staged {
     state: File,
     mem: File,
-    /// How long both may be together. A jailed VMM can still change its files, so nothing it says about
-    /// them is taken beyond this, and what is read may be worthless.
-    most: u64,
+    /// How long each has to be, where the host knows. A jailed VMM can still change its files, so nothing
+    /// it says about them is taken beyond this, and what is read may be worthless.
+    sizes: Option<Sizes>,
     held: Held,
+}
+
+/// Of a whole snapshot.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Sizes {
+    /// The guest's memory, to the byte.
+    pub(super) mem: u64,
+    pub(super) most_state: u64,
 }
 
 /// What a snapshot in RAM keeps until it is gone.
@@ -150,17 +158,17 @@ impl Staged {
         Ok(Staged {
             state: ram_file(c"vm-state")?,
             mem: ram_file(c"vm-memory")?,
-            most: u64::MAX,
+            sizes: None,
             held: Held::Room { _room: room },
         })
     }
 
     fn in_jail(raised: Raised) -> Result<Self> {
-        let (state, mem, most) = raised.to_read()?;
+        let (state, mem, sizes) = raised.to_read()?;
         Ok(Staged {
             state,
             mem,
-            most,
+            sizes: Some(sizes),
             held: Held::Jail(raised),
         })
     }
@@ -180,10 +188,14 @@ impl Staged {
     fn write_into(&self, dir: &Path, stop: &AtomicBool) -> Result<()> {
         // Asked once: the files may grow while they are read.
         let (state, mem) = (self.state.metadata()?.len(), self.mem.metadata()?.len());
-        ensure!(
-            state.checked_add(mem).is_some_and(|l| l <= self.most),
-            "the snapshot is larger than the VM"
-        );
+        // Emptied, or cut short, it would be the VM's end: the caller kills it for this one.
+        ensure!(state > 0 && mem > 0, "the snapshot is empty");
+        if let Some(whole) = self.sizes {
+            ensure!(
+                mem == whole.mem && state <= whole.most_state,
+                "the snapshot isn't the VM's: {mem} bytes of memory and {state} of state"
+            );
+        }
         let (state_path, mem_path) = files_in(dir);
         for (from, len, to) in [
             (&self.state, state, &state_path),

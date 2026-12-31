@@ -1,5 +1,6 @@
 //! With a Firecracker that is a few lines here and a tmpfs that is a directory.
 
+use super::super::ram::BESIDES_GUEST;
 use super::super::ram::tests::files_in;
 use super::super::tests::{config, jail};
 use super::super::*;
@@ -27,7 +28,10 @@ impl World {
             std::fs::write(jail.layout.cgroup_dir.join(limit), "").unwrap();
         }
         if ram {
-            jail.ram = Some(Arc::new(Mutex::new(files_in(dir.path(), 1 << 20))));
+            jail.ram = Some(Arc::new(Mutex::new(files_in(
+                dir.path(),
+                MEMORY.len() as u64 + BESIDES_GUEST,
+            ))));
         }
         let socket = dir.path().join("s");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -96,13 +100,15 @@ impl World {
     }
 }
 
-const RAISED: &str = "672137216\n";
-const LOWERED: &str = "672137216\n671088640\n";
+/// All of its guest's.
+const MEMORY: &[u8] = b"memory";
+const RAISED: &str = "738197510\n";
+const LOWERED: &str = "738197510\n671088640\n";
 const OK: Option<&str> = Some("204 No Content");
 
 #[tokio::test]
 async fn a_jailed_vm_is_snapshotted_by_way_of_ram() {
-    let w = World::new(b"memory", OK, true);
+    let w = World::new(MEMORY, OK, true);
     assert!(w.vm.takes_ram_snapshot());
     let staged = w.vm.snapshot_into_ram(Room::unchecked()).await.unwrap();
     assert_eq!(w.memory_max(), RAISED);
@@ -123,7 +129,7 @@ async fn a_jailed_vm_is_snapshotted_by_way_of_ram() {
 
 #[tokio::test]
 async fn a_copy_that_is_stopped_or_never_begun_gives_the_ram_back() {
-    let w = World::new(b"memory", OK, true);
+    let w = World::new(MEMORY, OK, true);
     let staged = w.vm.snapshot_into_ram(Room::unchecked()).await.unwrap();
     assert!(
         staged
@@ -131,30 +137,35 @@ async fn a_copy_that_is_stopped_or_never_begun_gives_the_ram_back() {
             .is_err()
     );
     w.given_back().await;
-    let w = World::new(b"memory", OK, true);
+    let w = World::new(MEMORY, OK, true);
     drop(w.vm.snapshot_into_ram(Room::unchecked()).await.unwrap());
     w.given_back().await;
 }
 
-/// The VMM may change its files whenever it likes.
+/// The VMM may change its files whenever it likes. What isn't as long as a whole snapshot is none.
 #[tokio::test]
-async fn files_that_shrink_or_grow_are_an_error_or_rubbish() {
-    for (len, ok) in [
-        (0, true),
-        (1 << 19, true),
-        (1 << 20, false),
-        (1 << 40, false),
+async fn files_that_shrink_or_grow_are_an_error() {
+    let whole = MEMORY.len() as u64;
+    for (file, len, ok) in [
+        ("mem", whole, true),
+        ("mem", 0, false),
+        ("mem", whole - 1, false),
+        ("mem", whole + 1, false),
+        ("mem", 1 << 40, false),
+        ("state", 0, false),
+        ("state", BESIDES_GUEST, true),
+        ("state", BESIDES_GUEST + 1, false),
     ] {
-        let w = World::new(b"memory", OK, true);
+        let w = World::new(MEMORY, OK, true);
         let staged = w.vm.snapshot_into_ram(Room::unchecked()).await.unwrap();
-        let mem = std::fs::File::options()
+        let changed = std::fs::File::options()
             .write(true)
-            .open(w.dir.path().join("mem"));
-        mem.unwrap().set_len(len).unwrap();
+            .open(w.dir.path().join(file));
+        changed.unwrap().set_len(len).unwrap();
         let to = w.dir.path().join("kept");
         std::fs::create_dir(&to).unwrap();
         let copied = staged.copy_to(&to, &AtomicBool::new(false));
-        assert_eq!(copied.is_ok(), ok, "{len}: {copied:?}");
+        assert_eq!(copied.is_ok(), ok, "{file} {len}: {copied:?}");
         w.given_back().await;
     }
 }
@@ -203,7 +214,7 @@ async fn a_dead_vm_gives_the_ram_of_a_snapshot_given_up_back() {
 
 #[tokio::test]
 async fn a_jail_without_ram_snapshots_to_the_disk_only() {
-    let w = World::new(b"memory", OK, false);
+    let w = World::new(MEMORY, OK, false);
     assert!(!w.vm.takes_ram_snapshot());
     let refused = w.vm.snapshot_into_ram(Room::unchecked()).await;
     assert!(refused.is_err());
