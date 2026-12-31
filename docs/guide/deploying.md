@@ -1,32 +1,46 @@
 # Deploying
 
-Three ways to get code live, all first-class:
-
-**1. From your machine.** The primary path:
+A deploy uploads your source, builds it on the server and switches your project to the new version.
 
 ```bash
-jkbase deploy
+cd my-app                 # a directory with a jkbase.toml
+jkbase deploy             # upload, build, go live
+jkbase deployments        # the history
+jkbase rollback           # back to the previous version
 ```
 
-**2. Push-to-deploy over git.** `connect` only mints a token and adds a local `jkbase` remote (it
-touches `.git/config`, nothing tracked); a push to `main` builds and deploys. One that arrives during
-another build, a restart or a rollback is built and deployed right after it:
+The command waits for the build and prints a line for each server and function; "reused" means its inputs
+were unchanged since an earlier build. `--rebuild` builds everything from scratch, `--no-cache` also drops
+the dependency caches, and `--json` prints the result as JSON. See [jkbase.toml](jkbase-toml.md) for what a
+project declares.
+
+## Three ways to deploy
+
+**1. From your machine:** `jkbase deploy`.
+
+**2. Push over git.** `connect` makes a push token and adds a `jkbase` remote to your repository (it touches
+only `.git/config`):
 
 ```bash
-jkbase repo connect          # mint a push token + add the local `jkbase` remote
-git push jkbase main         # build + deploy
+jkbase repo connect          # the token is shown once
+git push jkbase main         # build and deploy
 ```
 
-**3. GitHub Actions.** Opt into a workflow explicitly (it writes a *tracked* file, so it's never a
-surprise side effect):
+Only the branch `main` deploys. A push that arrives while a build, restart or rollback is running is deployed
+right after it.
+
+**3. GitHub Actions.** This writes a workflow file, which you commit:
 
 ```bash
-jkbase repo github           # scaffold .github/workflows/jkbase-deploy.yml — then commit it
-#   set the token from `repo connect` as the JKBASE_GIT_TOKEN repo secret, and
-#   every push to main/master deploys via Actions.
+jkbase repo github           # .github/workflows/jkbase-deploy.yml; --print only shows it
+```
 
-jkbase repo token            # re-mint the token (revokes the old one)
-jkbase repo disconnect       # revoke the token + remove the remote
+Set the token from `repo connect` as the repository secret `JKBASE_GIT_TOKEN`. Every push to `main` or
+`master` then deploys.
+
+```bash
+jkbase repo token            # replace the token; the old one stops working
+jkbase repo disconnect       # remove it
 ```
 
 ## Leaving files out of a deploy
@@ -48,3 +62,54 @@ is always kept. Your `.gitignore` isn't consulted: a deploy may need a locally b
 ignores.
 
 `ignore` is for the whole deployment. A target's `exclude` only trims what that one build sees.
+
+## Versions and rollback
+
+Each deploy is a new version. The newest 10 are kept, and the live one is never removed.
+
+```bash
+jkbase rollback                  # to the previous version; asks first (--force doesn't)
+jkbase rollback --version 7      # to a given one
+```
+
+A rollback switches the live version without building. It doesn't undo your data: disks and databases stay as
+they are.
+
+## Restart
+
+A restart applies the current [secrets](secrets.md) and environment without building:
+
+```bash
+jkbase secret set API_KEY=…
+jkbase restart                   # --force doesn't ask
+```
+
+The project must have been deployed once.
+
+## When a deploy is refused
+
+A refused deploy leaves the previous version running. It can be refused because:
+
+| Message is about | Do this |
+|---|---|
+| A deploy, build or rollback already in progress | Wait, then run it again |
+| Storage or a data disk over the quota | Free space, ask for a smaller disk, or see [quotas](quotas.md) |
+| Build-minutes used up | Wait for the month to turn, or ask the operator |
+| Over the bandwidth limit | [Quotas](quotas.md): no deploys, pushes, restarts or rollbacks until it lifts |
+| The host is full | Try again in a minute |
+| A database tier change | See [databases](databases.md) |
+
+A build that fails changes nothing either.
+
+## Long builds
+
+A build may wait for memory before it starts, and then runs for at most 30 minutes (more where the operator
+granted it, see [quotas](quotas.md)). `jkbase deploy` waits for the build limit plus 5 minutes after the last
+sign of progress; CLI 0.2.1 and older give up after 12 minutes. Giving up doesn't stop the build: it carries
+on and goes live. Check `jkbase deployments` before running it again.
+
+## What isn't there
+
+- No preview or staging deployments: use a second project.
+- No branches other than `main` on the git push.
+- No uploading of a prebuilt binary: servers and functions are built on the platform from your source.

@@ -34,20 +34,21 @@ git clone https://github.com/joeleaver/jkbase && cd jkbase
 
 `tools/dev <stage>` runs any single stage; `--check` is a dry-run that tells you what each stage
 *would* do without touching anything. Stages: `preflight deps assets rust kernel toolchains
-baselayers net all doctor test`.
+baselayers rootfs net all doctor test`.
 
 To actually **run the platform** locally and deploy to it:
 
 ```bash
 sudo bash tools/setup-bridge.sh    # the runtime network bridge (jkbr0), once per boot
 
-./target/release/jkbase-server \
+sudo ./target/release/jkbase-server \
   --data-dir   /var/jkbase \
   --fc-dir     .firecracker \
   --agent-bin  target/x86_64-unknown-linux-musl/release/jkbase-agent \
-  --build-net \                     # builds fetch deps through the fenced egress proxy
-  --build-proxy-any-port 3129       # opt-in: enables `builder = "dockerfile"` builds
-                                    #   (`tools/dev net` already opened 3129 in the firewall)
+  --build-net \
+  --build-proxy-any-port 3129
+# --build-net: builds fetch dependencies through the fenced egress proxy.
+# --build-proxy-any-port: enables `builder = "dockerfile"` builds (`tools/dev net` opened 3129).
 
 jkbase init you@example.com --api http://127.0.0.1:9090   # bootstrap your local platform
 ```
@@ -67,6 +68,12 @@ build network:
 ```bash
 ./tools/provision.sh you@your-server.example.com    # SSH target needs passwordless sudo
 ```
+
+It clones the repository on the server over SSH, so the server needs access to it; the URL is in the script's
+"Build jkbase" phase.
+
+**Set your domain first.** The unit it writes, `/etc/systemd/system/jkbase.service`, has `--domain jkbase.app`.
+Change it to yours, then `sudo systemctl daemon-reload`. Running `provision.sh` again writes the unit anew.
 
 Then, on the server side (`provision.sh` prints these as it finishes):
 
@@ -110,7 +117,7 @@ Then, on the server side (`provision.sh` prints these as it finishes):
    platform's own certs), of which `TENANT_ACME_RENEWAL_RESERVE_PERCENT` (default 33) only renewals
    may use and any one tenant may take at most `TENANT_ACME_MAX_SHARE_PERCENT` (default 25); plus
    `TENANT_ACME_ORDERS_PER_DAY` (default 20 per tenant, persisted).
-2. **Build toolchains** — provisioning bakes only the busybox `default.ext4`. To serve the languages
+2. **Build toolchains** — provisioning bakes no language toolchains. To serve the languages
    above you additionally need the per-language toolchain images (`bun.ext4`, `node.ext4`,
    `rust.ext4`, `python.ext4`, `go.ext4`, `dockerfile.ext4`, plus `jkbuild-function.ext4` for
    functions and `trunk.ext4` for trunk sites) and the shared base layers (base + node + rust +
@@ -124,7 +131,8 @@ Then, on the server side (`provision.sh` prints these as it finishes):
 5. **Open UDP** (only if you use [raw UDP services](guide/udp-services.md)) — allow inbound **UDP
    20000–30000** (plus any admin-pinned port) at your cloud/edge firewall. jkbase opens its own host
    firewall, but can't open your provider's.
-6. **Bootstrap:** `jkbase init you@example.com --api https://api.your-domain.com`
+6. **Bootstrap:** `jkbase init you@example.com --api https://api.your-domain.com`. The CLI talks to
+   `api.jkbase.app` unless told otherwise, so give `--api` on every command.
 
 Ship a code update later with:
 
@@ -134,8 +142,30 @@ Ship a code update later with:
 
 `deploy-server.sh` ships the host binary and agent rootfs but **not** the build toolchain images.
 When you change the build pipeline (the `jkbuild` lifecycle) or a toolchain input, rebake the
-toolchains in place with:
+toolchains in place. This one runs **on the server**, as the deploy user:
 
 ```bash
-./tools/rebake-toolchains.sh you@your-server.example.com   # [LANG …]; default = toolchains already present
+cd ~/jkbase
+./tools/rebake-toolchains.sh [LANG …]    # default: the toolchains already in /var/jkbase/toolchains
 ```
+
+It bakes the build CA into the images, from `/var/jkbase/build-ca/ca.crt` (made by
+`tools/gen-build-ca.sh`, or pass `--ca`). Without it, every language image except `dockerfile` is skipped.
+
+## Optional features
+
+Each is off until you set it up. The operator doc says how, and how to switch it off again.
+
+| Feature | Read |
+|---|---|
+| Mail for apps | [mail-activation-runbook.md](mail-activation-runbook.md), then [operating-mail.md](operating-mail.md) |
+| Mailboxes | [mail-vm.md](mail-vm.md), [mailbox-client-ports.md](mailbox-client-ports.md) |
+| Public files address, `<project>.files.<domain>` (needs its own `*.files.` DNS record) | [files-address.md](files-address.md) |
+| CDN for public files | [cdn-operations.md](cdn-operations.md) |
+| Static files served without the VM, compressed | [static-edge-rollout.md](static-edge-rollout.md) |
+| Off-server backups and restores | [keeper.md](keeper.md), [restore-control.md](restore-control.md), [restore-files.md](restore-files.md) |
+| Server secrets as files (for a server set up before provisioning did it) | [server-secret-files.md](server-secret-files.md) |
+| The check before each start | [start-check.md](start-check.md) |
+
+The web console (`sites/console`) is a jkbase site you deploy yourself. It points at
+`https://api.jkbase.app`; change `API` in `sites/console/js/state.js` to your API host first.

@@ -8,6 +8,9 @@ JavaScript/TypeScript**, and the platform builds it to a `wasi:http` component (
 [project]
 name = "my-app"
 
+[hosting]
+public = "./public"            # a folder with only what anyone may see
+
 [functions.hello]
 source = "./functions/hello"
 
@@ -28,6 +31,9 @@ addEventListener('fetch', (event) => {
   event.respondWith(new Response('hello\n', { headers: { 'content-type': 'text/plain' } }));
 });
 ```
+
+**Keep the `[hosting]` table.** Without it, a project that has only functions also serves its whole source tree as
+a static site ([static sites](static-sites.md)).
 
 `jkbase deploy`, then open `https://my-app.jkbase.app/hello/`. A function is also reachable at
 `/functions/hello` without a route.

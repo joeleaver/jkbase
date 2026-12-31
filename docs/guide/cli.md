@@ -1,66 +1,202 @@
 # CLI reference
 
+`jkbase` is the command line for everything on a jkbase platform. Run `jkbase <command> --help` for the
+full options of any command.
+
+```bash
+jkbase login --token <YOUR_TOKEN>    # once per machine; sign up in the console to get one
+jkbase project create my-app
+cd my-app                            # a directory with a jkbase.toml
+jkbase deploy
+jkbase logs -f
+```
+
+Install it, and keep it current with `jkbase upgrade`. This page describes the code as it is now; where a
+command or option needs a CLI newer than 0.3.0, it says so.
+
+## Options and login
+
+- **`--project <name>`** picks the project. Inside a project directory it is read from `jkbase.toml`.
+- **`--api <url>`** picks the platform (default `https://api.jkbase.app`). Put it after the command, and
+  give it each time for a self-hosted platform: there is no environment variable for it.
+- **The token** is `$JKBASE_TOKEN` if set, else the one `jkbase login` saved in `~/.jkbase/credentials`.
+  `jkbase login` without `--token` asks for it.
+- **`--json`** exists on `deploy`, `restart`, `logs`, `backup` and `backup-status`.
+
+## Account
+
 | Command | What it does |
 |---|---|
-| `jkbase init <email>` | Initialize a platform + create the first admin account |
-| `jkbase login --token <tok>` | Authenticate with an existing token (or pipe on stdin) |
-| `jkbase token replace` | Replace the token you are signed in with; only that one stops working |
-| `jkbase token new` | Make one more token, for another device or CI |
+| `jkbase init <email>` | On a platform that has no account yet: create the first one. Elsewhere it is refused |
+| `jkbase login [--token <t>]` | Save your API token |
+| `jkbase token replace` | Make a new token and revoke this one |
+| `jkbase token new` | Make another token; this one keeps working |
+| `jkbase account` | Your account id and how many projects you have of how many |
+| `jkbase quota` | A project's limits; `--set-…` changes them ([quotas](quotas.md)) |
+
+## Projects
+
+| Command | What it does |
+|---|---|
 | `jkbase project create <name>` | Create a project |
 | `jkbase project list` | List your projects |
-| `jkbase project info <name>` | Show a project's details |
-| `jkbase project delete <name> [--delete-mailboxes]` | Delete a project (and purge its data + secrets). One that has mailboxes asks for its name first, or takes the flag |
-| `jkbase deploy [--json]` | Build + deploy the current project |
-| `jkbase restart [--force] [--json]` | Restart the server, re-injecting secrets, **without** a rebuild |
-| `jkbase rollback [--version N] [--force]` | Roll back to a previous deployment |
-| `jkbase deployments` | Show deployment history |
-| `jkbase logs [-f] [--service X] [-n N] [--json]` | Tail server logs (`-f` to follow) |
-| `jkbase usage` | Month-to-date metered usage (CPU, bandwidth, storage downloads, storage, build-minutes), and your account's projects against its limit |
-| `jkbase account` | The account you are signed in to: email, id, and projects against its limit |
-| `jkbase slow-tier` | Slow storage tier: stored (and not yet moved), budget, reads, estimated cost |
-| `jkbase backup [--files [--after V] [--limit N]] [--json]` | Backups off the server: last copies and whether they have every file as it is now, files not sent yet and why, and share of the account's limit used |
-| `jkbase quota [--set-storage-gib N] [--set-bandwidth-gib N] [--set-build-minutes N]` | Show / restrict per-project quotas |
-| `jkbase secret set\|list\|rm` | Manage secrets |
-| `jkbase access-key issue\|list\|rm` | Manage S3 object-store access keys |
-| `jkbase db key create\|list\|rm` | Manage managed-database reach-plane access keys |
-| `jkbase db proxy` | Local sidecar tunneling RhypeDB's client to the managed DB over TLS |
-| `jkbase db backup\|backups\|restore <id>` | Take / list / restore managed-database backups |
-| `jkbase auth key create\|list\|rm` | Manage jkbase-Auth issuer keys (`jkbk_…`) |
-| `jkbase auth rotate\|signing-keys\|jwks\|mint` | Rotate the signing key; inspect keys/JWKS; mint a token (dev) |
-| `jkbase domain add\|verify\|list\|rm` | Manage custom and [wildcard](domains.md#wildcard-domains) domains (`add --site <name>` to bind to one site) |
-| `jkbase l4 ls` | List a project's allocated raw-UDP ports (discover the public port) |
-| `jkbase repo connect\|github\|token\|disconnect` | Push-to-deploy: mint token/remote, scaffold CI, rotate, revoke |
+| `jkbase project info [name]` | Show one project |
+| `jkbase project delete <name>` | Delete it. `--force` skips the question. `--delete-mailboxes` also deletes its mailboxes and all their mail, for good |
+| `jkbase usage` | This month's CPU, bandwidth, storage and build-minutes |
+| `jkbase secret set KEY=value` | Set a [secret](secrets.md) |
+| `jkbase secret list` / `secret rm <KEY>` | List or remove secrets |
+| `jkbase logs` | Recent log lines. `-f` follows, `--service <name>`, `-n <lines>` (200) |
 
-Every command that hits the control API takes `--api URL` (default `https://api.jkbase.app`), placed
-after the subcommand; the token can also come from `$JKBASE_TOKEN`. (`jkbase auth jwks`/`mint` use
-`--issuer` instead, default `https://auth.jkbase.app`.) Platform operators have two more:
-`jkbase l4 pin <name> <port>` and raising quotas above defaults via `--admin-token`
-(`$JKBASE_ADMIN_TOKEN`) — both no-ops on a server started without an admin token. Every project gets
-**1000 build-minutes** a month by default (wall clock per build VM, one VM per target); a project
-owner's `jkbase quota --set-build-minutes N` can lower its own cap or raise it to the default; where an
-operator granted more, the owner can't go past that grant, and lowering it below the default gives the
-grant up. With the admin
-token, `jkbase quota --set-build-mem-mib N` sizes a project's build VMs (1024–32768 MiB; `0` returns
-it to the server default). `--set-build-timeout SECS` gives its build VMs longer to run
-(1800–3600 s; default 1800, which is 30 minutes) and `--set-build-vcpus N` more CPUs (1–16;
-default 4); `0` clears either. `--set-files-requests-per-sec N` (default 500) and
-`--set-files-downloads N` (default 1024) are the operator's too: a project's limits at the public files
-address (`docs/files-address.md`). The timeout only lengthens the offline compile: the network window
-before the seal stays a fixed 600 s for every project. Tenants can't set any of these. A longer
-timeout holds its memory longer: the build next in line may wait for a running one to end, about
-30 minutes behind default builds and 60 behind a project granted more. Every build VM on the host
-reserves its memory (guest RAM plus VMM headroom) from one shared budget (`jkbase-server --build-mem-budget-mib`, default 18432 — four
-default VMs); vCPUs are not budgeted. Waiting builds are admitted fairly across tenants — the tenant
-holding the least goes first, so one account's backlog never stalls another's — and a build that
-can't get memory within 2 hours (twice the longest build-VM timeout) fails as "capacity busy", so a
-bigger VM queues instead of overcommitting the box. Once a deploy's build is admitted,
-`jkbase deploy` polls for the project's build timeout plus 5 minutes. (CLI 0.2.1 and older stop
-waiting after 12 minutes and say the build did not finish; it carries on, and goes live if it
-succeeds.)
+## Deploy
 
-**Accounts.** An account may have **20 projects** by default. Every project counts: running, asleep,
-never deployed, or still being deleted. An account at or over its limit can't create another; the
-projects it has keep deploying, restarting and waking. With the admin token,
-`jkbase account --id ACCOUNT --set-max-projects N` raises or lowers it (the owner finds the id with
-`jkbase account`). New accounts are limited too: 10 an hour and 20 a day from one address, 30 an hour
-and 100 a day on the whole platform. Signing in to an existing account is not affected.
+See [Deploying](deploying.md).
+
+| Command | What it does |
+|---|---|
+| `jkbase deploy` | Upload, build and go live. `--rebuild` rebuilds targets whose inputs didn't change; `--no-cache` also drops the dependency caches |
+| `jkbase deployments` | Deployment history |
+| `jkbase rollback` | Back to the previous version, or `--version <n>`. `--force` skips the question |
+| `jkbase restart` | Restart with the current secrets and environment, without a rebuild. `--force` |
+
+## Repo (push to deploy)
+
+| Command | What it does |
+|---|---|
+| `jkbase repo connect` | Connect a git push URL and add a `jkbase` remote (`--no-remote` only prints the token) |
+| `jkbase repo github` | Write a GitHub Actions workflow that pushes to jkbase (`--print` shows it) |
+| `jkbase repo token` | Replace the push token; the old one stops working |
+| `jkbase repo disconnect` | Remove the connection |
+
+## Domains
+
+See [Routing & custom domains](domains.md).
+
+| Command | What it does |
+|---|---|
+| `jkbase domain add <domain>` | Add a domain or subdomain (`--site <name>` binds it to one site) |
+| `jkbase domain verify <domain>` | Check the DNS records and switch it on |
+| `jkbase domain list` / `domain rm <domain>` | List or remove |
+
+## Storage
+
+See [Object storage](object-storage.md).
+
+| Command | What it does |
+|---|---|
+| `jkbase access-key issue` | Make an S3 access key (`--label`); the secret is shown once |
+| `jkbase access-key list` / `access-key rm <id>` | List or revoke keys |
+| `jkbase slow-tier` | The slow storage tier: what is kept there, its price and budget |
+
+## CDN
+
+| Command | What it does |
+|---|---|
+| `jkbase cdn` | Whether the project's public files are on the CDN, and its budget |
+
+The operator sets the budget: see [Operator commands](#operator-commands) and [public files](public-files.md).
+
+## Backups
+
+See [Backups](backups.md) and [Disks](disks.md).
+
+| Command | What it does |
+|---|---|
+| `jkbase backup` | The copies kept off the server. `--files` lists files not sent yet (`--limit` 100, at most 500; `--after`) |
+| `jkbase backup disk on` / `off` | Nightly copies of the app's data disk, billed (`--yes` doesn't ask). Not shown in `--help` |
+| `jkbase db backup` / `db backups` / `db restore <id>` | A managed database's own backups (below) |
+
+## Databases
+
+See [Managed databases](databases.md).
+
+| Command | What it does |
+|---|---|
+| `jkbase db key create` / `list` / `rm <id>` | Database access keys (`--label`) |
+| `jkbase db proxy` | A local port that reaches the database. `--listen` (127.0.0.1:4200); key from `JKBASE_DB_ACCESS_KEY_ID` and `JKBASE_DB_SECRET`; `--db-host`, `--port` (443), `--ca-file` |
+| `jkbase db backup` | Back up now |
+| `jkbase db backups` | List backups |
+| `jkbase db restore <id>` | Restore one, replacing the data (`--force` doesn't ask) |
+| `jkbase db drop` | Delete a dedicated database's disk (`--force`) |
+| `jkbase db rewrite-covers` | Maintenance for search indexes, see [databases](databases.md) |
+
+## Auth (your app's end users)
+
+For verified sign-in against a [database's](databases.md) rules.
+
+| Command | What it does |
+|---|---|
+| `jkbase auth key create` / `list` / `rm <id>` | Issuer keys for your backend |
+| `jkbase auth mint --sub <user> --key <secret>` | Mint a token (`--claim k=v`, `--ttl`, `--issuer`). Prefer `JKBASE_ISSUER_KEY` to `--key` |
+| `jkbase auth rotate` | New signing key; the old one stays valid about 24 hours. `--hard` drops it at once |
+| `jkbase auth signing-keys` | List signing keys |
+| `jkbase auth jwks` | Print the public keys (`--issuer`, default `https://auth.jkbase.app`) |
+
+## Mail
+
+Mail needs the operator's approval. See [sending](sending-mail.md) and [receiving](receiving-mail.md).
+
+| Command | What it does |
+|---|---|
+| `jkbase mail approval request` / `status` | Ask to use mail (`--note`), or see where it stands |
+| `jkbase mail domain add` / `list` / `verify <d>` / `rotate <d>` / `remove <d>` | Your mail domains; `rotate` makes a new signing key |
+| `jkbase mail key create` / `list` / `revoke <id>` | Keys your app sends with (`--label`) |
+| `jkbase mail outbound request` / `status` | Ask to send (`--note`), or see where it stands |
+| `jkbase mail suppression list` / `remove <address>` | Addresses that are no longer sent to |
+| `jkbase mail log` | Recent sends (`--failed`, `--limit` 50) |
+
+## Mailboxes
+
+See [Mailboxes](mailboxes.md).
+
+| Command | What it does |
+|---|---|
+| `jkbase mail mailboxes enable` / `disable` / `status` | Switch a project's mailboxes on or off |
+| `jkbase mail mailboxes delete` | Delete the mail disk and every mailbox, for good (`--confirm <project>`) |
+| `jkbase mail mailboxes restored` | After the operator restored your mail |
+| `jkbase mail mailboxes server-name set` / `list` / `check` / `rm <name>` | A server name of your own for mail programs (`rm --release` gives it up for good). Needs a CLI newer than 0.3.0 |
+| `jkbase mail mailbox add <address>` | New mailbox (`--quota 512M`, `5G`) |
+| `jkbase mail mailbox list` / `set <address>` | List; change `--quota`, `--add-alias`, `--remove-alias` |
+| `jkbase mail mailbox suspend` / `resume <address>` | Stop and start a mailbox |
+| `jkbase mail mailbox rm <address>` | Delete; its mail is destroyed after 30 days, until then `undelete` |
+| `jkbase mail mailbox password add <address> --name <what>` | Make an app password; `password list`, `password rm <address> <tag>` |
+| `jkbase mail mailbox invite <address>` | A one-time setup link (`--cancel`) |
+| `jkbase mail mailbox export <address>` | Export into a bucket (`--bucket`; without it, progress) |
+| `jkbase mail mailbox held list` / `deliver` / `rm` | Mail that is waiting (`--all <address>`; `rm -y`) |
+| `jkbase mail mailbox settings` / `log` | Settings for mail programs; recent activity (`--limit` 50) |
+
+## L4 (raw UDP)
+
+See [UDP services](udp-services.md).
+
+| Command | What it does |
+|---|---|
+| `jkbase l4 ls` | The project's public UDP ports |
+
+## Upgrade
+
+| Command | What it does |
+|---|---|
+| `jkbase upgrade` | Install the latest CLI release. `--check` only looks; `--version 0.2.0`; `--force` reinstalls |
+
+## Operator commands
+
+For whoever runs the platform. They take `--admin-token` or `$JKBASE_ADMIN_TOKEN`; on a server without an
+admin token they do nothing.
+
+| Command | What it does |
+|---|---|
+| `jkbase account --id <id> --set-max-projects <n>` | How many projects an account may have |
+| `jkbase quota --set-…` with the token | Raise limits past the default ([quotas](quotas.md)) |
+| `jkbase l4 pin <name> <port>` | Give a service a chosen public port |
+| `jkbase backup-status` | How off-server backups stand across the platform (`--json`) |
+| `jkbase cdn budget --set 500GB` | A project's CDN budget (`2TB`; `0` stops the CDN) |
+| `jkbase cdn on` / `off` / `resume` / `zones` | Put a project on the CDN or take it off; resume; manage the zone pool ([CDN operations](../cdn-operations.md)) |
+| `jkbase mail approval queue` / `approve <p>` / `revoke <p>` | Who may use mail |
+| `jkbase mail outbound queue` / `approve <p>` | Who may send |
+| `jkbase mail outbound pause` / `unpause <p>` / `global-pause on\|off` | Stop sending (`--stream`, `--note`) |
+| `jkbase mail suppression lift <p> <address>` | Lift a suppression |
+| `jkbase mail admin …` | Mail VMs, mailbox limits (`limits <p> --mailboxes <n>`), upgrades, restores, the platform's mail domain |
+
+`--as-operator` (with the admin token) sets up mail for a project that isn't yours, on `mail domain`
+`add`, `list`, `verify`; `mail outbound` `request`, `status`; `mail mailboxes` `enable`, `status`; and `mail
+mailbox` `list`, `add`, `set`. It needs a CLI newer than 0.3.0. See [Operating mail](../operating-mail.md).
