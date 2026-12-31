@@ -74,12 +74,13 @@ fn note(n: &str) -> Json<OutboundRequestBody> {
 async fn request_approve_and_status() {
     let st = state("flow");
     let (s, _) =
-        json(get_mail_outbound(State(st.clone()), tenant("t1"), Path("a".into())).await).await;
+        json(get_mail_outbound(State(st.clone()), tenant("t1"), HeaderMap::new(), Path("a".into())).await).await;
     assert_eq!(s, StatusCode::NOT_FOUND, "nothing requested yet");
     let (s, v) = json(
         request_mail_outbound(
             State(st.clone()),
             tenant("t1"),
+            HeaderMap::new(),
             Path("a".into()),
             note("receipts"),
         )
@@ -122,7 +123,7 @@ async fn request_approve_and_status() {
 
     // A later request keeps the approval.
     let (_, v) = json(
-        request_mail_outbound(State(st.clone()), tenant("t1"), Path("a".into()), note("x")).await,
+        request_mail_outbound(State(st.clone()), tenant("t1"), HeaderMap::new(), Path("a".into()), note("x")).await,
     )
     .await;
     assert_eq!(v["state"], "approved");
@@ -131,13 +132,13 @@ async fn request_approve_and_status() {
 #[tokio::test]
 async fn owner_routes_are_owner_scoped() {
     let st = state("scope");
-    json(request_mail_outbound(State(st.clone()), tenant("t1"), Path("a".into()), note("")).await)
+    json(request_mail_outbound(State(st.clone()), tenant("t1"), HeaderMap::new(), Path("a".into()), note("")).await)
         .await;
     let (s, _) =
-        json(get_mail_outbound(State(st.clone()), tenant("t2"), Path("a".into())).await).await;
+        json(get_mail_outbound(State(st.clone()), tenant("t2"), HeaderMap::new(), Path("a".into())).await).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
     let (s, _) = json(
-        request_mail_outbound(State(st.clone()), tenant("t2"), Path("a".into()), note("")).await,
+        request_mail_outbound(State(st.clone()), tenant("t2"), HeaderMap::new(), Path("a".into()), note("")).await,
     )
     .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
@@ -184,7 +185,7 @@ fn every_stream_can_be_paused_by_name() {
 #[tokio::test]
 async fn pauses_show_in_the_status() {
     let st = state("pause");
-    json(request_mail_outbound(State(st.clone()), tenant("t1"), Path("a".into()), note("")).await)
+    json(request_mail_outbound(State(st.clone()), tenant("t1"), HeaderMap::new(), Path("a".into()), note("")).await)
         .await;
     json(admin_approve_mail_outbound(State(st.clone()), Path("a".into()), admin()).await).await;
     let body = || {
@@ -233,7 +234,7 @@ async fn pauses_show_in_the_status() {
     );
     json(admin_global_mail_pause(State(st.clone()), admin(), g(true)).await).await;
     let (_, v) =
-        json(get_mail_outbound(State(st.clone()), tenant("t1"), Path("a".into())).await).await;
+        json(get_mail_outbound(State(st.clone()), tenant("t1"), HeaderMap::new(), Path("a".into())).await).await;
     assert_eq!(v["platform_paused"], true);
 }
 
@@ -242,7 +243,7 @@ async fn pauses_show_in_the_status() {
 #[tokio::test]
 async fn owners_lift_bounces_and_admins_lift_complaints() {
     let st = state("lift");
-    json(request_mail_outbound(State(st.clone()), tenant("t1"), Path("a".into()), note("")).await)
+    json(request_mail_outbound(State(st.clone()), tenant("t1"), HeaderMap::new(), Path("a".into()), note("")).await)
         .await;
     let path = |who: &str| Path(("a".to_string(), who.to_string()));
     st.store
@@ -280,7 +281,7 @@ async fn the_lift_route_is_wired_and_takes_an_escaped_address() {
     use tower::ServiceExt;
 
     let st = state("lift-route");
-    json(request_mail_outbound(State(st.clone()), tenant("t1"), Path("a".into()), note("")).await)
+    json(request_mail_outbound(State(st.clone()), tenant("t1"), HeaderMap::new(), Path("a".into()), note("")).await)
         .await;
     let Extension(t1) = tenant("t1");
     st.store.create_tenant(&t1).unwrap();

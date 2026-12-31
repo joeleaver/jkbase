@@ -8,7 +8,7 @@ use crate::mail::dkim::Selector;
 use crate::store::{DomainKind, DomainRecord, DomainStatus, Project, ProjectState, Store};
 use axum::body::to_bytes;
 use axum::extract::{Extension, Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use std::collections::HashMap;
@@ -86,7 +86,7 @@ fn path2(a: &str, b: &str) -> Path<(String, String)> {
 }
 
 async fn add(st: &Arc<AppState>, t: &str, p: &str, d: &str) -> (StatusCode, serde_json::Value) {
-    json(add_mail_domain(State(st.clone()), tenant(t), Path(p.into()), Json(AddMailDomainRequest { domain: d.into() })).await).await
+    json(add_mail_domain(State(st.clone()), tenant(t), HeaderMap::new(), Path(p.into()), Json(AddMailDomainRequest { domain: d.into() })).await).await
 }
 
 #[tokio::test]
@@ -102,11 +102,11 @@ async fn other_tenants_see_nothing_and_touch_nothing() {
     // t2 naming t1's project, or adding t1's domain to its own project.
     assert_eq!(add(&st, "t2", "a", "a.example.com").await.0, StatusCode::NOT_FOUND);
     assert_eq!(add(&st, "t2", "b", "a.example.com").await.0, StatusCode::BAD_REQUEST);
-    let r = list_mail_domains(State(st.clone()), tenant("t2"), Path("a".into())).await;
+    let r = list_mail_domains(State(st.clone()), tenant("t2"), HeaderMap::new(), Path("a".into())).await;
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
     for r in [
         remove_mail_domain(State(st.clone()), tenant("t2"), path2("a", "a.example.com")).await,
-        verify_mail_domain(State(st.clone()), tenant("t2"), path2("a", "a.example.com")).await,
+        verify_mail_domain(State(st.clone()), tenant("t2"), HeaderMap::new(), path2("a", "a.example.com")).await,
         rotate_mail_dkim(State(st.clone()), tenant("t2"), path2("a", "a.example.com")).await,
         // Right tenant, wrong project.
         remove_mail_domain(State(st.clone()), tenant("t2"), path2("b", "a.example.com")).await,
@@ -153,19 +153,19 @@ async fn verify_needs_every_cname_then_mints_jk1_once() {
     for (n, v) in &required[..2] {
         cnames.lock().unwrap().insert(n.clone(), v.clone());
     }
-    let (s, v) = json(verify_mail_domain(State(st.clone()), tenant("t1"), path2("a", "a.example.com")).await).await;
+    let (s, v) = json(verify_mail_domain(State(st.clone()), tenant("t1"), HeaderMap::new(), path2("a", "a.example.com")).await).await;
     assert_eq!((s, v["status"].as_str()), (StatusCode::OK, Some("pending")));
     let md = st.store.get_mail_domain("a.example.com").unwrap().unwrap();
     assert!(st.store.get_dkim_state(&md.dom_id).unwrap().is_none());
 
     let (n, val) = &required[2];
     cnames.lock().unwrap().insert(n.clone(), val.clone());
-    let (_, v) = json(verify_mail_domain(State(st.clone()), tenant("t1"), path2("a", "a.example.com")).await).await;
+    let (_, v) = json(verify_mail_domain(State(st.clone()), tenant("t1"), HeaderMap::new(), path2("a", "a.example.com")).await).await;
     assert_eq!(v["status"], "verified");
     let dkim = st.store.get_dkim_state(&md.dom_id).unwrap().unwrap();
     assert_eq!(dkim.active.selector, Selector::Jk1);
     // Re-verify reports, never re-keys.
-    json(verify_mail_domain(State(st.clone()), tenant("t1"), path2("a", "a.example.com")).await).await;
+    json(verify_mail_domain(State(st.clone()), tenant("t1"), HeaderMap::new(), path2("a", "a.example.com")).await).await;
     let again = st.store.get_dkim_state(&md.dom_id).unwrap().unwrap();
     assert_eq!(again.active.public_spki_b64, dkim.active.public_spki_b64);
 

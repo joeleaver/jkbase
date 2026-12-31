@@ -122,6 +122,7 @@ async fn an_unapproved_project_cannot_add_a_mail_domain() {
             add_mail_domain(
                 State(st.clone()),
                 tenant("t1"),
+                HeaderMap::new(),
                 Path("a".into()),
                 Json(AddMailDomainRequest {
                     domain: "a.example.com".into(),

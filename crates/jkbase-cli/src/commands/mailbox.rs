@@ -45,14 +45,15 @@ impl At {
     }
 }
 
-/// The operator's token, sent along only when asked: it lets a mailbox have the names on the
-/// platform's own domain that only an operator gives (postmaster, admin, …), and makes the first
-/// mailbox of the whole platform, before which it also switches a project's mailboxes on.
+/// The operator's token, sent along only when asked. With it the commands that have the flag work on
+/// any project, for its owner; a mailbox can have the names on the platform's own domain that only an
+/// operator gives (postmaster, admin, …); and the first mailbox of the whole platform can be made,
+/// and a project's mailboxes switched on before that one.
 #[derive(Args)]
 pub struct AsOperator {
-    /// Act as the platform's operator too: to give an official name on its own domain, to make the
-    /// platform's first mailbox (after it no older jkbase starts there), or to switch on a project's
-    /// mailboxes before that one
+    /// Act as the platform's operator too: to set mail up for a project that isn't yours (--project),
+    /// to give an official name on the platform's own domain, to make the platform's first mailbox
+    /// (after it no older jkbase starts there), or to switch on a project's mailboxes before that one
     #[arg(long, requires = "admin_token")]
     as_operator: bool,
     #[arg(long, env = "JKBASE_ADMIN_TOKEN", hide_env_values = true)]
@@ -60,7 +61,15 @@ pub struct AsOperator {
 }
 
 impl AsOperator {
-    fn on(self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    /// What the next command needs too, to work on project `id` in the same way.
+    pub(super) fn again(&self, id: &str) -> String {
+        match self.as_operator {
+            true => format!(" --project {id} --as-operator"),
+            false => String::new(),
+        }
+    }
+
+    pub(super) fn on(self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         match self.admin_token {
             Some(t) if self.as_operator => req.header("X-Admin-Token", t),
             _ => req,
@@ -96,6 +105,8 @@ pub enum MailboxesCommand {
     /// Whether this project has mailboxes, and how many it can have
     Status {
         #[command(flatten)]
+        operator: AsOperator,
+        #[command(flatten)]
         at: At,
     },
     /// What the last restore of this project's mail from a copy changed: the waiting letters that were
@@ -115,6 +126,8 @@ pub enum MailboxesCommand {
 pub enum MailboxCommand {
     /// List mailboxes with their aliases, use and state
     List {
+        #[command(flatten)]
+        operator: AsOperator,
         #[command(flatten)]
         at: At,
     },
@@ -358,7 +371,7 @@ pub(super) async fn run_mailboxes(cmd: MailboxesCommand) -> anyhow::Result<()> {
     let client = auth_client()?;
     let req = match cmd {
         MailboxesCommand::Enable { operator, at } => operator.on(client.post(at.url("plane")?)),
-        MailboxesCommand::Status { at } => client.get(at.url("plane")?),
+        MailboxesCommand::Status { operator, at } => operator.on(client.get(at.url("plane")?)),
         MailboxesCommand::Disable { at } => return run_disable(&client, at).await,
         MailboxesCommand::Delete { confirm, at } => {
             return run_delete(&client, at, confirm, &mut std::io::stdin().lock()).await;
@@ -376,8 +389,9 @@ pub(super) async fn run_mailbox(cmd: MailboxCommand) -> anyhow::Result<()> {
         at.url(&format!("mailboxes/{}{more}", address_segment(address)?))
     };
     let req = match cmd {
-        MailboxCommand::List { at } => {
-            let l: Vec<Value> = api_json(client.get(at.url("mailboxes")?).send().await?).await?;
+        MailboxCommand::List { operator, at } => {
+            let req = operator.on(client.get(at.url("mailboxes")?));
+            let l: Vec<Value> = api_json(req.send().await?).await?;
             if l.is_empty() {
                 println!("No mailboxes.");
             }

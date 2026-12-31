@@ -1,10 +1,12 @@
 //! Managed mail (M1) tenant API: mail domains (`/projects/{id}/mail/domains…`) and DKIM rotation.
 //! Sending keys are in `mail_keys`. Design: docs/managed-mail-design.md §4(c), §4(k).
 //!
-//! Every handler is owner-scoped, and another project's mail domain answers exactly like a missing
-//! one (404), so domains and ids can't be probed across tenants.
+//! Every handler is owner-scoped (add, list and verify are an operator's too: [`mail_setup_for`]),
+//! and another project's mail domain answers exactly like a missing one (404), so domains and ids
+//! can't be probed across tenants.
 
 use super::mail_client_setup::{check_srv, srv_records};
+use super::mail_operator::mail_setup_for;
 use super::*;
 use crate::mail::dkim::{Selector, generate_dkim_key};
 use crate::store::{
@@ -218,12 +220,13 @@ async fn keygen(state: &AppState, selector: Selector) -> anyhow::Result<crate::m
 pub(super) async fn add_mail_domain(
     State(state): State<Arc<AppState>>,
     Extension(tenant): Extension<Tenant>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<AddMailDomainRequest>,
 ) -> Response {
-    if !owns_project(&state, &tenant, &id) {
+    let Some(owner) = mail_setup_for(&state, &tenant, &headers, &id, "add a mail domain") else {
         return project_not_found(&id);
-    }
+    };
     let domain = jkbase_common::routing::normalize_host(&req.domain);
     let pd = jkbase_common::routing::normalize_host(&state.platform_domain);
     // Belt and braces: a platform name is never a Custom domain, but a mail domain under the
@@ -237,7 +240,7 @@ pub(super) async fn add_mail_domain(
     if domain.is_empty() || under(&pd) || above || under(ms) {
         return bad_request(format!("'{domain}' can't be a mail domain"));
     }
-    match state.store.add_mail_domain(&domain, &id, &tenant.id, auth::timestamp()) {
+    match state.store.add_mail_domain(&domain, &id, &owner.tenant_id, auth::timestamp()) {
         Ok(MailDomainAdd::Added(md)) => {
             info!(project = %id, domain = %md.domain, dom_id = %md.dom_id, "mail domain added");
             match mail_domain_response(&state, md) {
@@ -263,9 +266,10 @@ pub(super) async fn add_mail_domain(
 pub(super) async fn list_mail_domains(
     State(state): State<Arc<AppState>>,
     Extension(tenant): Extension<Tenant>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if !owns_project(&state, &tenant, &id) {
+    if mail_setup_for(&state, &tenant, &headers, &id, "list mail domains").is_none() {
         return project_not_found(&id);
     }
     let mds = match state.store.list_mail_domains(&id) {
@@ -288,13 +292,17 @@ pub(super) async fn list_mail_domains(
 pub(super) async fn verify_mail_domain(
     State(state): State<Arc<AppState>>,
     Extension(tenant): Extension<Tenant>,
+    headers: HeaderMap,
     Path((id, domain)): Path<(String, String)>,
 ) -> Response {
-    // Each verify is outbound DNS the tenant times, plus (once) an RSA keygen: rate-limited.
-    if !state.verify_limiter.try_take(&tenant.id) {
+    let owner = mail_setup_for(&state, &tenant, &headers, &id, "verify a mail domain");
+    // Each verify is outbound DNS the tenant times, plus (once) an RSA keygen: rate-limited, also
+    // for a project that isn't the caller's.
+    let limited = owner.as_ref().map_or(&tenant.id, |o| &o.tenant_id);
+    if !state.verify_limiter.try_take(limited) {
         return too_many("too many verifications; try again in a few seconds".into());
     }
-    if !owns_project(&state, &tenant, &id) {
+    if owner.is_none() {
         return project_not_found(&id);
     }
     // No DNS lookups or keygen for a project that may not have mail. (Publication is gated by

@@ -177,8 +177,8 @@ async fn until_the_first_only_an_operator_switches_mailboxes_on() {
     // What is on already stays a repeat, whoever asks.
     let (code, _) = h.enable("t1", HeaderMap::new(), "a").await;
     assert_eq!(code, StatusCode::OK);
-    // The operator's token opens no other owner's project, and needs the approval too.
-    let (code, _) = h.enable("t4", admin(), "c").await;
+    // Another owner's project isn't there without the operator's token, which needs the approval too.
+    let (code, _) = h.enable("t4", HeaderMap::new(), "c").await;
     assert_eq!(code, StatusCode::NOT_FOUND);
     s.revoke_mail("c", "", 1).unwrap();
     let (code, v) = h.enable("t3", admin(), "c").await;
@@ -266,19 +266,16 @@ async fn a_mailbox_that_is_refused_leaves_no_need() {
     let (s, _) = h.add("t1", admin(), "jo@else.example").await;
     assert_ne!(s, StatusCode::OK);
     h.untouched("not its domain");
-    // Not its project: as unknown to an operator's token as to anybody, and the edge not asked.
-    let asked = e.asked.load(Ordering::SeqCst);
+    // Not its project, and no operator's token: unknown to it.
     let app = mailboxes::routes()
         .layer(tenant("t2"))
         .with_state(h.st.clone());
-    let mut req = axum::http::Request::post("/projects/a/mail/mailboxes")
+    let req = axum::http::Request::post("/projects/a/mail/mailboxes")
         .header("content-type", "application/json")
         .body(axum::body::Body::from(r#"{"address":"jo@a.example"}"#))
         .unwrap();
-    req.headers_mut().extend(admin());
     let s = app.oneshot(req).await.unwrap().status();
     assert_eq!(s, StatusCode::NOT_FOUND);
-    assert_eq!(e.asked.load(Ordering::SeqCst), asked);
 
     // A list that can't be written, or that this server has no place for.
     let file = h.st.needs_file.clone().unwrap();
