@@ -206,6 +206,7 @@ fn take_snapshot_meta_returns_the_record_once() {
         vcpu_count: 1,
         mem_size_mib: 1024,
         base_rootfs_hash: None,
+        rootfs_hash_v2: None,
         deployment_version: Some(2),
     };
     store.save_snapshot_meta(&snap).unwrap();
@@ -213,6 +214,47 @@ fn take_snapshot_meta_returns_the_record_once() {
     assert_eq!(taken.snapshot_path, "/s");
     assert!(store.take_snapshot_meta("p").unwrap().is_none());
     assert!(store.get_snapshot_meta("p").unwrap().is_none());
+}
+
+/// The two servers of an update and of its undoing read each other's records: an older one, whose record
+/// ended with these fields, finds a newer one unstamped, and boots cold.
+#[test]
+fn a_snapshot_record_is_read_across_versions() {
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Earlier {
+        project_id: String,
+        snapshot_path: String,
+        mem_file_path: String,
+        created_at: u64,
+        vcpu_count: u32,
+        mem_size_mib: u32,
+        #[serde(default)]
+        base_rootfs_hash: Option<String>,
+        #[serde(default)]
+        deployment_version: Option<u64>,
+    }
+    let newer = SnapshotMeta {
+        project_id: "p".into(),
+        snapshot_path: "/s".into(),
+        mem_file_path: "/m".into(),
+        created_at: 1,
+        vcpu_count: 1,
+        mem_size_mib: 1024,
+        base_rootfs_hash: None,
+        rootfs_hash_v2: Some("a".repeat(64)),
+        deployment_version: Some(2),
+    };
+    let read: Earlier = serde_json::from_slice(&serde_json::to_vec(&newer).unwrap()).unwrap();
+    assert_eq!((read.base_rootfs_hash, read.deployment_version), (None, Some(2)));
+
+    let earlier = Earlier { base_rootfs_hash: Some("b".repeat(64)), ..read_back(&newer) };
+    let read: SnapshotMeta = serde_json::from_slice(&serde_json::to_vec(&earlier).unwrap()).unwrap();
+    assert_eq!(read.rootfs_hash_v2, None);
+    assert_eq!(read.rootfs_hashes().collect::<Vec<_>>(), ["b".repeat(64)]);
+
+    fn read_back(meta: &SnapshotMeta) -> Earlier {
+        serde_json::from_slice(&serde_json::to_vec(meta).unwrap()).unwrap()
+    }
 }
 
 /// An unparseable record is removed and reported absent (a cold boot), never left in place to

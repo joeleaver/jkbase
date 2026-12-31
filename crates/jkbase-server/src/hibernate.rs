@@ -363,6 +363,7 @@ async fn fall_asleep(
         vcpu_count: size.vcpu_count,
         mem_size_mib: size.mem_size_mib,
         base_rootfs_hash,
+        rootfs_hash_v2: None,
         deployment_version,
     };
     // Past this point the FC is dead and its disk released, so a store error must not strand the

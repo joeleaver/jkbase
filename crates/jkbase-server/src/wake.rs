@@ -251,6 +251,7 @@ mod tests {
             vcpu_count: 1,
             mem_size_mib: 1024,
             base_rootfs_hash: hash,
+            rootfs_hash_v2: None,
             deployment_version: ver,
         };
 

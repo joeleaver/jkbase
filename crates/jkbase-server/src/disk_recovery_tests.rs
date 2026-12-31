@@ -157,7 +157,7 @@ async fn a_jailed_vm_is_found_by_its_record_and_asked_only_as_itself() {
         )
     };
     let me = std::process::id();
-    let jails = vm_paths::mail_jails(&dir);
+    let jails = vm_paths::jails(&dir, VmRole::Mail);
     let run = |release: &str| {
         let sock = jails.join(release).join("shop/root").join(API_SOCKET);
         std::fs::create_dir_all(sock.parent().unwrap()).unwrap();

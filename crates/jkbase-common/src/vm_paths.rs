@@ -82,9 +82,15 @@ fn with_suffix(of: &Path, suffix: &str) -> PathBuf {
     path.into()
 }
 
-/// The chroots of the mail VMs, and of nothing else.
-pub fn mail_jails(data_dir: &Path) -> PathBuf {
-    root(data_dir, VmRole::Mail).join("jail")
+/// The chroots of the jails of VMs of `role`, and of nothing else: a chroot is named by its project
+/// alone, and a project has a VM of each.
+pub fn jails(data_dir: &Path, role: VmRole) -> PathBuf {
+    let jails = root(data_dir, role).join("jail");
+    match role {
+        VmRole::App => jails.join("app"),
+        VmRole::Db => jails.join("db"),
+        VmRole::Mail => jails,
+    }
 }
 
 #[cfg(test)]
@@ -104,6 +110,9 @@ mod tests {
             );
             assert_eq!(data_disks(d, split_vm_id(id).1), at("data-disks".into()));
         }
+        let jails: Vec<_> = VmRole::ALL.iter().map(|role| jails(d, *role)).collect();
+        let want = ["/d/jail/app", "/d/jail/db", "/d/mail/jail"].map(PathBuf::from);
+        assert_eq!(jails, want);
         // A project may be called `mail`.
         assert_eq!(run(d, "mail"), Path::new("/d/run"));
         assert_eq!(roots(d), [PathBuf::from("/d"), "/d/mail".into()]);

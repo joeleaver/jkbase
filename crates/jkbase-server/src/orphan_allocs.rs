@@ -327,6 +327,7 @@ mod tests {
                 vcpu_count: 1,
                 mem_size_mib: 1024,
                 base_rootfs_hash: None,
+                rootfs_hash_v2: None,
                 deployment_version: Some(1),
             })
             .unwrap();

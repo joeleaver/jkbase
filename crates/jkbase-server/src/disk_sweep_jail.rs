@@ -201,7 +201,7 @@ mod tests {
         let mut j = Said::new(Some("B"), "");
         j.jailed = false;
         assert_eq!(put_path_right(&mut j).unwrap(), None);
-        assert!(j.did.is_empty(), "an app's VM has no node");
+        assert!(j.did.is_empty(), "there is no node");
     }
 
     #[test]
@@ -237,7 +237,7 @@ mod tests {
         let mut j = Said::new(None, "");
         j.jailed = false;
         only_live(&mut j, live).unwrap();
-        assert!(j.did.is_empty(), "an app's VM has no node");
+        assert!(j.did.is_empty(), "there is no node");
     }
 
     /// Of a jail as it is on disk, whose VM isn't known here: no node is left in it under any release, or
@@ -246,7 +246,8 @@ mod tests {
     async fn a_node_in_a_jail_without_a_vm_goes_or_stops_the_sweep() {
         let h = crate::vm_test_host::Host::new();
         let plat = h.plat().await;
-        let jails = jkbase_common::vm_paths::mail_jails(&plat.data_dir);
+        let jails =
+            jkbase_common::vm_paths::jails(&plat.data_dir, crate::vm_identity::VmRole::Mail);
         let node = |release: &str| jails.join(release).join("shop/root/drives/data");
         let sweep = |id: &str| {
             put_path_right(&mut JailOf {

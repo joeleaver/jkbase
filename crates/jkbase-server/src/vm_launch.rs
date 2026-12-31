@@ -106,7 +106,7 @@ impl Launcher {
             jailer_bin: self.firecracker_bin.with_file_name(JAILER),
             id: project.to_string(),
             uid,
-            chroot_base: vm_paths::mail_jails(&self.data_dir),
+            chroot_base: vm_paths::jails(&self.data_dir, VmRole::Mail),
             cgroup_mount: self.cgroup_mount.clone(),
             parent_cgroup: MAIL_CGROUP.into(),
             api_socket: ApiSocket::Plain,
@@ -239,7 +239,7 @@ impl Launcher {
             return Ok(Vec::new());
         }
         let project = split_vm_id(id).0;
-        let chroots = vm_paths::mail_jails(&self.data_dir);
+        let chroots = vm_paths::jails(&self.data_dir, VmRole::Mail);
         let releases = subdirs(&chroots)?.into_iter();
         Ok(releases
             .map(|r| chroots.join(r).join(project).join("root"))
@@ -249,7 +249,7 @@ impl Launcher {
     /// The projects something is left of in a mail jail: a VM that outlived the last server, or
     /// what a crash left. By cgroup and by chroot, since either may be there without the other.
     pub(crate) fn mail_jails(&self) -> std::io::Result<Vec<String>> {
-        let chroots = vm_paths::mail_jails(&self.data_dir);
+        let chroots = vm_paths::jails(&self.data_dir, VmRole::Mail);
         let mut found = BTreeSet::new();
         // One directory per Firecracker release that ever ran.
         for release in subdirs(&chroots)? {

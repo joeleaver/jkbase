@@ -4,7 +4,7 @@ use crate::cli::Args;
 use crate::{handoff, rootfs_cas};
 use anyhow::Result;
 use jkbase_common::vm_paths;
-use jkbase_control::store::Store;
+use jkbase_control::store::{SnapshotMeta, Store};
 use jkbase_orch::rootfs;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -37,25 +37,14 @@ pub(crate) async fn place_and_gc(
     // blob). Over-deletion is self-healing anyway (missing blob ⇒ non-viable restore ⇒ cold boot).
     match store.list_snapshot_metas() {
         Ok(metas) => {
-            let mut keep: HashSet<String> = HashSet::new();
-            keep.insert(base_rootfs_hash.clone());
-            for m in &metas {
-                if let Some(h) = &m.base_rootfs_hash
-                    && rootfs_cas::is_sha256_hex(h)
-                {
-                    keep.insert(h.clone());
-                }
-            }
             // §6a: keep every LIVE survivor's mapped rootfs blob — an upgrade mints a new
             // current_hash, and a survivor that hibernated before this start carries no snapshot
             // yet, so without this union its (old) blob would be reaped and its next hibernate
             // would stamp a missing blob → forced cold-boot. Cheap scan of run/*/handoff.json.
             let runs = vm_paths::roots(data_dir).into_iter().map(|r| r.join("run"));
-            for rec in runs.flat_map(|d| handoff::scan(&d)) {
-                if rootfs_cas::is_sha256_hex(&rec.base_rootfs_hash) {
-                    keep.insert(rec.base_rootfs_hash.clone());
-                }
-            }
+            let running: Vec<_> = runs.flat_map(|d| handoff::scan(&d)).collect();
+            let running = running.iter().map(|rec| rec.base_rootfs_hash.as_str());
+            let keep = still_needed(&base_rootfs_hash, &metas, running);
             match rootfs_cas::gc(&cas_dir, &keep) {
                 Ok(removed) if !removed.is_empty() => {
                     info!(
@@ -72,4 +61,48 @@ pub(crate) async fn place_and_gc(
         }
     }
     Ok((base_rootfs_path, base_rootfs_hash))
+}
+
+/// The blobs no GC may take: the one that boots next, those `running` VMs have mapped, and those a
+/// snapshot was taken over, in either field of its record.
+fn still_needed<'a>(
+    current: &'a str,
+    metas: &'a [SnapshotMeta],
+    running: impl Iterator<Item = &'a str>,
+) -> HashSet<String> {
+    let stamped = metas.iter().flat_map(SnapshotMeta::rootfs_hashes);
+    let needed = stamped
+        .chain(running)
+        .filter(|h| rootfs_cas::is_sha256_hex(h));
+    needed.chain([current]).map(str::to_string).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_snapshots_rootfs_is_kept_whichever_field_names_it() {
+        let hash = |c: char| c.to_string().repeat(64);
+        let meta = |base: Option<String>, v2: Option<String>| SnapshotMeta {
+            project_id: "p".into(),
+            snapshot_path: "/s".into(),
+            mem_file_path: "/m".into(),
+            created_at: 0,
+            vcpu_count: 1,
+            mem_size_mib: 1024,
+            base_rootfs_hash: base,
+            rootfs_hash_v2: v2,
+            deployment_version: None,
+        };
+        let metas = [
+            meta(Some(hash('a')), None),
+            meta(None, Some(hash('b'))),
+            meta(None, None),
+            meta(Some("../x".into()), Some("y".into())),
+        ];
+        let (current, running) = (hash('c'), hash('d'));
+        let keep = still_needed(&current, &metas, [running.as_str(), ""].into_iter());
+        assert_eq!(keep, ['a', 'b', 'c', 'd'].map(hash).into());
+    }
 }
