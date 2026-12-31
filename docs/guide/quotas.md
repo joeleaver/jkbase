@@ -103,7 +103,7 @@ Message sizes and the other mail limits are in [sending](sending-mail.md), [rece
 | Access keys / database keys / auth keys / mail keys | 25 each |
 | Public UDP ports | 5 |
 | Mailboxes | 10 by default; the operator can allow up to 200 |
-| Managed database backups kept | 45 |
+| Managed database backups kept | the newest 14 good ones |
 | Off-server backups | twice your storage quota and object count, over all your projects ([backups](backups.md)) |
 
 ## CDN and disk backups

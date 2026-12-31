@@ -199,4 +199,5 @@ admin token they do nothing.
 
 `--as-operator` (with the admin token) sets up mail for a project that isn't yours, on `mail domain`
 `add`, `list`, `verify`; `mail outbound` `request`, `status`; `mail mailboxes` `enable`, `status`; and `mail
-mailbox` `list`, `add`, `set`. It needs a CLI newer than 0.3.0. See [Operating mail](../operating-mail.md).
+mailbox` `list`, `add`, `set`. Except on `mail mailboxes enable`, it needs a CLI newer
+than 0.3.0. See [Operating mail](../operating-mail.md).

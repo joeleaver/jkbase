@@ -152,6 +152,12 @@ cd ~/jkbase
 It bakes the build CA into the images, from `/var/jkbase/build-ca/ca.crt` (made by
 `tools/gen-build-ca.sh`, or pass `--ca`). Without it, every language image except `dockerfile` is skipped.
 
+## Memory for builds
+
+All build VMs reserve their memory from one budget, `jkbase-server --build-mem-budget-mib` (default 18432, enough
+for four default build VMs). Builds that don't fit wait their turn. Set it to the memory the host can spare beside
+its project VMs; the server refuses to start if it is too small for one default build VM.
+
 ## Optional features
 
 Each is off until you set it up. The operator doc says how, and how to switch it off again.

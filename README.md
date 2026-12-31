@@ -294,7 +294,8 @@ design documents are listed in [docs/README.md](docs/README.md).
 
 A single `jkbase-server` process is the control plane, the reverse proxy, and the orchestrator. It
 terminates TLS, maps the request's `Host` to a project, wakes that project's VM if it is asleep (~125ms)
-and forwards the request; static files it answers itself. Each project's VM has a layered, read-only root
+and forwards the request; once the operator switches it on (the hosted platform has), it answers static
+files itself. Each project's VM has a layered, read-only root
 filesystem and, if it needs one, a data disk of its own. Mail runs in a process of its own beside it, and
 mailboxes in a VM of their own per project.
 

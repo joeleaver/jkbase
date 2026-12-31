@@ -20,7 +20,8 @@ A self-hosted platform has mail off until you set it up:
 ## Setting up a customer's mail
 
 With the token, signed in as anybody, the steps marked `--as-operator` work on a project of another owner. What
-they make is the owner's and counts against the owner's limits. `--as-operator` needs a CLI newer than 0.3.0.
+they make is the owner's and counts against the owner's limits. Except on
+`mail mailboxes enable`, `--as-operator` needs a CLI newer than 0.3.0.
 
 **First, the owner adds and verifies the custom domain** (`jkbase domain add example.com`, then
 `jkbase domain verify example.com`; see [domains](guide/domains.md)). You can't do that for them. Then, in this
