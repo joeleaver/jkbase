@@ -34,7 +34,7 @@ pub use volumes::VolumesConfig;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -79,6 +79,10 @@ pub struct ProjectConfig {
     /// `[storage.signed]` and `[storage.private]` say who may read a file ([`AccessMap`]), through
     /// `_access.json`.
     pub storage: Option<StorageConfig>,
+    /// What this version doesn't know: `[function.hello]` for `[functions.hello]`. It changes
+    /// nothing but [`Self::is_only_files`]; a project that meant to declare more is no static site.
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -186,7 +190,10 @@ impl ProjectConfig {
     /// be published by name or not at all.
     fn default_site(&self) -> Option<ResolvedSite> {
         let hosting = self.hosting.as_ref();
-        let named = hosting.and_then(|h| h.public.clone());
+        // A blank name is none.
+        let named = hosting
+            .and_then(|h| h.public.clone())
+            .filter(|p| !p.trim().is_empty());
         let unnamed = named.is_none();
         if unnamed && !self.is_only_files() {
             return None;
@@ -214,6 +221,7 @@ impl ProjectConfig {
             l4,
             mail,
             storage,
+            unknown,
             // About the project or its static files.
             project: _,
             routes: _,
@@ -229,12 +237,7 @@ impl ProjectConfig {
             && volumes.is_none()
             && mail.is_none()
             && storage.is_none()
-    }
-
-    /// Whether nothing is served as files because no folder is named, where one may be expected:
-    /// `[hosting]` is there, or no server is. A deploy that stops serving files says so by this.
-    pub fn lacks_named_site(&self) -> bool {
-        (self.hosting.is_some() || self.servers.is_empty()) && self.resolved_sites().is_empty()
+            && unknown.is_empty()
     }
 
     /// True when the deploy serves more than one named site (so each site's
@@ -517,6 +520,7 @@ mod tests {
             ("[l4.voice]\nproto = \"udp\"\nguest_port = 9987", None),
             ("[mail.inbound]\nroute = \"/m\"\nrecipients = [\"*\"]", None),
             ("[storage.public]\nassets = [\"\"]", None),
+            ("[function.typo]\nsource = \"f\"", None),
         ];
         let folder = |toml: &str| {
             let cfg = ProjectConfig::parse(toml).unwrap_or_else(|e| panic!("{toml}: {e:#}"));
@@ -531,10 +535,9 @@ mod tests {
                 continue;
             }
             // `[hosting]` alone names no folder, whatever else it sets.
-            for hosting in ["", "spa = true", "function_egress = false"] {
+            for hosting in ["", "spa = true", "function_egress = false", "public = \" \""] {
                 let with = format!("{toml}\n[hosting]\n{hosting}\n");
                 assert_eq!(folder(&with), None, "{with}");
-                assert!(ProjectConfig::parse(&with).unwrap().lacks_named_site());
             }
             let headers = format!("{toml}\n[hosting.headers]\n\"X-A\" = \"b\"\n");
             let cfg = ProjectConfig::parse(&headers).unwrap();
@@ -543,11 +546,8 @@ mod tests {
             for public in [".", "./public"] {
                 let with = format!("{toml}\n[hosting]\npublic = \"{public}\"\n");
                 assert_eq!(folder(&with), Some((public.to_string(), false)), "{with}");
-                assert!(!ProjectConfig::parse(&with).unwrap().lacks_named_site());
             }
         }
-        let server = ProjectConfig::parse("[servers.s]\nport = 3000").unwrap();
-        assert!(!server.lacks_named_site(), "never had one");
     }
 
     #[test]

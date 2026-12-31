@@ -272,6 +272,14 @@ async fn a_project_folder_is_published_only_when_it_is_the_site() {
         "{served:?} {notes:?}"
     );
 
+    let typo = "[function.f]\nsource = \"web\"\n";
+    let (served, notes) = deploy_over(&["_routes.json"], &source(typo)).await;
+    assert!(served.is_empty(), "{served:?}");
+    assert!(
+        notes.len() == 1 && notes[0].contains("\"function\""),
+        "{notes:?}"
+    );
+
     let named = format!("{db}[hosting]\npublic = \"web\"\n");
     let mut files = source(&named).to_vec();
     files.retain(|(name, _)| *name != "web/.env");

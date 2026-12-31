@@ -84,10 +84,11 @@ fn without_reserved(value: &hyper::header::HeaderValue) -> Option<hyper::header:
 /// HTTP/1.1 instead (RFC 9110 §7.8), where the proxy stands for every header. A WebSocket has none.
 fn without_http(value: &hyper::header::HeaderValue) -> Option<hyper::header::HeaderValue> {
     kept_tokens(value, |t| {
-        let protocol = t.split('/').next().unwrap_or(t).trim();
-        !["h2c", "h2", "http", "tls"]
+        // By how they begin: each has versions and drafts (`h2c-14`, `HTTP/2.0`).
+        let t = t.to_ascii_lowercase();
+        !["h2", "h3", "http", "spdy", "tls", "ssl"]
             .iter()
-            .any(|p| protocol.eq_ignore_ascii_case(p))
+            .any(|p| t.starts_with(p))
     })
 }
 

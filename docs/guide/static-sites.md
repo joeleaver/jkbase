@@ -19,7 +19,8 @@ jkbase deploy        # live at https://my-app.jkbase.app/
 anyone, except `jkbase.toml`, a `Dockerfile`, and `.git`, `node_modules` and `target` folders.
 
 **Without `public`**, the project folder itself is served only if `jkbase.toml` declares nothing else that runs or
-serves: no servers, functions, database, volumes, `[l4.*]` ports, `[mail]` or `[storage]`. Files and folders whose
+serves: no servers, functions, database, volumes, `[l4.*]` ports, `[mail]` or `[storage]`, and no section jkbase
+doesn't know (a mistyped `[function.x]`). Files and folders whose
 names start with a dot (`.env`) are then left out, apart from `/.well-known`. A project that declares anything
 else and names no `public` has no static files: a path nothing else answers gets `404`.
 

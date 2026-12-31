@@ -173,7 +173,8 @@ async fn an_upgrade_to_http_is_not_offered_to_an_app() {
     let port = spawn_proxy().await;
     for (offer, left) in [
         ("h2c", None),
-        ("H2C", None),
+        ("H2C-14", None),
+        ("SPDY/3.1", None),
         ("HTTP/2.0", None),
         ("TLS/1.2, h2c", None),
         ("h2c, websocket", Some("upgrade: websocket")),

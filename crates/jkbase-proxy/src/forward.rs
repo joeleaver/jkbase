@@ -233,8 +233,8 @@ pub(crate) async fn forward_request(
     spawn_backend_conn(conn, out.client_upgrade.is_some());
 
     // Drops the platform's own headers from a client's request (it must not pick the served site,
-    // nor pass for the scheduler) and any inbound client-identity headers, then stamps the verified client IP + scheme. The proxy is the sole
-    // authority for all of them.
+    // nor pass for the scheduler) and any inbound client-identity headers, then stamps the
+    // verified client IP + scheme. The proxy is the sole authority for all of them.
     let mut builder = Request::builder().method(out.head.method.clone()).uri(&uri);
     for (key, value) in &build_forward_headers(&out.head.headers, app.client, false) {
         builder = builder.header(key, value);

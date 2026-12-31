@@ -259,7 +259,7 @@ pub(super) fn validate_manifest(config: &ProjectConfig) -> Result<()> {
             // (Cargo/JS source, configs, …) as served site content, the exact footgun
             // resolved_sites' synthesize path guards against. Only a built site may omit
             // `public` (its slot is filled from the build output).
-            let Some(public) = site.public.as_deref() else {
+            let Some(public) = site.public.as_deref().filter(|p| !p.trim().is_empty()) else {
                 bail!(
                     "site '{name}' must set `public` (the committed static directory) unless it sets `build`"
                 );

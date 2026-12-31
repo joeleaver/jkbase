@@ -125,10 +125,11 @@ pub(super) fn assemble_sites(
 }
 
 /// The note for a deploy that serves no files where the project may expect some: `live`, the
-/// deployment it replaces, serves some from its root, or `[hosting]` says how to serve them. Every
-/// other deploy of such a project gets none: there is nothing it lost.
+/// deployment it replaces, serves some from its root (so the next deploy says nothing), or
+/// jkbase.toml itself is at odds with that, until it is put right: `[hosting]` says how to serve
+/// files and not which, or a section has a name jkbase doesn't know.
 pub(super) fn no_site_note(config: &ProjectConfig, live: &Path) -> Option<String> {
-    if !config.lacks_named_site() {
+    if !config.resolved_sites().is_empty() {
         return None;
     }
     // Beside the root site's files a deployment holds only the host's `_` entries.
@@ -139,9 +140,17 @@ pub(super) fn no_site_note(config: &ProjectConfig, live: &Path) -> Option<String
     });
     let configured =
         (config.hosting.as_ref()).is_some_and(|h| h.spa.is_some() || !h.headers.is_empty());
-    (had_one || configured).then(|| {
-        "this deploy serves no static files: a project that declares more than static files names \
-         the folder to serve, as `public` under `[hosting]` in jkbase.toml"
-            .to_string()
-    })
+    let unknown = config.unknown.keys().next();
+    if !had_one && !configured && unknown.is_none() {
+        return None;
+    }
+    let mut note = "this deploy serves no static files: a project that declares more than static \
+                    files names the folder to serve, as `public` under `[hosting]` in jkbase.toml"
+        .to_string();
+    if let Some(name) = unknown {
+        // The tenant's own text, on the tenant's terminal: quoted and bounded.
+        let name: String = name.chars().take(40).collect();
+        note.push_str(&format!(" (jkbase doesn't know its {name:?})"));
+    }
+    Some(note)
 }
