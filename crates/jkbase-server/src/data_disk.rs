@@ -75,7 +75,7 @@ pub(crate) struct DiskLeaseGuard {
     project_id: String,
     token: FenceToken,
     device: PathBuf,
-    /// The fence grew an undersized disk (`[database].size` raised). A snapshot of this VM
+    /// The fence grew an undersized disk (`[volumes].size` or `[database].size` raised). A snapshot of this VM
     /// still believes the old device size, so the caller must cold-boot, not restore.
     pub(crate) grown: bool,
     /// Set for a mail VM: dropped, this proves the VM dead before it lets go.
@@ -276,7 +276,7 @@ pub(crate) async fn fence_attach(
     token: &FenceToken,
     disk_mib: u64,
 ) -> Result<(PathBuf, Ensured)> {
-    // `ensure` is grow-or-create and NEVER shrinks, so a re-sized `[database].size`
+    // `ensure` is grow-or-create and NEVER shrinks, so a raised `[volumes].size` or `[database].size`
     // grows the disk on the next boot and a smaller value is a safe no-op (no data loss).
     // Runs before `attach_rwo`'s live-writer check, but a grow under a still-live prior writer
     // is harmless: its loop binding keeps the old capacity, and attach binds a fresh one.

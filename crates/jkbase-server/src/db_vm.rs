@@ -134,7 +134,8 @@ pub(crate) async fn boot_db_vm(
     };
 
     // Fence the DB VM's OWN data disk (`{id}.db.img`), sized from the BASE project's
-    // `_database.json` (`[database].size`) within the project-wide storage budget. The `.db`
+    // `_database.json` (`[database].size`) within the project-wide storage budget, which leaves the
+    // app VM's disk what `[volumes].size` asks for. The `.db`
     // scope is validator-legal (F1).
     let disk_mib = data_disk_mib(&data_dir, &db_id, true, &disk_budget).await;
     let disk_guard = fence_data_disk(&dd, &ls, &hid, &db_id, disk_mib).await?;

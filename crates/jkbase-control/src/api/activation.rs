@@ -287,7 +287,7 @@ fn storage_cap(
             return Ok(CapVerdict::FitsWithoutLayerCaches);
         }
     }
-    Err(over_cap(data_dir, project_id, footprint, cap))
+    Err(over_cap(data_dir, project_id, deploy_path, footprint, cap))
 }
 
 /// Drop the project's layer caches so `deploy_path` fits its storage cap, and check again (the
@@ -308,7 +308,7 @@ async fn shed_layer_caches_to_fit(
     if let Some(footprint) =
         jkbase_common::storage::deploy_exceeds_cap(data_dir, project_id, deploy_path, cap)
     {
-        return Err(over_cap(data_dir, project_id, footprint, cap));
+        return Err(over_cap(data_dir, project_id, deploy_path, footprint, cap));
     }
     Ok(format!(
         "layer cache not kept: storage quota (the deploy fits the project's {} only without it; \
@@ -323,13 +323,49 @@ fn cap_inputs<'a>(state: &'a AppState, project_id: &str) -> anyhow::Result<(&'a 
     Ok((data_dir, cap))
 }
 
-fn over_cap(data_dir: &std::path::Path, project_id: &str, footprint: u64, cap: u64) -> anyhow::Error {
-    let disks = jkbase_common::storage::data_disks_reserved_bytes(data_dir, project_id);
+fn over_cap(
+    data_dir: &std::path::Path,
+    project_id: &str,
+    deploy_path: &std::path::Path,
+    footprint: u64,
+    cap: u64,
+) -> anyhow::Error {
+    use jkbase_common::storage::{DiskGrowth, data_disks_reserved_bytes};
+    if let Some(growth) = DiskGrowth::of_deploy(data_dir, project_id, deploy_path) {
+        return QuotaExceeded(disk_too_large(&growth, footprint, cap)).into();
+    }
+    let disks = data_disks_reserved_bytes(data_dir, project_id);
     QuotaExceeded(format!(
         "storage quota exceeded: deploy would use {footprint} bytes (of which data disks \
          reserve {disks} at their full size), cap is {cap}"
     ))
     .into()
+}
+
+/// Why a deploy that makes the volumes' disk larger is refused: what it asks for, what else is
+/// reserved, and the cap.
+fn disk_too_large(growth: &jkbase_common::storage::DiskGrowth, footprint: u64, cap: u64) -> String {
+    let mib = |bytes: u64| bytes.div_ceil(1 << 20);
+    let asked = growth.app.mib();
+    let volumes = growth.app.volumes_mib.unwrap_or(0);
+    let sizes = match growth.app.database_mib {
+        Some(db) => format!("[volumes] size {volumes} MiB + [database] size {db} MiB"),
+        None => format!("[volumes] size {volumes} MiB"),
+    };
+    let others = mib(footprint).saturating_sub(asked);
+    let database = match growth.database_bytes {
+        0 => String::new(),
+        b => format!(
+            " (of which {} MiB for the database's own disk to grow)",
+            mib(b)
+        ),
+    };
+    format!(
+        "storage quota exceeded: this deploy asks for a data disk of {asked} MiB ({sizes}), which \
+         counts at its full size; everything else in the project reserves {others} MiB{database}; \
+         the cap is {} MiB. Set a smaller `size`, free some storage, or have the quota raised.",
+        cap >> 20
+    )
 }
 
 fn gib(bytes: u64) -> String {

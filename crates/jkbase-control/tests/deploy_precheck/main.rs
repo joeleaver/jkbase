@@ -11,6 +11,7 @@
 //!      ([`routing_tables`]);
 //!   5. the committed slow set moves only at a deploy's commit point (`slow_set`);
 //!   6. nor does the access map widen anywhere else, whatever fails (`access_map`).
+//!   7. a data disk that the storage quota has no room for is refused (`volumes_size`).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -276,3 +277,4 @@ mod access_map;
 mod refusals;
 mod routing_tables;
 mod slow_set;
+mod volumes_size;

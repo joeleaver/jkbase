@@ -207,7 +207,7 @@ async fn restore_or_boot(
         }
     };
     let dd = plat.data_disk.clone();
-    let disk_budget = DiskBudget::of(&plat, base_pid);
+    let disk_budget = DiskBudget::of_wake(&plat, base_pid);
     let ls = plat.lease.clone();
     let hid = plat.host_id.clone();
     let store = plat.store.clone();
@@ -270,7 +270,7 @@ async fn restore_or_boot(
     // restore path patches the data drive to this fenced device; refuse→cold-boot
     // (reap + retry, else error) lives in fence_data_disk. None when no data disk.
     let disk_guard = if has_disk {
-        // Sized from the BASE project's `_database.json` ([database].size) — the DB VM has no
+        // Sized from the BASE project's `_database.json` and `_volumes.json` — the DB VM has no
         // `hosting/<id>.db/` — within the project-wide budget; fenced under the RENDERED id.
         let holds_db = match vm_role {
             VmRole::App => !dedicated,
