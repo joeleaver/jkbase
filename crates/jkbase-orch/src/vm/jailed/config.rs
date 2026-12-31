@@ -24,8 +24,8 @@ pub struct JailConfig {
     pub api_socket: ApiSocket,
     /// The guest's memory plus what the VMM itself needs, in whole pages.
     pub memory_max_bytes: u64,
-    /// How much of it may be swapped out on top, in whole pages. Never without a bound, or a VM could
-    /// fill the host's swap; 0 is none.
+    /// How much may be swapped out on top, in whole pages. Bounded, so that no VM can fill the host's
+    /// swap.
     pub swap_max_bytes: u64,
     /// `cpu.max`, as `"<quota> <period>"`.
     pub cpu_max: String,

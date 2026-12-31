@@ -1,7 +1,6 @@
 //! Runtime VMs under the Firecracker `jailer`: the same [`VmInstance`], started, snapshotted,
 //! restored and adopted inside a chroot, as a uid of its own, with hard limits on memory, CPU and
-//! processes. All VMs are launched the same way; a jail's limits depend on its role
-//! ([`JailConfig`]).
+//! processes. The VM's role decides the limits ([`JailConfig`]).
 //!
 //! **Once the guest runs, assume the VMM is the attacker's.**
 //! - **P0-JAIL-1** It can create nothing on the host's disk. The jailer gives it four directories;
