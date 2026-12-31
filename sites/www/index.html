@@ -560,7 +560,7 @@ footer {
       <div class="feature-card">
         <div class="feature-icon">01</div>
         <h3>Static Hosting</h3>
-        <p>Deploy any static site or SPA. Push files, get an HTTPS URL. Multiple sites, prefixes, headers, and custom domains per project. Compressed on the way out, zero configuration.</p>
+        <p>Deploy any static site or SPA. Push files, get an HTTPS URL. Multiple sites, prefixes, headers, and custom domains per project. Text and code compressed on the way out, zero configuration.</p>
       </div>
       <div class="feature-card">
         <div class="feature-icon">02</div>
@@ -590,12 +590,12 @@ footer {
       <div class="feature-card">
         <div class="feature-icon">07</div>
         <h3>Mail &amp; Mailboxes</h3>
-        <p>Send from your app over HTTP or SMTP, receive mail as a request, and give people mailboxes with calendars and contacts &mdash; on your own domain. An operator approves each project first.</p>
+        <p>Send from your app over HTTP or SMTP, receive mail as a request, and give people mailboxes with calendars and contacts &mdash; on your own domain. An operator approves each project first, and sending separately.</p>
       </div>
       <div class="feature-card">
         <div class="feature-icon">08</div>
         <h3>Off-Server Backups</h3>
-        <p>Databases, object storage, and mail are copied off the server, encrypted. Switch it on for your app's data disk too.</p>
+        <p>Databases, object storage, and mail are copied off the server, encrypted. Your app's data disk can join them, for a small monthly charge.</p>
       </div>
       <div class="feature-card">
         <div class="feature-icon">09</div>
@@ -649,7 +649,7 @@ footer {
   <section class="terminal-section">
     <p class="section-label">In practice</p>
     <h2 class="section-title">Deploy in one command.</h2>
-    <p class="section-desc">A real workflow. No tricks, no cuts.</p>
+    <p class="section-desc">The whole workflow.</p>
 
     <div class="terminal">
       <div class="terminal-bar">
@@ -660,14 +660,14 @@ footer {
       </div>
       <div class="terminal-body">
         <div><span class="prompt">~ $ </span><span class="cmd">jkbase project create my-app</span></div>
-        <div><span class="output">  created project 'my-app'</span></div>
+        <div><span class="output">  Created project 'my-app'</span></div>
         <div>&nbsp;</div>
         <div><span class="prompt">~/my-app $ </span><span class="cmd">jkbase deploy</span></div>
-        <div><span class="output">  tarring source &middot; building in a sealed microVM</span></div>
-        <div><span class="output">  bun install &middot; bun run build</span></div>
-        <div><span class="output">  provisioning TLS &middot; booting microVM</span></div>
+        <div><span class="output">  Packaging source...</span></div>
+        <div><span class="output">  Building 'my-app' on the platform...</span></div>
+        <div><span class="output">  Deployed my-app v1 successfully</span></div>
         <div>&nbsp;</div>
-        <div><span class="output-accent">  live at https://my-app.jkbase.app</span></div>
+        <div><span class="output-accent">  # live at https://my-app.jkbase.app</span></div>
       </div>
     </div>
   </section>
