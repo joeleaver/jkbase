@@ -62,6 +62,20 @@ only copy**, on one disk ("If an owner can't be reached" below).
     then rebake the toolchains with it (`tools/rebake-toolchains.sh --ca <ca.crt>`): baked for the old CA, they can't fetch packages.
 
 Run every command as the server's user (root in production).
+They refuse anyone else, whose files the server couldn't open. The control store's owner tells them who that is; on a machine
+without one, the data directory's.
+
+**"belongs to uid …, not to you":** if you are the server's user, only the directory itself belongs to another, as one made at
+setup by an admin does. There is no control store in it, or this build is an older one, which always asks for the
+directory's owner. Give it to the server's user for the restore, the directory alone and not what is in it, and give it back
+afterwards if it had another owner:
+
+```bash
+stat -c '%u:%g' <data-dir>      # note it
+sudo chown root <data-dir>      # not -R
+# … the restore …
+sudo chown <uid> <data-dir>
+```
 
 ## Steps
 

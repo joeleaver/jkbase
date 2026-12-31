@@ -7,7 +7,7 @@ use super::super::restore::by_hand::{Opened, ended, quoted, say_passed_over};
 use super::super::restore::cli::{
     Console, ONLY_KNOWN, age, clean, on_process, open_control, parsed, utc,
 };
-use super::super::restore::install::check_owner;
+use super::super::restore::install::check_server_user;
 use super::super::restore::interrupt::{self, Interrupt};
 use super::super::restore::pick::{checked, registered};
 use super::super::restore::room::Free;
@@ -116,8 +116,8 @@ pub(crate) async fn run_with(
 }
 
 async fn command(args: &Args, c: &mut Console<'_>, stop: &Interrupt) -> Result<()> {
+    check_server_user(&args.data_dir)?;
     let control = open_control(&args.data_dir)?;
-    check_owner(&args.data_dir)?;
     let backups = BackupStore::new(&args.data_dir);
     // Before anything else: a run that was cut off may have left a tenant's database.
     clear(&backups)?;

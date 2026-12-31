@@ -198,15 +198,43 @@ impl Places {
 
 /// Files another user makes here would be ones the server can't open.
 pub(crate) fn check_owner(dir: &Path) -> Result<()> {
-    // SAFETY: geteuid has no preconditions and can't fail.
-    let euid = unsafe { libc::geteuid() };
-    let uid = dir.metadata()?.uid();
+    owned_by(dir, &dir.metadata()?, euid())
+}
+
+/// The restore commands make files in the data dir, so only the user the server runs as may run them:
+/// anyone else's are ones it can't open, or that stay in that user's hands. Who that is shows in the
+/// control store, which the server made itself. The directory may be another's (made at setup, by an
+/// admin who then runs the server as root); it counts only where there is no store yet.
+pub(crate) fn check_server_user(data: &Path) -> Result<()> {
+    is_server_user(data, euid())
+}
+
+pub(super) fn is_server_user(data: &Path, euid: u32) -> Result<()> {
+    let store = data.join("jkbase.redb");
+    // The entry itself: a link the directory's owner made mustn't lend them its target's owner.
+    match store.symlink_metadata() {
+        Ok(entry) => owned_by(&store, &entry, euid),
+        Err(e) if e.kind() == ErrorKind::NotFound => owned_by(data, &data.metadata()?, euid).context(
+            "there is no control store here to tell the server's user by, so the data dir must be \
+             theirs: if the server is to run as you, chown it to yourself (the directory alone)",
+        ),
+        Err(e) => Err(e).with_context(|| store.display().to_string()),
+    }
+}
+
+fn owned_by(path: &Path, is: &std::fs::Metadata, euid: u32) -> Result<()> {
+    let uid = is.uid();
     ensure!(
         uid == euid,
         "{} belongs to uid {uid}, not to you ({euid}): run this as the server's user",
-        dir.display()
+        path.display()
     );
     Ok(())
+}
+
+fn euid() -> u32 {
+    // SAFETY: geteuid has no preconditions and can't fail.
+    unsafe { libc::geteuid() }
 }
 
 /// The marker for a restore of `record` to `project` (not yet written): a new one, or the one

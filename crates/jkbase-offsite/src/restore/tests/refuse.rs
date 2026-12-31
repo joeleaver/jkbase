@@ -3,6 +3,7 @@
 use super::*;
 use jkbase_control::store::SentObject;
 use jkbase_objectstore::RemoteCopy;
+use std::os::unix::fs::MetadataExt;
 
 async fn copied(keys: &[&str], schedule: CopySchedule) -> (Down, BackupCopy) {
     let mut u = up().await;
@@ -237,6 +238,37 @@ fn only_the_servers_user_may_restore() {
     assert_eq!(install::check_owner(Path::new("/")).is_ok(), root);
     let own = tempfile::tempdir().unwrap();
     install::check_owner(own.path()).unwrap();
+}
+
+#[test]
+fn the_servers_user_is_the_one_whose_control_store_it_is() {
+    // SAFETY: geteuid has no preconditions and can't fail.
+    let me = unsafe { libc::geteuid() };
+    let other = me + 1;
+    let dir = tempfile::tempdir().unwrap();
+    let (data, store) = (dir.path(), dir.path().join("jkbase.redb"));
+    let is = |uid| install::is_server_user(data, uid);
+
+    // A machine without a store: the directory's owner.
+    is(me).unwrap();
+    let e = format!("{:#}", is(other).unwrap_err());
+    assert!(e.contains("chown") && e.contains("belongs to uid"), "{e}");
+
+    // The directory's owner can't pass another's file off as the store.
+    std::os::unix::fs::symlink("/", &store).unwrap();
+    let target = std::fs::metadata("/").unwrap().uid();
+    assert_eq!(is(target).is_ok(), target == me);
+    std::fs::remove_file(&store).unwrap();
+
+    std::fs::write(&store, "").unwrap();
+    is(me).unwrap();
+    assert!(is(other).is_err());
+    // Only root can make a directory another's; it is how production's is.
+    if me == 0 {
+        std::os::unix::fs::chown(data, Some(other), None).unwrap();
+        is(me).unwrap();
+        assert!(is(other).is_err(), "the directory's owner isn't the server");
+    }
 }
 
 /// Anyone who can write the bucket can seal a record to our public keys, but not under the
