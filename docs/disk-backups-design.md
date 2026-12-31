@@ -490,7 +490,7 @@ A project that didn't opt in gets an empty disk and is listed.
 
 - Each copy is the whole disk at one moment, **as after a power cut**. SQLite and other databases recover from that; an app that writes files without care might not.
 - The app pauses twice each night, usually for some milliseconds, never for over half a second.
-- A disk with more than 27 GB in use can't be backed up.
+- A disk with more than 27 GB in use can't be backed up. "In use" is every block ever written: the guest's disk has no discard, so deleting files frees none. `[volumes] size` allows disks larger than that.
 - Normally up to a day's changes can be lost. If copies fail it is more: two days' when it is one night's, and as long as it lasts when it goes on, which the backup's state then says. Deleted files can stay in copies.
 - Never the keeper's raw reason text, which may quote other bytes.
 

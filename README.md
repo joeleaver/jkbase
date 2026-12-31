@@ -303,6 +303,24 @@ so a base's `ONBUILD ADD <url>` or `ONBUILD COPY --from=<image>` fails offline i
 
 Volumes persist across deploys. Build output does not — that's the point.
 
+**Disk size.** All servers' volumes are folders on one data disk, 1 GiB unless you say how much room they need:
+
+```toml
+[volumes]
+size = "10GiB"                # same format as [database] size
+```
+
+The disk grows at the deploy that raises `size`; what is on it stays. Before you raise it:
+
+- **It counts at its full size against the storage quota** (16 GiB by default), however little is on it. A deploy whose disk
+  doesn't fit beside the rest of the project is refused, and your current version keeps running.
+- **It can't shrink.** With a smaller `size`, none, or after a rollback the disk stays as large as it is, and keeps counting so.
+- **There is no limit per volume:** one that fills the disk leaves the others no room. A `colocated` database is on that disk
+  too. If `[database]` sets a `size` as well, the disk gets the sum of the two. A `dedicated` database has a disk of its own,
+  sized by `[database]` alone, and both disks must fit in the quota.
+- **Disk backups copy every block ever written,** those of deleted files included. A disk with more than 27 GB of
+  them can't be backed up at present.
+
 **Rust toolchain.** Rust servers and `build = "trunk"` sites build with the compiler your repo pins:
 a `rust-toolchain.toml` (or legacy `rust-toolchain`) in the build dir or any parent up to `context`
 is honoured, so the builder runs the same toolchain as your dev box and CI:
@@ -488,7 +506,8 @@ schema = "schema.rhype"    # REQUIRED: your RhypeDB SDL schema
   before you expose it to untrusted clients). From your app's point of view the two are
   byte-identical.
 
-`size` accepts binary (`GiB`/`MiB`) and decimal (`GB`/`G`) units, case-insensitive.
+`size` accepts binary (`GiB`/`MiB`) and decimal (`GB`/`G`) units, case-insensitive. A `colocated` database shares its
+disk with your servers' volumes; `[volumes] size` adds room for those ([Servers](#servers)).
 
 ### Talk to it from your app
 
@@ -1100,6 +1119,10 @@ port         = 8080              # REQUIRED — authoritative for routing (no de
 # command    = ["/opt/bun/bin/bun", "run", "start"]   # optional argv override; argv[0] absolute
 health_check = { path = "/health", interval = "10s", timeout = "5s" }
 volumes      = [{ name = "data", mount = "/app/data" }]
+
+# --- Room for all servers' volumes (one shared data disk) -----------------
+# [volumes]
+# size = "10GiB"                 # default 1 GiB; counts in full against the storage quota, never shrinks
 
 # --- A Dockerfile server (escape hatch) -----------------------------------
 [servers.legacy]
