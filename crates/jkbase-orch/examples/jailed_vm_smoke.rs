@@ -1,5 +1,5 @@
 //! The runtime jail on a real VM (`src/vm/jailed.rs`): boots, sleeps, wakes on another loop device
-//! as another uid, is adopted and stopped. The limits on CPU, processes and memory are run into, not
+//! as another uid, is adopted, snapshotted by way of RAM and stopped. The limits on CPU, processes and memory are run into, not
 //! read; the one on a file's size is only read back (by the start itself).
 //!
 //! Needs root, /dev/kvm and the `.firecracker` assets. On a test machine only:
@@ -8,10 +8,12 @@
 //! The parent cgroup is for a machine other people use too: one in a slice of its own.
 
 use anyhow::{Context, Result, ensure};
-use jkbase_orch::vm::{JailConfig, VmConfig, VmInstance, reap_jail};
-use std::os::unix::fs::PermissionsExt;
+use jkbase_orch::vm::snapshot::Room;
+use jkbase_orch::vm::{ApiSocket, JailConfig, VmConfig, VmInstance, reap_jail};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 const TAP: &str = "jksmoke0";
@@ -101,10 +103,44 @@ fn jail(assets: &Path, work: &Path, parent: &Path, uid: u32) -> JailConfig {
         chroot_base: work.join("jail"),
         cgroup_mount: "/sys/fs/cgroup".into(),
         parent_cgroup: parent.to_string_lossy().into(),
+        api_socket: ApiSocket::Named("smoke".into()),
         memory_max_bytes: (128 + 128) << 20,
+        swap_max_bytes: 64 << 20,
         cpu_max: "50000 100000".into(),
         pids_max: 32,
+        ram_snapshots: true,
     }
+}
+
+fn limit(leaf: &Path, name: &str) -> Result<u64> {
+    let said = std::fs::read_to_string(leaf.join(name))?;
+    said.trim()
+        .parse()
+        .with_context(|| format!("{name}: {said:?}"))
+}
+
+/// A snapshot by way of RAM into `to`, of a VM that is resumed while it is copied. Slept through to the
+/// end if `sleep`, or else the copy is only for show.
+async fn by_way_of_ram(vm: &mut VmInstance, leaf: &Path, to: &Path, sleep: bool) -> Result<()> {
+    let usual = limit(leaf, "memory.max")?;
+    std::fs::create_dir_all(to)?;
+    vm.pause().await?;
+    ensure!(vm.takes_ram_snapshot(), "it has no RAM for a snapshot");
+    let room = Room::reserve(128).context("this machine is short of memory")?;
+    let staged = vm.snapshot_into_ram(room).await?;
+    let raised = limit(leaf, "memory.max")?;
+    ensure!(raised == usual + ((128 + 64) << 20), "raised to {raised}");
+    if !sleep {
+        vm.resume().await?;
+    }
+    let dir = to.to_path_buf();
+    tokio::task::spawn_blocking(move || staged.copy_to(&dir, &AtomicBool::new(false))).await??;
+    ensure!(limit(leaf, "memory.max")? == usual, "it stays raised");
+    ensure!(std::fs::metadata(to.join("mem"))?.len() == 128 << 20);
+    if sleep {
+        vm.end_paused().await?;
+    }
+    Ok(())
 }
 
 async fn smoke(assets: &Path, work: &Path, parent: &Path) -> Result<()> {
@@ -164,7 +200,17 @@ async fn smoke(assets: &Path, work: &Path, parent: &Path) -> Result<()> {
 
     ensure!(chroot.exists(), "the chroot isn't where this test looks");
     let uid = UIDS[0].to_string();
-    for dir in ["", "run", "dev", "dev/net", "drives", "snap"].map(|d| chroot.join(d)) {
+    let dirs = [
+        "",
+        "run",
+        "run/smoke",
+        "dev",
+        "dev/net",
+        "drives",
+        "snap",
+        "snap/ram",
+    ];
+    for dir in dirs.map(|d| chroot.join(d)) {
         let as_uid = ["--reuid", &uid, "--regid", &uid, "--clear-groups"];
         let made = Command::new("setpriv")
             .args(as_uid)
@@ -206,18 +252,30 @@ async fn smoke(assets: &Path, work: &Path, parent: &Path) -> Result<()> {
         .and_then(|(_, rest)| rest.split_whitespace().nth(19)?.parse().ok())
         .context("no start time")?;
     std::mem::forget(vm);
+    let later = JailConfig {
+        memory_max_bytes: 300 << 20,
+        ..first.clone()
+    };
     let wrong = JailConfig {
-        memory_max_bytes: 1 << 30,
+        uid: UIDS[1],
         ..first.clone()
     };
     let adopt =
         |j: &JailConfig, at| VmInstance::adopt_jailed("smoke", &fc(assets), j, &runtime, pid, at);
-    ensure!(adopt(&wrong, started).is_err(), "adopted with other limits");
+    ensure!(adopt(&wrong, started).is_err(), "adopted as another uid");
     ensure!(
         adopt(&first, started + 1).is_err(),
         "adopted another process"
     );
+    // As a server leaves it that dies during a snapshot.
+    let ram = chroot.join("snap/ram/mem");
+    std::fs::write(&ram, [1; 1 << 20])?;
+    std::mem::forget(adopt(&later, started)?);
+    ensure!(std::fs::metadata(&ram)?.len() == 0, "leftovers stay in RAM");
+    ensure!(limit(&leaf, "memory.max")? == 300 << 20, "not its limit");
     let mut vm = adopt(&first, started)?;
+    by_way_of_ram(&mut vm, &leaf, &work.join("called-off"), false).await?;
+    println!("snapshotted into RAM, and went on");
     vm.hibernate(&snap).await?;
     ensure!(!leaf.exists(), "the cgroup is still there");
     ensure!(!chroot.exists(), "the chroot is still there");
@@ -247,19 +305,33 @@ async fn smoke(assets: &Path, work: &Path, parent: &Path) -> Result<()> {
         VmInstance::restore_jailed("smoke", &config(&other), &second, &runtime, &state, &mem)
             .await?;
     println!("slept and woke again");
+    let from_ram = work.join("from-ram");
+    by_way_of_ram(&mut vm, &leaf, &from_ram, true).await?;
+    for file in [&state, &mem] {
+        let meta = std::fs::metadata(file)?;
+        let is = (meta.uid(), meta.gid(), meta.mode() & 0o777);
+        ensure!(is == (0, 0, 0o600), "{} is {is:?}", file.display());
+    }
+    let (state, mem) = (from_ram.join("snapshot"), from_ram.join("mem"));
+    let mut vm =
+        VmInstance::restore_jailed("smoke", &config(&other), &second, &runtime, &state, &mem)
+            .await?;
+    println!("slept by way of RAM and woke");
 
     // What a taken-over VMM may do to its own chroot must not reach a file outside.
     let victim = work.join("victim");
     std::fs::create_dir_all(&victim)?;
-    std::fs::write(victim.join("firecracker.socket"), "another VM's")?;
+    std::fs::write(victim.join("firecracker.sock"), "another VM's")?;
     std::fs::rename(chroot.join("run"), chroot.join("run.old"))?;
     std::os::unix::fs::symlink(&victim, chroot.join("run"))?;
     vm.stop().await?;
     ensure!(
-        victim.join("firecracker.socket").exists(),
+        victim.join("firecracker.sock").exists(),
         "stop followed the link"
     );
     ensure!(!chroot.exists() && !leaf.exists(), "something stayed");
+    let mounts = std::fs::read_to_string("/proc/self/mountinfo")?;
+    ensure!(!mounts.contains("smoke/root/snap/ram"), "still mounted");
     println!("stopped, nothing left, link not followed");
     Ok(())
 }

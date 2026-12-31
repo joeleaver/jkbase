@@ -277,9 +277,12 @@ async fn a_jailed_vm_is_taken_on_as_any_other() {
         chroot_base: h.dir.path().join("jail"),
         cgroup_mount: "/sys/fs/cgroup".into(),
         parent_cgroup: "jkbase-mail".into(),
+        api_socket: Default::default(),
         memory_max_bytes: 640 << 20,
+        swap_max_bytes: 0,
         cpu_max: "100000 100000".into(),
         pids_max: 32,
+        ram_snapshots: false,
     };
     let run = h.dir.path().join("run");
     let fc = h.plat().await.vms[ID].process().unwrap();

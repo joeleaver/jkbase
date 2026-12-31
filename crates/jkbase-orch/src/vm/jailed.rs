@@ -1,54 +1,50 @@
 //! Runtime VMs under the Firecracker `jailer`: the same [`VmInstance`], started, snapshotted,
 //! restored and adopted inside a chroot, as a uid of its own, with hard limits on memory, CPU and
-//! processes. The role decides which VMs run so; the managed-mailbox VM does from its first boot
-//! (`docs/managed-mailboxes-design.md` §3.5).
+//! processes. All VMs are launched the same way; a jail's limits depend on its role
+//! ([`JailConfig`]).
 //!
 //! **Once the guest runs, assume the VMM is the attacker's.**
 //! - **P0-JAIL-1** It can create nothing on the host's disk. The jailer gives it four directories;
 //!   they are root's again before it hears of a guest. (Its copy of the Firecracker program stays its
-//!   own: one file, which the host never runs.) What it writes at a hibernate exists by then.
+//!   own: one file, which the host never runs.) What it writes at a hibernate exists by then, on the
+//!   disk or in RAM ([`ram`]).
 //! - **P0-JAIL-2** The host doesn't trust the chroot even so. It stages every file before the spawn
 //!   and afterwards opens, creates or renames nothing by a path in there: the snapshot files are
-//!   made outside and hard-linked in, so a hibernate finds them outside again. The API socket is the
-//!   exception. Each connection must end at this VM's own process, and answers are bounded in size
-//!   and time ([`FirecrackerClient::pinned`]).
+//!   made outside and hard-linked in, so a hibernate finds them outside again. The API socket is an
+//!   exception: each connection must end at this VM's own process, and answers are bounded in size
+//!   and time ([`FirecrackerClient::pinned`]). So are the snapshot files in RAM, which an adoption
+//!   finds again, and the end ([`clear`]): both go by descriptor, through no link.
 //! - **P0-JAIL-3** Fail closed: no VM is configured before its uid and each limit were read back.
 //! - **P0-JAIL-4** Death is the *cgroup's*: no process left in the leaf, not just the one we knew.
 //!   A jailed VMM's command line has no host path, so nothing that searches for one finds it.
+//! - **P0-JAIL-5** What was opened to a VM's gid is root's alone again before the VM counts as gone
+//!   ([`clear`]): the gid is another VM's next.
 
-use super::data_drive::DataDrive;
+use super::data_drive::{self, DataDrive};
 use super::{FcHandle, VmConfig, VmInstance};
 use crate::fc_process::proc_alive_at;
 use crate::firecracker::FirecrackerClient;
-use crate::jailer::{JailerConfig, JailerLayout, chown_to, sanitize_id, stage_ro};
+use crate::jailer::{JailerConfig, JailerLayout, chown_to, sanitize_id};
 use anyhow::{Context, Result, bail, ensure};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use ram::RamFiles;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use tokio::process::{Child, Command};
+use tokio::sync::Mutex;
+use tokio::time::Instant;
 use tracing::{info, warn};
 
-/// How one runtime VM is jailed.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct JailConfig {
-    pub jailer_bin: PathBuf,
-    /// Names the chroot and the cgroup leaf, `[A-Za-z0-9-]{1,64}`. Anything else is refused rather
-    /// than filtered: two VMs must never share a jail.
-    pub id: String,
-    /// uid and gid. No two VMs that exist at the same time may share one.
-    pub uid: u32,
-    /// Only for jails of this kind, on the filesystem of the images and of the runtime directory.
-    pub chroot_base: PathBuf,
-    pub cgroup_mount: PathBuf,
-    /// Only for jails of this kind, outside `jkbase.service`, so that they survive its restart.
-    pub parent_cgroup: String,
-    /// The guest's memory plus what the VMM itself needs. No swap on top.
-    pub memory_max_bytes: u64,
-    /// `cpu.max`, as `"<quota> <period>"`.
-    pub cpu_max: String,
-    pub pids_max: u32,
-}
+mod clear;
+mod config;
+mod limits;
+mod ram;
+mod snapshots;
+mod staging;
+pub use config::{ApiSocket, JailConfig};
+pub(super) use ram::Raised;
 
 /// Uids below this belong to the system, to people, or to build VMs.
 const FIRST_UID: u32 = 100_001;
@@ -56,6 +52,11 @@ const FIRST_UID: u32 = 100_001;
 const REAP_WAIT: Duration = Duration::from_secs(30);
 /// For the exit status of one that is dead already.
 const COLLECT_WAIT: Duration = Duration::from_secs(1);
+/// For the VMM to answer after its spawn, and how often it is looked for: a wake waits for this.
+const SOCKET_WAIT: Duration = Duration::from_secs(5);
+const SOCKET_POLL: Duration = Duration::from_millis(5);
+/// For the resume of a restored VM, which first does the I/O its guest had begun.
+const RESUME_WAIT: Duration = Duration::from_secs(300);
 
 /// Chroot-relative paths.
 const KERNEL: &str = "drives/kernel";
@@ -68,6 +69,10 @@ pub(super) struct Jail {
     layout: JailerLayout,
     /// Where the next hibernate's files are, outside the chroot.
     next: (PathBuf, PathBuf),
+    /// Where one in RAM is written, if this jail has that. Whoever holds it is the only one who does.
+    ram: Option<Arc<Mutex<RamFiles>>>,
+    /// A snapshot in RAM that ended for us without Firecracker's word: see [`Unfinished`].
+    unfinished: std::sync::Mutex<Option<Raised>>,
 }
 
 impl Jail {
@@ -93,19 +98,13 @@ impl Jail {
                 &config.parent_cgroup,
                 exec,
                 &config.id,
-            ),
+            )
+            .with_api_socket(config.api_socket.path()?),
             config: config.clone(),
             next: (vm_dir.join("next.snapshot"), vm_dir.join("next.mem")),
+            ram: None,
+            unfinished: Default::default(),
         })
-    }
-
-    fn limits(&self) -> [(&'static str, String); 4] {
-        [
-            ("memory.max", self.config.memory_max_bytes.to_string()),
-            ("memory.swap.max", "0".into()),
-            ("cpu.max", self.config.cpu_max.clone()),
-            ("pids.max", self.config.pids_max.to_string()),
-        ]
     }
 
     fn jailer(&self, fc_bin: &Path, mem_mib: u32) -> JailerConfig {
@@ -135,105 +134,6 @@ impl Jail {
         }
     }
 
-    /// Put everything the VM opens into a fresh chroot, and answer the VM's config with the paths
-    /// as they are in there. A VM left in this jail is killed first.
-    async fn stage(&self, config: &VmConfig, from: Option<(&Path, &Path)>) -> Result<VmConfig> {
-        ensure!(
-            config.vsock_cid.is_none() && config.runtime_cgroup_parent.is_none(),
-            "a jailed VM has no vsock, and its cgroup is the jail's"
-        );
-        self.reap().await?;
-        let root = &self.layout.chroot_root;
-        for dir in ["drives", "snap"] {
-            std::fs::create_dir_all(root.join(dir))
-                .with_context(|| format!("create {dir} in the jail"))?;
-        }
-        // Lists other people's ids otherwise. The jailer sets the chroot's own mode.
-        std::fs::set_permissions(
-            &self.config.chroot_base,
-            std::fs::Permissions::from_mode(0o711),
-        )?;
-
-        self.shared(&config.kernel_path, KERNEL)?;
-        self.shared(&config.rootfs_path, "drives/rootfs")?;
-        let metadata = match &config.metadata_image_path {
-            Some(src) => Some(self.private(src, "drives/metadata", 0o440)?),
-            None => None,
-        };
-        let layer_paths = config
-            .layer_paths
-            .iter()
-            .enumerate()
-            .map(|(i, src)| self.shared(src, &format!("drives/layer{i}")))
-            .collect::<Result<_>>()?;
-        let data = match &config.data_disk_path {
-            Some(src) => Some(self.data_drive().seen_as(src)?),
-            None => None,
-        };
-        if let Some((snapshot, mem)) = from {
-            self.private(snapshot, SNAP_IN.0, 0o440)?;
-            self.private(mem, SNAP_IN.1, 0o440)?;
-        }
-        for (host, inside) in [(&self.next.0, SNAP_OUT.0), (&self.next.1, SNAP_OUT.1)] {
-            remove_if_there(host)?;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(host)
-                .with_context(|| format!("create {}", host.display()))?;
-            self.private(host, inside, 0o660)?;
-        }
-
-        Ok(VmConfig {
-            firecracker_bin: config.firecracker_bin.clone(),
-            kernel_path: KERNEL.into(),
-            rootfs_path: "drives/rootfs".into(),
-            metadata_image_path: metadata,
-            layer_paths,
-            data_disk_path: data,
-            vcpu_count: config.vcpu_count,
-            mem_size_mib: config.mem_size_mib,
-            tap_device: config.tap_device.clone(),
-            guest_mac: config.guest_mac.clone(),
-            guest_ip: config.guest_ip.clone(),
-            gateway_ip: config.gateway_ip.clone(),
-            vsock_cid: None,
-            runtime_cgroup_parent: None,
-        })
-    }
-
-    /// A read-only file other VMs use as well: it stays root's, so it has to be readable by all.
-    fn shared(&self, src: &Path, inside: &str) -> Result<PathBuf> {
-        let meta = std::fs::metadata(src).with_context(|| format!("stat {}", src.display()))?;
-        ensure!(
-            meta.is_file() && meta.mode() & 0o004 != 0,
-            "{} is not a file every user can read, so a jailed VM can't",
-            src.display()
-        );
-        ensure!(
-            meta.mode() & 0o022 == 0 && meta.uid() != self.config.uid,
-            "{} could be changed by a jailed VM",
-            src.display()
-        );
-        stage_ro(src, &self.layout.chroot_root.join(inside))?;
-        Ok(inside.into())
-    }
-
-    /// A file of this VM alone, opened to its gid. It stays root's, so the VMM can't change the
-    /// mode of the original.
-    fn private(&self, src: &Path, inside: &str, mode: u32) -> Result<PathBuf> {
-        let meta =
-            std::fs::symlink_metadata(src).with_context(|| format!("stat {}", src.display()))?;
-        ensure!(meta.is_file(), "{} is not a file", src.display());
-        // Closed first: at no moment may the gid that had the file before keep it.
-        std::fs::set_permissions(src, std::fs::Permissions::from_mode(0o600))?;
-        chown_to(src, 0, self.config.uid)?;
-        std::fs::set_permissions(src, std::fs::Permissions::from_mode(mode))?;
-        stage_ro(src, &self.layout.chroot_root.join(inside))?;
-        Ok(inside.into())
-    }
-
     pub(super) fn data_drive(&self) -> DataDrive {
         DataDrive::jailed(&self.layout.chroot_root, self.config.uid)
     }
@@ -256,7 +156,8 @@ impl Jail {
             .spawn()
             .context("failed to spawn the jailer")?;
         let ready = async {
-            for _ in 0..100 {
+            let deadline = Instant::now() + SOCKET_WAIT;
+            loop {
                 if let Some(status) = process.try_wait()? {
                     bail!("the jailer ended with {status} (see console.log)");
                 }
@@ -267,9 +168,12 @@ impl Jail {
                     self.take_back_dirs()?;
                     return Ok(FirecrackerClient::pinned(&self.layout.host_socket, pid));
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                ensure!(
+                    Instant::now() < deadline,
+                    "the jailed Firecracker's socket did not appear"
+                );
+                tokio::time::sleep(SOCKET_POLL).await;
             }
-            bail!("the jailed Firecracker's socket did not appear")
         }
         .await;
         match ready {
@@ -281,48 +185,29 @@ impl Jail {
         }
     }
 
+    /// The directories that are the VMM's until its socket is there, the deepest first.
+    fn vmms_dirs(&self) -> Vec<PathBuf> {
+        let made = ["run", "dev/net", "dev", ""].map(|d| self.layout.chroot_root.join(d));
+        self.socket_dir().into_iter().chain(made).collect()
+    }
+
+    /// The socket's own directory, if it isn't one the jailer makes.
+    fn socket_dir(&self) -> Option<PathBuf> {
+        let named = matches!(self.config.api_socket, ApiSocket::Named(_));
+        let dir = self.layout.host_socket.parent().filter(|_| named);
+        dir.map(Path::to_path_buf)
+    }
+
     /// P0-JAIL-1. Firecracker creates its socket and nothing after it, so it needs no directory it
     /// can write; with one it could fill the disk the images are on (`fsize` limits one file, not
     /// how many). It has read nothing of the guest's yet, so the paths are still what they seem.
     fn take_back_dirs(&self) -> Result<()> {
-        for dir in ["run", "dev/net", "dev", ""] {
-            let dir = self.layout.chroot_root.join(dir);
+        for dir in self.vmms_dirs() {
             let meta = std::fs::symlink_metadata(&dir)
                 .with_context(|| format!("stat {}", dir.display()))?;
             ensure!(meta.is_dir(), "{} is not a directory", dir.display());
             chown_to(&dir, 0, 0)?;
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o711))?;
-        }
-        Ok(())
-    }
-
-    /// P0-JAIL-3: what the kernel says, not what we asked for.
-    fn verify(&self, pid: u32) -> Result<()> {
-        let limits = std::fs::read_to_string(format!("/proc/{pid}/limits"))?;
-        ensure!(
-            file_size_limited(&limits),
-            "Firecracker may write files of any size"
-        );
-        let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
-        let uid = self.config.uid;
-        ensure!(
-            runs_as(&status, uid),
-            "Firecracker doesn't run as uid {uid}"
-        );
-        let procs = std::fs::read_to_string(self.layout.cgroup_dir.join("cgroup.procs"))
-            .context("read the jail's cgroup")?;
-        ensure!(
-            procs.lines().any(|l| l == pid.to_string()),
-            "Firecracker is not in its cgroup"
-        );
-        for (file, want) in self.limits() {
-            let got = std::fs::read_to_string(self.layout.cgroup_dir.join(file))
-                .with_context(|| format!("read the jail's {file}"))?;
-            ensure!(
-                got.trim() == want,
-                "the jail's {file} is {:?}, not {want:?}",
-                got.trim()
-            );
         }
         Ok(())
     }
@@ -356,63 +241,30 @@ impl Jail {
         // An unfinished hibernate leaves the guest's memory here.
         remove_if_there(&self.next.0)?;
         remove_if_there(&self.next.1)?;
-        match std::fs::remove_dir_all(&self.layout.chroot_id_dir) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                Err(e).with_context(|| format!("remove {}", self.layout.chroot_id_dir.display()))
-            }
-            _ => Ok(()),
-        }
-    }
-
-    /// Where Firecracker writes a snapshot: state and memory, by their paths in the chroot.
-    pub(super) const SNAPSHOT: (&str, &str) = SNAP_OUT;
-
-    /// The memory of that snapshot, by its path outside.
-    pub(super) fn memory_file(&self) -> &Path {
-        &self.next.1
-    }
-
-    /// Put the finished snapshot into `dir`, `mem` before `snapshot`, so the second is there only
-    /// with the memory it belongs to. Links, so that the VM can go on and be snapshotted again.
-    /// That one writes into the same files, so this one is good only once the VM is dead, and
-    /// worthless if it goes on.
-    pub(super) fn keep_snapshot(&self, dir: &Path) -> Result<()> {
-        // Never an older snapshot next to this memory.
-        for name in ["snapshot", "mem"] {
-            remove_if_there(&dir.join(name))?;
-        }
-        for (from, name) in [(&self.next.1, "mem"), (&self.next.0, "snapshot")] {
-            std::fs::hard_link(from, dir.join(name))
-                .with_context(|| format!("keep the snapshot's {name}"))?;
+        self.snapshot_is_over();
+        for chroot in self.chroots()? {
+            clear::clear(&chroot)?;
         }
         Ok(())
     }
-}
 
-/// Whether a `/proc/<pid>/limits` has both the soft and the hard limit on a file's size.
-fn file_size_limited(limits: &str) -> bool {
-    let line = limits.lines().find_map(|l| l.strip_prefix("Max file size"));
-    line.is_some_and(|l| {
-        let mut values = l.split_whitespace().map(|v| v.parse::<u64>().is_ok());
-        values.next() == Some(true) && values.next() == Some(true)
-    })
-}
-
-/// All four ids (real, effective, saved, filesystem) of a `/proc/<pid>/status` are `uid`, for user
-/// and group, and no supplementary group is left.
-fn runs_as(status: &str, uid: u32) -> bool {
-    let line = |key: &str| {
-        status
-            .lines()
-            .find_map(|l| l.strip_prefix(key))
-            .map(|l| l.split_whitespace().collect::<Vec<_>>())
-    };
-    let uid = uid.to_string();
-    let all =
-        |ids: Option<Vec<&str>>| ids.is_some_and(|v| v.len() == 4 && v.iter().all(|i| *i == uid));
-    all(line("Uid:"))
-        && all(line("Gid:"))
-        && line("Groups:").is_some_and(|g| g.iter().all(|i| *i == uid))
+    /// Where a chroot of this id may be: under each Firecracker release that ever ran. The cgroup is
+    /// one for all of them, so what proves this release's empty proves the others'.
+    fn chroots(&self) -> Result<Vec<PathBuf>> {
+        let base = &self.config.chroot_base;
+        let releases = match std::fs::read_dir(base) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            r => r.with_context(|| format!("list {}", base.display()))?,
+        };
+        let mut chroots = Vec::new();
+        for release in releases {
+            let release = release?;
+            if release.file_type()?.is_dir() {
+                chroots.push(release.path().join(&self.config.id));
+            }
+        }
+        Ok(chroots)
+    }
 }
 
 pub(super) fn remove_if_there(path: &Path) -> Result<()> {
@@ -474,12 +326,23 @@ impl VmInstance {
     ) -> Result<Self> {
         let vm_dir = runtime_dir.join(id);
         std::fs::create_dir_all(&vm_dir).context("failed to create VM runtime directory")?;
-        let jail = Jail::new(jail, &config.firecracker_bin, &vm_dir)?;
+        let mut jail = Jail::new(jail, &config.firecracker_bin, &vm_dir)?;
         let launched = async {
             let inside = jail.stage(config, from).await?;
             let (process, client) = jail.spawn(&inside, &vm_dir).await?;
             if from.is_some() {
-                client.load_snapshot(SNAP_IN.0, SNAP_IN.1, true).await?;
+                // Paused: nothing of the guest's runs before its drives were looked at.
+                client.load_snapshot(SNAP_IN.0, SNAP_IN.1, false).await?;
+                let resumed = async {
+                    if inside.data_disk_path.is_some() {
+                        // It names the disk by its path in the jail, which leads to what is attached now.
+                        data_drive::is_loaded(id, &client).await?;
+                    }
+                    client.resume_vm().await
+                };
+                tokio::time::timeout(RESUME_WAIT, resumed)
+                    .await
+                    .context("the restored VM didn't resume in time")??;
             } else {
                 Self::configure(id, &inside, &client, None).await?;
                 client.start().await?;
@@ -512,8 +375,10 @@ impl VmInstance {
     }
 
     /// [`adopt`](Self::adopt), jailed. Refused unless process `fc_pid` is still the one that
-    /// started at `fc_starttime` and sits in this very jail, under its limits; the caller then
-    /// clears the jail with [`reap_jail`] before it boots the VM again.
+    /// started at `fc_starttime` and sits in this very jail as its uid; the caller then clears the
+    /// jail with [`reap_jail`] before it boots the VM again. The jail's limits are written anew, so a
+    /// release may change them. Blocks for a moment. **Only a VM whose guest answers:** one that is
+    /// still being snapshotted has its RAM taken away.
     pub fn adopt_jailed(
         id: &str,
         firecracker_bin: &Path,
@@ -523,12 +388,13 @@ impl VmInstance {
         fc_starttime: u64,
     ) -> Result<Self> {
         let vm_dir = runtime_dir.join(id);
-        let jail = Jail::new(jail, firecracker_bin, &vm_dir)?;
-        jail.verify(fc_pid)?;
+        let mut jail = Jail::new(jail, firecracker_bin, &vm_dir)?;
+        jail.verify_process(fc_pid)?;
         ensure!(
             proc_alive_at(fc_pid, fc_starttime),
             "pid {fc_pid} is not the VM's any more"
         );
+        jail.settle()?;
         Ok(VmInstance {
             id: id.to_string(),
             socket_path: jail.layout.host_socket.clone(),
@@ -564,7 +430,10 @@ impl VmInstance {
 }
 
 /// Kill whatever runs in a jail nobody has a [`VmInstance`] for, and remove it. `Ok` once no
-/// process is left (or there was no such jail): only then may the VM's disk and address be freed.
+/// process is left (or there was no such jail): only then may the VM's disk and address be freed. Its
+/// chroots go under every Firecracker release that ever ran, with what a server that died left mounted
+/// in them. Never remove a chroot in another way: that would empty what is mounted, and leave files with
+/// a gid that is another VM's next.
 ///
 /// The jail is found by `parent_cgroup` and `id`. Never change a role's `parent_cgroup` while VMs
 /// may run under the old one: they would look gone.

@@ -232,9 +232,12 @@ async fn a_jailed_vm_that_runs_is_moved_by_the_drive_of_its_jail() {
         chroot_base: dir.path().join("jail"),
         cgroup_mount: "/sys/fs/cgroup".into(),
         parent_cgroup: "jkbase-mail".into(),
+        api_socket: Default::default(),
         memory_max_bytes: 640 << 20,
+        swap_max_bytes: 0,
         cpu_max: "100000 100000".into(),
         pids_max: 32,
+        ram_snapshots: false,
     };
     let pid = std::process::id();
     let vm = VmInstance::adopt_unchecked_jail("p", &jail, dir.path(), pid, 1).unwrap();

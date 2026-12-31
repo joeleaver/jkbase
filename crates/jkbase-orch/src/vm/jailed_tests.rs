@@ -1,8 +1,10 @@
 //! What needs neither root nor a VM. `examples/jailed_vm_smoke.rs` shows the jail itself.
 
+use super::limits::{file_size_limited, runs_as};
 use super::*;
+use std::os::unix::fs::MetadataExt;
 
-fn config() -> JailConfig {
+pub(super) fn config() -> JailConfig {
     JailConfig {
         jailer_bin: "/bin/jailer".into(),
         id: "my-project".into(),
@@ -10,13 +12,16 @@ fn config() -> JailConfig {
         chroot_base: "/data/mail/jail".into(),
         cgroup_mount: "/sys/fs/cgroup".into(),
         parent_cgroup: "jkbase-mail".into(),
+        api_socket: Default::default(),
         memory_max_bytes: 640 << 20,
+        swap_max_bytes: 0,
         cpu_max: "100000 100000".into(),
         pids_max: 32,
+        ram_snapshots: false,
     }
 }
 
-fn jail(config: &JailConfig) -> Result<Jail> {
+pub(super) fn jail(config: &JailConfig) -> Result<Jail> {
     Jail::new(
         config,
         Path::new("/bin/firecracker"),
@@ -99,7 +104,8 @@ fn shared_files_must_be_readable_by_all_and_changeable_by_root_alone() {
     for (mode, ok) in [
         (0o444, true),
         (0o644, true),
-        (0o400, false),
+        // Root's own is opened to all first; the rest of it is in `staging_tests.rs`.
+        (0o400, std::fs::metadata(&src).unwrap().uid() == 0),
         (0o666, false),
         (0o664, false),
     ] {
@@ -295,4 +301,68 @@ fn a_pause_keeps_the_clients_pin() {
     let socket = Path::new("/s");
     assert_eq!(FirecrackerClient::pinned(socket, 7).api().pid, Some(7));
     assert_eq!(FirecrackerClient::new(socket).api().pid, None);
+}
+
+#[test]
+fn a_named_socket_is_the_vms_own_and_fits() {
+    let named = |name: &str| ApiSocket::Named(name.into());
+    let of = |api_socket| {
+        jail(&JailConfig {
+            api_socket,
+            ..config()
+        })
+    };
+    let plain = of(ApiSocket::Plain).unwrap();
+    assert_eq!(plain.layout.api_sock_arg, "run/firecracker.socket");
+    assert_eq!(plain.vmms_dirs().len(), 4);
+    let jail = of(named("shop.v2")).unwrap();
+    assert_eq!(jail.layout.api_sock_arg, "run/shop.v2/firecracker.sock");
+    let root = &jail.layout.chroot_root;
+    assert_eq!(
+        jail.layout.host_socket,
+        root.join("run/shop.v2/firecracker.sock")
+    );
+    let args = jail
+        .jailer(Path::new("/bin/firecracker"), 512)
+        .argv(&jail.layout);
+    assert!(args.iter().any(|a| a == "run/shop.v2/firecracker.sock"));
+    // P0-JAIL-1: taken back with the others, before the one it is in.
+    let dirs = jail.vmms_dirs();
+    assert_eq!(dirs[..2], [root.join("run/shop.v2"), root.join("run")]);
+    assert_eq!(dirs.len(), 5);
+    assert!(of(named(&"a".repeat(86))).is_ok());
+    for bad in ["", ".", "..", ".v2", "a/b", "a b", &"a".repeat(87)] {
+        assert!(of(named(bad)).is_err(), "{bad:?}");
+    }
+}
+
+/// P0-JAIL-4: until the last process is gone nothing of the chroot is touched; then every release's goes.
+#[tokio::test(start_paused = true)]
+async fn a_chroot_goes_only_after_its_cgroup() {
+    let dir = tempfile::tempdir().unwrap();
+    let jail = Jail::new(
+        &JailConfig {
+            chroot_base: dir.path().join("jail"),
+            cgroup_mount: dir.path().join("cg"),
+            ..config()
+        },
+        Path::new("/bin/firecracker"),
+        dir.path(),
+    )
+    .unwrap();
+    let base = dir.path().join("jail");
+    let mine = ["firecracker/my-project/root/snap", "old/my-project/root"].map(|d| base.join(d));
+    let others = base.join("old/other/root");
+    for d in mine.iter().chain([&others]) {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let leaf = jail.layout.cgroup_dir.clone();
+    std::fs::create_dir_all(leaf.join("held")).unwrap();
+    assert!(jail.reap().await.is_err());
+    assert!(mine.iter().all(|d| d.exists()));
+    std::fs::remove_dir_all(&leaf).unwrap();
+    jail.reap().await.unwrap();
+    assert!(mine.iter().all(|d| !d.parent().unwrap().exists()));
+    assert!(others.exists());
+    jail.reap().await.expect("nothing is left to do");
 }

@@ -15,7 +15,7 @@ use tracing::info;
 mod data_drive;
 mod jailed;
 pub use data_drive::DataDrive;
-pub use jailed::{JailConfig, reap_jail};
+pub use jailed::{ApiSocket, JailConfig, reap_jail};
 
 #[derive(Clone)]
 pub struct VmConfig {
