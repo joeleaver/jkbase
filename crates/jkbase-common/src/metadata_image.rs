@@ -7,11 +7,14 @@ use std::path::Path;
 /// Free space a metadata image gets on top of its content.
 pub const HEADROOM_MIB: u64 = 8;
 
-/// For what the host writes into the staged tree beside the tenant's files: device map, reach facts,
-/// secrets. An estimate; past it, a disk that was to fill the quota ends a little short.
+/// For what the host adds to the staged tree: device map, reach facts, secrets, a sidecar for each
+/// function without one, manifests written again. An estimate; past it, a disk that was to fill the quota ends a little short.
 const HOST_FILES_KIB: u64 = 1024;
 
 const BLOCK: u64 = 4096;
+
+/// A shorter link is kept in its inode and takes no block.
+const LINK_IN_INODE: u64 = 60;
 
 /// The size of a read-only ext4 for content that takes `content_kib` (as `du -sk` counts it): 50%
 /// ext4 metadata slack and `headroom_mib` on top, floored at 1 MiB. `None` on overflow.
@@ -58,6 +61,7 @@ fn blocks_under(dir: &Path, skip_top: Option<&str>) -> u64 {
         };
         blocks = blocks.saturating_add(match md.is_dir() {
             true => blocks_under(&entry.path(), None),
+            false if md.is_symlink() && md.len() < LINK_IN_INODE => 0,
             false => md.len().div_ceil(BLOCK),
         });
     }

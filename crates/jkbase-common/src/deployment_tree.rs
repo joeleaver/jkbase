@@ -10,9 +10,6 @@ pub const VOLUMES_SIDECAR: &str = "_volumes.json";
 /// The sidecar carrying `[database]`.
 pub const DATABASE_SIDECAR: &str = "_database.json";
 
-/// Far above any sidecar a build writes; a larger one is a tenant's own and isn't read into memory.
-const SIDECAR_MAX: u64 = 1 << 20;
-
 /// A host-read sidecar of a deployment tree, only if it is a REGULAR file: a tenant-planted
 /// symlink (a raw deploy tarball keeps them) must not let the tier/rules/size decisions read a file
 /// outside the tree that the tenant can rewrite later. Activation refuses such trees; this
@@ -20,7 +17,7 @@ const SIDECAR_MAX: u64 = 1 << 20;
 pub fn read_tree_sidecar(deployment_dir: &Path, name: &str) -> Option<String> {
     let path = deployment_dir.join(name);
     let md = std::fs::symlink_metadata(&path).ok()?;
-    if !md.file_type().is_file() || md.len() > SIDECAR_MAX {
+    if !md.file_type().is_file() {
         return None;
     }
     std::fs::read_to_string(&path).ok()
@@ -63,8 +60,14 @@ pub fn deployment_is_dedicated(deployment_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// The `size_mib` that sidecar `name` asks for.
+/// The `size_mib` that sidecar `name` asks for. None in one far larger than any a build writes: that
+/// is a tenant's own, and not worth the memory.
 pub(crate) fn sidecar_size_mib(deployment_dir: &Path, name: &str) -> Option<u64> {
+    const MAX_LEN: u64 = 1 << 20;
+    let md = std::fs::symlink_metadata(deployment_dir.join(name)).ok()?;
+    if md.len() > MAX_LEN {
+        return None;
+    }
     json_sidecar(deployment_dir, name)?
         .get("size_mib")?
         .as_u64()
