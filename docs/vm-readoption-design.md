@@ -1,5 +1,8 @@
 # Zero-bounce continuity, phase 1: tenant VM re-adoption across a server restart
 
+> **Status (2026-12-31):** live since 2026-06-29.
+> The status written below is from when this was written.
+
 **Status:** design v2 (revised after adversarial review — see "Review outcome" at the end). Not yet
 implemented. Decided approach: *re-adopt + a dedicated runtime cgroup* (the review pushed us off
 `systemd-run --scope`, see §1). Goal: a `jkbase-server` upgrade/restart **keeps every tenant VM

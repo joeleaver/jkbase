@@ -219,7 +219,7 @@ choice by `Accept-Encoding` in `jkbase-routing/src/encoding.rs`. What the points
   pinning a hand-named file for a year, so a site should declare it. Use the planned header settings (card
   `cmr2j82ne00l3k4f31g1sivl7`), which also brings COOP/COEP.
 
-- A site's own headers (`[sites.<name>.headers]`, `[hosting.headers]`; README, "Response headers") travel
+- A site's own headers (`[sites.<name>.headers]`, `[hosting.headers]`; [guide/static-sites.md](guide/static-sites.md#response-headers)) travel
   in `_sites.json` and are checked and matched by `jkbase_routing::headers` for the VM and the edge alike,
   and the compare mode compares them. Caching headers are refused there; declaring long caching is still to
   come. `[hosting]` has no site folder, so its headers sit in a `default` entry whose folder is missing:

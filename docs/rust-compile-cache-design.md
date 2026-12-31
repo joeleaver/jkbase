@@ -1,5 +1,8 @@
 # Rust compile cache (warm `target/`)
 
+> **Status (2026-12-31):** live since 2026-12-14.
+> The status written below is from when this was written.
+
 Status: design, 2026-12-14. Card on the Overboard jkbase board.
 
 ## 1. Problem

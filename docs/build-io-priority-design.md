@@ -1,5 +1,7 @@
 # Builds yield the disk to tenants
 
+> **Status (2026-12-31):** live since 2026-12-15 (builds and operator work are capped with `io.max`).
+
 Status: implemented (`crates/jkbase-server/src/disk_io_priority.rs`, `crates/jkbase-common/src/disk_limits.rs`, `crates/jkbase-orch/src/host_io.rs`,
 `tools/join-ops-cgroup.sh`). Date: 2026-12-14; revised 2026-12-15 from iocost to an `io.max` cap
 after the md bitmap finding (§3.2).

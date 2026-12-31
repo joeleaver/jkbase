@@ -1,5 +1,7 @@
 # Function host-mediated outbound I/O — Design
 
+> **Status (2026-12-31):** live since June 2026: function outbound HTTP, egress rules and own-bucket access.
+
 > **Status (2026-06-20).** Locked product arc: make functions **parity-capable with servers** — same network
 > identity, same egress fence, first-class ingress routing — without dissolving the in-guest agent seam that
 > makes per-function policy + sandbox + observation free. This doc realizes the locked decisions; it does not
