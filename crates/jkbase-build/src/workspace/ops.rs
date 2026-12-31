@@ -87,8 +87,18 @@ pub(crate) fn symlink(c: &mut impl Charge, target: &Path, to: &Path) -> Result<(
     std::os::unix::fs::symlink(target, to).with_context(|| format!("symlink {}", to.display()))
 }
 
+/// What [`link_tree`] leaves out besides what no deployment ever holds.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct LeaveOut {
+    /// TOP-LEVEL names beginning with `_`: `dst` is the staged root.
+    pub control: bool,
+    /// Names beginning with `.`, at every level, but for the top-level `.well-known` (RFC 8615:
+    /// there to be fetched). `.env` and the like, in a folder nobody named for publishing.
+    pub dotfiles: bool,
+}
+
 /// Link the regular files of `src` (in the job's trees) into `dst`, skipping the build/VCS dirs,
-/// the manifest files and symlinks. With `guard`, a TOP-LEVEL entry whose name begins with `_`
+/// the manifest files and symlinks. With `out.control`, a TOP-LEVEL entry whose name begins with `_`
 /// is refused too: `dst` is then the staged ROOT, where the host's own `_`-prefixed control
 /// artifacts live (`_functions/`, `_routes.json`, `_servers/`, …). Without it a tenant whose
 /// site is the project root (`public = "."`) could smuggle a `_functions/<fn>.json` that
@@ -96,20 +106,27 @@ pub(crate) fn symlink(c: &mut impl Charge, target: &Path, to: &Path) -> Result<(
 /// P0-EGRESS-POLICY-HOST-RESOLVED). The agent's static server already refuses to SERVE
 /// `_`-prefixed top-level entries, so refusing them loses nothing legitimate; subdirectories
 /// (`_next/`) are fine.
-pub(crate) fn link_tree(c: &mut impl Charge, src: &Path, dst: &Path, guard: bool) -> Result<()> {
+pub(crate) fn link_tree(c: &mut impl Charge, src: &Path, dst: &Path, out: LeaveOut) -> Result<()> {
+    link_level(c, src, dst, out, true)
+}
+
+fn link_level(c: &mut impl Charge, src: &Path, dst: &Path, out: LeaveOut, top: bool) -> Result<()> {
     create_dir_all(c, dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if guard && name_str.starts_with('_') {
+        if out.control && top && name_str.starts_with('_') {
             warn!(entry = %name_str, "refusing a tenant `_`-prefixed top-level entry in the deployment root");
+            continue;
+        }
+        if out.dotfiles && name_str.starts_with('.') && !(top && name_str == ".well-known") {
             continue;
         }
         let ft = entry.file_type()?;
         if ft.is_dir() {
             if !EXCLUDED_DIRS.contains(&name_str.as_ref()) {
-                link_tree(c, &entry.path(), &dst.join(&name), false)?;
+                link_level(c, &entry.path(), &dst.join(&name), out, false)?;
             }
         } else if ft.is_file() && !EXCLUDED_FILES.contains(&name_str.as_ref()) {
             let to = dst.join(&name);
@@ -121,7 +138,8 @@ pub(crate) fn link_tree(c: &mut impl Charge, src: &Path, dst: &Path, guard: bool
     Ok(())
 }
 
-/// Move the files of `src` into `dst` with [`link_tree`]'s filter and guard: each file is
+/// Move the files of `src` into `dst` with [`link_tree`]'s filter, `guard` being its
+/// [`LeaveOut::control`]: each file is
 /// renamed (its bytes are already held), each directory made in `dst` charged. Both are in the
 /// job's trees, on one filesystem; what is filtered out stays in `src` for the caller to delete.
 pub(crate) fn move_tree(c: &mut impl Charge, src: &Path, dst: &Path, guard: bool) -> Result<()> {

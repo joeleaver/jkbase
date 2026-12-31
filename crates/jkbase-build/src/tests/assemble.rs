@@ -116,7 +116,11 @@ fn a_guarded_site_link_refuses_underscore_toplevel() {
     std::fs::write(src.join("index.html"), "hi").unwrap();
     std::fs::write(src.join("sub/_next/app.js"), "ok").unwrap();
 
-    ops::link_tree(&mut &*job, &src, &dst, true).unwrap();
+    let control = ops::LeaveOut {
+        control: true,
+        dotfiles: false,
+    };
+    ops::link_tree(&mut &*job, &src, &dst, control).unwrap();
 
     // Top-level `_`-prefixed tenant entries refused…
     assert!(
@@ -189,4 +193,89 @@ async fn intake_drops_ignored_paths_from_unfiltered_source() {
     );
 
     let _ = std::fs::remove_dir_all(&data);
+}
+
+/// Deploy `files` as the second build of project `p`, over a live deployment that holds `live`.
+/// The staged names at the top that aren't the host's, and the build's notes.
+async fn deploy_over(live: &[&str], files: &[(&str, &str)]) -> (Vec<String>, Vec<String>) {
+    use jkbase_control::store::Store;
+    let data = scratch_dir("jkb-root-site");
+    let src = data.join("src");
+    for (rel, content) in files {
+        let p = src.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, content).unwrap();
+    }
+    let project = data.join("hosting/p");
+    let v1 = project.join("deployments/v1");
+    std::fs::create_dir_all(&v1).unwrap();
+    for name in live {
+        std::fs::write(v1.join(name), "x").unwrap();
+    }
+    std::os::unix::fs::symlink(&v1, project.join("live")).unwrap();
+
+    let store = Store::open(&data.join("t.redb")).unwrap();
+    save_building_record(&store, "p", 2);
+    let mem = crate::build_mem_budget::BuildMemBudget::unlimited();
+    let deps = host_only_deps(&data, store, BuildNetwork::Offline, mem);
+    let (_lock_held, lock) = jkbase_control::api::DeployLockWitness::standalone();
+    let tar = tar_gz(&src);
+    let options = BuildOptions::default();
+    let staged = run_project_build("p".into(), 2, tar, options, deps.clone(), lock)
+        .await
+        .unwrap();
+    let mut names: Vec<String> = std::fs::read_dir(&staged)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| !n.starts_with('_'))
+        .collect();
+    names.sort();
+    assert!(!staged.join("web/.env").exists(), "at every level");
+    let notes = deps.store.get_build("p", 2).unwrap().unwrap().notes;
+    drop(deps);
+    let _ = std::fs::remove_dir_all(&data);
+    (names, notes)
+}
+
+/// Only what the project says is published: its folder if it is nothing but files, and then
+/// without the dotfiles. A project that stops publishing hears of it, once. The target here is a
+/// database, which builds nothing.
+#[tokio::test]
+async fn a_project_folder_is_published_only_when_it_is_the_site() {
+    let source = |toml| {
+        [
+            ("jkbase.toml", toml),
+            ("index.html", "hi"),
+            ("s.rhype", "type A {}"),
+            (".env", "A=1"),
+            ("web/.env", "A=1"),
+            ("web/app.js", "ok"),
+            (".well-known/security.txt", "ok"),
+        ]
+    };
+    let db = "[database]\nschema = \"s.rhype\"\n";
+
+    let (served, notes) = deploy_over(&["index.html"], &source("[project]\nname = \"p\"\n")).await;
+    assert_eq!(served, [".well-known", "index.html", "s.rhype", "web"]);
+    assert!(notes.is_empty(), "{notes:?}");
+
+    let (served, notes) = deploy_over(&["index.html", "_routes.json"], &source(db)).await;
+    assert!(served.is_empty(), "{served:?}");
+    assert!(
+        notes.len() == 1 && notes[0].contains("[hosting]"),
+        "{notes:?}"
+    );
+
+    let (served, notes) = deploy_over(&["_routes.json"], &source(db)).await;
+    assert!(
+        served.is_empty() && notes.is_empty(),
+        "{served:?} {notes:?}"
+    );
+
+    let named = format!("{db}[hosting]\npublic = \"web\"\n");
+    let mut files = source(&named).to_vec();
+    files.retain(|(name, _)| *name != "web/.env");
+    let (served, notes) = deploy_over(&["index.html"], &files).await;
+    assert_eq!(served, ["app.js"]);
+    assert!(notes.is_empty(), "{notes:?}");
 }

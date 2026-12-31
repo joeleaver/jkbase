@@ -43,6 +43,17 @@ pub(super) fn seed_targets(
     }
 }
 
+/// Tell the tenant `note` once the build has succeeded.
+pub(super) fn add_note(store: &Store, project_id: &str, build_id: u64, note: String) {
+    if let Ok(Some(mut r)) = store.get_build(project_id, build_id) {
+        r.notes.push(note);
+        r.updated_at = now();
+        if let Err(e) = store.save_build(&r) {
+            warn!(project_id, build_id, error = %e, "failed to add a note to the build");
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // one record mutation: identity + change + log
 pub(super) async fn update_target(
     deps: &BuildDeps,

@@ -385,7 +385,7 @@ fn a_symlinked_data_dir_still_owns_canonicalized_paths() {
         .unwrap()
         .unwrap();
     let staged_site = job.staged().join("_site_main");
-    ops::link_tree(&mut c, &site, &staged_site, false).unwrap();
+    ops::link_tree(&mut c, &site, &staged_site, Default::default()).unwrap();
     assert!(staged_site.join("index.html").exists());
     let db = job.staged().join("_database");
     ops::create_dir_all(&mut c, &db).unwrap();

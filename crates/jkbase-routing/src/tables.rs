@@ -231,6 +231,7 @@ impl From<SiteWithoutHeaders> for ResolvedSite {
             domain: s.domain,
             headers: Default::default(),
             built: false,
+            unnamed: false,
         }
     }
 }

@@ -15,9 +15,13 @@ spa = true   # client-side routing: fall back to index.html
 jkbase deploy        # live at https://my-app.jkbase.app/
 ```
 
-**Always set `public`** to the folder that holds only what you want published. It defaults to `.`: everything you
-upload, source code and `jkbase.toml` included, can then be downloaded by anyone. A project with no `[hosting]`,
-no `[sites.*]` and no `[servers.*]` (functions only, say) gets that default too.
+**Set `public`** to the folder that holds only what you want published. Everything in it can be downloaded by
+anyone, except `jkbase.toml`, a `Dockerfile`, and `.git`, `node_modules` and `target` folders.
+
+**Without `public`**, the project folder itself is served only if `jkbase.toml` declares nothing else that runs or
+serves: no servers, functions, database, volumes, `[l4.*]` ports, `[mail]` or `[storage]`. Files and folders whose
+names start with a dot (`.env`) are then left out, apart from `/.well-known`. A project that declares anything
+else and names no `public` has no static files: a path nothing else answers gets `404`.
 
 ## How files are served
 

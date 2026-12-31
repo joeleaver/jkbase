@@ -8,6 +8,8 @@ use super::{EgressPolicy, HeadersConfig, rel_within};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct HostingConfig {
+    /// The folder served at `/`. Omitted, the project folder is, if the project declares nothing
+    /// else that runs or serves; with anything else, no files are.
     pub public: Option<String>,
     pub spa: Option<bool>,
     /// Project-default PUBLIC-egress policy for every function that omits its own
@@ -129,6 +131,10 @@ pub struct ResolvedSite {
     /// shape (it's a build-time concern), so it is skipped when serializing.
     #[serde(default, skip)]
     pub built: bool,
+    /// True when `public` is the project folder because nothing named one: it is served without
+    /// its dotfiles, which nobody said to publish. Build-time only, like [`Self::built`].
+    #[serde(default, skip)]
+    pub unnamed: bool,
 }
 
 #[cfg(test)]

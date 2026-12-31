@@ -167,43 +167,74 @@ impl ProjectConfig {
                     .as_deref()
                     .map(str::trim)
                     .is_some_and(|b| !b.is_empty()),
+                unnamed: false,
             });
         }
 
         if sites.is_empty() {
-            // Synthesize a default static site from [hosting]. With NO [hosting] AND no
-            // [sites], a SERVER app (declares [servers]) has no static site of its own —
-            // every path is routed to the container, and defaulting `public` to "."
-            // would package the entire source tree as a static image. A static-only
-            // deploy (no servers) keeps the zero-config default: serve the repo root.
-            let synthesize = self.hosting.is_some() || self.servers.is_empty();
-            if synthesize {
-                let public = self
-                    .hosting
-                    .as_ref()
-                    .and_then(|h| h.public.as_deref())
-                    .unwrap_or(".")
-                    .to_string();
-                let spa = self.hosting.as_ref().and_then(|h| h.spa).unwrap_or(false);
-                sites.push(ResolvedSite {
-                    name: "default".to_string(),
-                    public,
-                    spa,
-                    prefix: "/".to_string(),
-                    domain: None,
-                    headers: self
-                        .hosting
-                        .as_ref()
-                        .map(|h| h.headers.clone())
-                        .unwrap_or_default(),
-                    built: false,
-                });
-            }
+            sites.extend(self.default_site());
         }
 
         // Sort by prefix length descending (longest match first)
         sites.sort_by_key(|s| std::cmp::Reverse(s.prefix.len()));
         sites
+    }
+
+    /// The one site of a project without `[sites.*]`: the folder `[hosting] public` names.
+    /// Unnamed, it is the project folder itself, and only for a project that declares nothing
+    /// else ([`Self::is_only_files`]): any other project's folder is its source code, which must
+    /// be published by name or not at all.
+    fn default_site(&self) -> Option<ResolvedSite> {
+        let hosting = self.hosting.as_ref();
+        let named = hosting.and_then(|h| h.public.clone());
+        let unnamed = named.is_none();
+        if unnamed && !self.is_only_files() {
+            return None;
+        }
+        Some(ResolvedSite {
+            name: "default".to_string(),
+            public: named.unwrap_or_else(|| ".".to_string()),
+            spa: hosting.and_then(|h| h.spa).unwrap_or(false),
+            prefix: "/".to_string(),
+            domain: None,
+            headers: hosting.map(|h| h.headers.clone()).unwrap_or_default(),
+            built: false,
+            unnamed,
+        })
+    }
+
+    /// Whether the project declares nothing that runs or serves besides static files. Every key
+    /// is named here, so that a new one can't be added without deciding what it is.
+    fn is_only_files(&self) -> bool {
+        let Self {
+            functions,
+            servers,
+            database,
+            volumes,
+            l4,
+            mail,
+            storage,
+            // About the project or its static files.
+            project: _,
+            routes: _,
+            hosting: _,
+            sites: _,
+            domains: _,
+            build: _,
+        } = self;
+        functions.is_empty()
+            && servers.is_empty()
+            && l4.is_empty()
+            && database.is_none()
+            && volumes.is_none()
+            && mail.is_none()
+            && storage.is_none()
+    }
+
+    /// Whether nothing is served as files because no folder is named, where one may be expected:
+    /// `[hosting]` is there, or no server is. A deploy that stops serving files says so by this.
+    pub fn lacks_named_site(&self) -> bool {
+        (self.hosting.is_some() || self.servers.is_empty()) && self.resolved_sites().is_empty()
     }
 
     /// True when the deploy serves more than one named site (so each site's
@@ -229,10 +260,11 @@ impl ProjectConfig {
     /// the headers drops it and serves the root as ever.
     pub fn sites_json(&self) -> Option<String> {
         let headers = self.hosting.as_ref().is_some_and(|h| !h.headers.is_empty());
-        if self.sites.is_empty() && !headers {
+        let sites = self.resolved_sites();
+        if sites.is_empty() || self.sites.is_empty() && !headers {
             return None;
         }
-        serde_json::to_string_pretty(&self.resolved_sites()).ok()
+        serde_json::to_string_pretty(&sites).ok()
     }
 
     /// `_domains.json` sidecar (legacy domain aliases), or `None`.
@@ -466,6 +498,56 @@ mod tests {
         let sites = with_hosting.resolved_sites();
         assert_eq!(sites.len(), 1);
         assert_eq!(sites[0].public, "./public");
+    }
+
+    #[test]
+    fn the_project_folder_is_a_site_only_when_named_or_nothing_else_is_declared() {
+        // What is declared, and the folder that is served (`None`: no site).
+        let cases = [
+            ("", Some(".")),
+            ("domains = [\"example.com\"]", Some(".")),
+            ("[project]\nname = \"x\"\nignore = [\"a\"]", Some(".")),
+            ("[build.repo]\nurl = \"u\"", Some(".")),
+            ("[hosting]", Some(".")),
+            ("[hosting]\nspa = true", Some(".")),
+            ("[functions.f]\nsource = \"f\"", None),
+            ("[servers.s]\nport = 3000", None),
+            ("[database]\nschema = \"s.rhype\"", None),
+            ("[volumes]\nsize = \"1GiB\"", None),
+            ("[l4.voice]\nproto = \"udp\"\nguest_port = 9987", None),
+            ("[mail.inbound]\nroute = \"/m\"\nrecipients = [\"*\"]", None),
+            ("[storage.public]\nassets = [\"\"]", None),
+        ];
+        let folder = |toml: &str| {
+            let cfg = ProjectConfig::parse(toml).unwrap_or_else(|e| panic!("{toml}: {e:#}"));
+            let sites = cfg.resolved_sites();
+            assert!(sites.len() < 2 && !cfg.is_multi_site(), "{toml}");
+            sites.first().map(|s| (s.public.clone(), s.unnamed))
+        };
+        for (toml, want) in cases {
+            let want = want.map(|w| (w.to_string(), true));
+            assert_eq!(folder(toml), want, "{toml}");
+            if want.is_some() {
+                continue;
+            }
+            // `[hosting]` alone names no folder, whatever else it sets.
+            for hosting in ["", "spa = true", "function_egress = false"] {
+                let with = format!("{toml}\n[hosting]\n{hosting}\n");
+                assert_eq!(folder(&with), None, "{with}");
+                assert!(ProjectConfig::parse(&with).unwrap().lacks_named_site());
+            }
+            let headers = format!("{toml}\n[hosting.headers]\n\"X-A\" = \"b\"\n");
+            let cfg = ProjectConfig::parse(&headers).unwrap();
+            assert!(cfg.sites_json().is_none(), "no table of no sites: {toml}");
+            // A named one is served beside anything, the project folder too.
+            for public in [".", "./public"] {
+                let with = format!("{toml}\n[hosting]\npublic = \"{public}\"\n");
+                assert_eq!(folder(&with), Some((public.to_string(), false)), "{with}");
+                assert!(!ProjectConfig::parse(&with).unwrap().lacks_named_site());
+            }
+        }
+        let server = ProjectConfig::parse("[servers.s]\nport = 3000").unwrap();
+        assert!(!server.lacks_named_site(), "never had one");
     }
 
     #[test]

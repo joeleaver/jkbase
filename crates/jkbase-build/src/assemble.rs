@@ -2,6 +2,7 @@
 //! and committed static site content, every write charged to the job (`workspace`).
 
 use super::manifest::resolve_in_source;
+use super::workspace::ops::LeaveOut;
 use super::workspace::{Charge, ops};
 use anyhow::{Context, Result};
 use jkbase_common::config::{ProjectConfig, resolve_egress};
@@ -98,7 +99,8 @@ pub(super) fn assemble_sites(
             let site_dir = resolve_in_source(src_dir, &site.public, "site public dir")
                 .with_context(|| format!("site '{}'", site.name))?;
             if let Some(dir) = site_dir.filter(|d| d.is_dir()) {
-                ops::link_tree(c, &dir, &staged.join(format!("_site_{}", site.name)), false)?;
+                let to = staged.join(format!("_site_{}", site.name));
+                ops::link_tree(c, &dir, &to, LeaveOut::default())?;
             }
         }
     } else if let Some(site) = sites.first() {
@@ -112,8 +114,34 @@ pub(super) fn assemble_sites(
         if let Some(site_dir) = site_dir.filter(|d| d.is_dir()) {
             // Single-site content lands in the staged ROOT alongside the host's `_`-prefixed
             // control artifacts — guard against a tenant clobbering them (review B-1).
-            ops::link_tree(c, &site_dir, staged, true)?;
+            let out = LeaveOut {
+                control: true,
+                dotfiles: site.unnamed,
+            };
+            ops::link_tree(c, &site_dir, staged, out)?;
         }
     }
     Ok(())
+}
+
+/// The note for a deploy that serves no files where the project may expect some: `live`, the
+/// deployment it replaces, serves some from its root, or `[hosting]` says how to serve them. Every
+/// other deploy of such a project gets none: there is nothing it lost.
+pub(super) fn no_site_note(config: &ProjectConfig, live: &Path) -> Option<String> {
+    if !config.lacks_named_site() {
+        return None;
+    }
+    // Beside the root site's files a deployment holds only the host's `_` entries.
+    let had_one = std::fs::read_dir(live).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|e| !e.file_name().to_string_lossy().starts_with('_'))
+    });
+    let configured =
+        (config.hosting.as_ref()).is_some_and(|h| h.spa.is_some() || !h.headers.is_empty());
+    (had_one || configured).then(|| {
+        "this deploy serves no static files: a project that declares more than static files names \
+         the folder to serve, as `public` under `[hosting]` in jkbase.toml"
+            .to_string()
+    })
 }
