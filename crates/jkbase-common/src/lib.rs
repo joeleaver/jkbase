@@ -11,6 +11,8 @@ pub mod copy_check;
 /// definition used by both the `jkbase db proxy` sidecar (encode) and the edge (parse),
 /// so client and server can never drift on a security seam.
 pub mod db_preamble;
+/// What a deployment tree says about the VMs and disks it needs.
+pub mod deployment_tree;
 /// The cap on low-priority work's disk I/O, and the device it is set on (Linux sysfs).
 pub mod disk_backup;
 #[cfg(unix)]
@@ -52,6 +54,8 @@ pub mod disk_check;
 /// The mail disks that restores replaced. Unix-only like [`storage`], which counts them.
 #[cfg(unix)]
 pub mod kept_mail_disks;
+/// The size of a VM's metadata image, before it is written.
+pub mod metadata_image;
 #[cfg(unix)]
 pub mod static_copies;
 pub mod static_edge_switch;

@@ -6,6 +6,7 @@ use super::{ImageContent, LayerPlan, StorageBinding, is_real, read_regular};
 use anyhow::{Context, Result, ensure};
 use jkbase_common::config::{DbReachFacts, L4Facts, PlatformEgress};
 use jkbase_common::layers::RuntimeLayers;
+use jkbase_common::metadata_image::HEADROOM_MIB;
 use jkbase_orch::build_image::build_ro_ext4_from_dir;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -221,7 +222,8 @@ pub fn build_metadata_image_with(
         write_fresh(&stage.join(L4Facts::FILE), &serde_json::to_vec_pretty(l4)?)?;
     }
 
-    build_ro_ext4_from_dir(&stage, &tmp_img, 8, jkbase_orch::host_io::IoClass::Service)
+    let class = jkbase_orch::host_io::IoClass::Service;
+    build_ro_ext4_from_dir(&stage, &tmp_img, HEADROOM_MIB, class)
         .with_context(|| format!("mkfs metadata image for {}", out.display()))?;
 
     // Publish atomically: one rename of the finished image (with both control files

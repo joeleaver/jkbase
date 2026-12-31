@@ -131,9 +131,9 @@ pub(crate) fn mount_data_disk(device: Option<&str>) -> Option<std::io::Result<st
 }
 
 /// Grow the mounted data-disk ext4 online to fill its device. The host only ever extends the
-/// backing device when `[database].size` is raised — growing the filesystem is the guest's job,
-/// because the host must never parse a guest filesystem. A no-op when the fs already fills the
-/// device (the kernel returns early).
+/// backing device when `[volumes].size` or `[database].size` is raised — growing the filesystem is
+/// the guest's job, because the host must never parse a guest filesystem. A no-op when the fs
+/// already fills the device (the kernel returns early).
 pub(crate) fn grow_data_fs(device: &str, mountpoint: &str) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     const BLKGETSIZE64: u32 = 0x8008_1272; // _IOR(0x12, 114, u64)

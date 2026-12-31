@@ -209,8 +209,10 @@ Run every command as the server's user (root in production).
       [database]
       size = "5GiB"
       ```
+
+      If it sets `[volumes] size` too, a co-located database's disk gets the sum of both.
     - The project's storage quota (16 GiB by default) must have room for all its disks at full size, and its files. If it hasn't,
-      the disk is made smaller **without a word**. Raise it before the deploy, with the server's admin token in
+      the disk is made smaller **without a word** (only a project that sets `[volumes] size` has its deploy refused instead). Raise it before the deploy, with the server's admin token in
       `JKBASE_ADMIN_TOKEN`:
 
       ```bash
