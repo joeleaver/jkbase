@@ -83,7 +83,7 @@ fn the_survey_is_exactly_what_the_unpack_charges() {
     assert_eq!(w.charged(), survey.unpack);
 
     let mut l = TargetWrites::new(job.clone(), u64::MAX);
-    ops::link_tree(&mut l, &dest, &job.workspace().join("x/input"), false).unwrap();
+    ops::link_tree(&mut l, &dest, &job.workspace().join("x/input"), Default::default()).unwrap();
     assert!(
         l.charged() <= survey.link + 2 * BLOCK,
         "{} > {}",

@@ -1,7 +1,6 @@
 //! What a backend may believe about its client: the verified [`ClientInfo`], and the request
 //! headers rebuilt so every client-identity header is the proxy's, never the wire's.
 
-use crate::SITE_HEADER;
 use jkbase_common::cdn::ORIGIN_SECRET_HEADER;
 
 /// The verified facts about a client connection that a backend cannot otherwise learn: who
@@ -29,7 +28,7 @@ pub struct ClientInfo {
 
 /// Headers that name the CLIENT. The proxy is the sole authority for every one of them — a client
 /// can set any of these on the wire, so an inbound copy is unauthenticated and must never reach a
-/// backend (the same discipline [`SITE_HEADER`] already gets).
+/// backend (the same discipline [`PLATFORM_PREFIX`] gets).
 pub(crate) const CLIENT_IDENTITY_HEADERS: [&str; 14] = [
     // The four the proxy STAMPS.
     "x-forwarded-for",
@@ -59,6 +58,12 @@ pub(crate) const CLIENT_IDENTITY_HEADERS: [&str; 14] = [
     "x-envoy-external-address",
 ];
 
+/// Every header that begins so is the platform's word to an app: which site a request is for
+/// ([`crate::SITE_HEADER`]), that the scheduler or the mail host sent it (`x-jkbase-trigger`). Those
+/// dial the VM themselves; what comes in here is a client's, so none of its own may pass. The whole
+/// prefix, so that a header added later is covered before anyone thinks of it.
+const PLATFORM_PREFIX: &str = "x-jkbase-";
+
 /// Lowercase and fold `_` to `-`. CGI-style environments (WSGI, CGI, nginx with
 /// `underscores_in_headers on`) fold the other way, so `X_Forwarded_For` and `X-Forwarded-For`
 /// collapse to one `HTTP_X_FORWARDED_FOR` key and the attacker's copy can win the collision.
@@ -66,22 +71,36 @@ pub(crate) fn fold_underscores(name: &str) -> String {
     name.to_ascii_lowercase().replace('_', "-")
 }
 
-/// Drop any `Connection` token that names a header the PROXY is authoritative for, keeping the
-/// rest (notably `upgrade`, which the WebSocket handshake needs). Returns `None` when nothing
-/// legitimate remains, so the header is omitted entirely rather than sent empty.
-pub(crate) fn sanitize_connection(
+/// Drop any token of a list of header names (`Connection`, `Trailer`) that names a header the
+/// PROXY is authoritative for, keeping the rest (notably `upgrade`, which the WebSocket handshake
+/// needs). Returns `None` when nothing legitimate remains, so the header is omitted entirely
+/// rather than sent empty.
+fn without_reserved(value: &hyper::header::HeaderValue) -> Option<hyper::header::HeaderValue> {
+    kept_tokens(value, |t| !is_reserved(t))
+}
+
+/// The protocols of an `Upgrade` that don't carry HTTP themselves. Past a 101 the proxy only
+/// moves bytes, so an app is offered no protocol with request headers of its own; it answers over
+/// HTTP/1.1 instead (RFC 9110 §7.8), where the proxy stands for every header. A WebSocket has none.
+fn without_http(value: &hyper::header::HeaderValue) -> Option<hyper::header::HeaderValue> {
+    kept_tokens(value, |t| {
+        // By how they begin: each has versions and drafts (`h2c-14`, `HTTP/2.0`).
+        let t = t.to_ascii_lowercase();
+        !["h2", "h3", "http", "spdy", "tls", "ssl"]
+            .iter()
+            .any(|p| t.starts_with(p))
+    })
+}
+
+fn kept_tokens(
     value: &hyper::header::HeaderValue,
+    keep: impl Fn(&str) -> bool,
 ) -> Option<hyper::header::HeaderValue> {
     let raw = value.to_str().ok()?;
     let kept: Vec<&str> = raw
         .split(',')
         .map(|t| t.trim())
-        .filter(|t| {
-            !t.is_empty() && {
-                let f = fold_underscores(t);
-                f != SITE_HEADER && !CLIENT_IDENTITY_HEADERS.contains(&f.as_str())
-            }
-        })
+        .filter(|t| !t.is_empty() && keep(t))
         .collect();
     if kept.is_empty() {
         return None;
@@ -89,8 +108,10 @@ pub(crate) fn sanitize_connection(
     hyper::header::HeaderValue::from_str(&kept.join(", ")).ok()
 }
 
-pub(crate) fn is_client_identity_header(name: &str) -> bool {
-    CLIENT_IDENTITY_HEADERS.contains(&fold_underscores(name).as_str())
+/// Whether the proxy or the platform is the sole authority for the header `name`.
+pub(crate) fn is_reserved(name: &str) -> bool {
+    let name = fold_underscores(name);
+    name.starts_with(PLATFORM_PREFIX) || CLIENT_IDENTITY_HEADERS.contains(&name.as_str())
 }
 
 /// RFC 7239 node identifier: an IPv6 literal must be bracketed AND quoted, because the bare form
@@ -142,9 +163,7 @@ pub(crate) fn build_forward_headers(
         if drop_host && name == "host" {
             continue;
         }
-        // SITE_HEADER goes through the SAME underscore folding as the identity headers — it is
-        // the identical CGI-folding class, and the proxy is equally the sole authority for it.
-        if fold_underscores(name) == SITE_HEADER || is_client_identity_header(name) {
+        if is_reserved(name) {
             continue;
         }
         // `Connection` names the headers that are hop-by-hop FOR THIS HOP, and RFC 7230 §6.1 says
@@ -157,13 +176,16 @@ pub(crate) fn build_forward_headers(
         //
         // Sanitized rather than dropped: `Connection: upgrade` is load-bearing for the WebSocket
         // handshake, so only tokens naming a header we are authoritative for are removed.
-        if name == "connection" {
-            if let Some(v) = sanitize_connection(value) {
-                out.append(key.clone(), v);
-            }
-            continue;
+        //
+        // `Trailer` for the same names: hyper passes on the trailers it announces and no others.
+        let value = match name {
+            "connection" | "trailer" => without_reserved(value),
+            "upgrade" => without_http(value),
+            _ => Some(value.clone()),
+        };
+        if let Some(value) = value {
+            out.append(key.clone(), value);
         }
-        out.append(key.clone(), value.clone());
     }
 
     // An IP's Display output is always a valid header value, but take the fallible path anyway:

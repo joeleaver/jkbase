@@ -102,7 +102,8 @@ guest_port = 9987                # REQUIRED
 
 A key or table the platform doesn't know is **ignored without a word**, so a typo such as `spaa = true` does
 nothing. The exceptions are `[volumes]`, `[mail]`, `[mail.inbound]`, `[mail.events]` and `[storage]`, where an
-unknown key is refused.
+unknown key is refused. An unknown key or table at the top level also keeps the project folder from being served as a
+[default site](static-sites.md), and the deploy says so.
 
 ## Top level and `[project]`
 
@@ -114,12 +115,13 @@ unknown key is refused.
 
 ## `[hosting]` and `[sites.<name>]`
 
-With no `[sites.*]`, `[hosting]` makes one site at `/`. A project with no `[hosting]`, no `[sites.*]` and no
-`[servers.*]` also gets that default site. See [Static sites](static-sites.md).
+With no `[sites.*]`, `[hosting] public` makes one site at `/`. Without `public`, the project folder is that site
+only if the project declares nothing else that runs or serves; otherwise there is no site. See
+[Static sites](static-sites.md).
 
 | Key | Default | Meaning |
 |---|---|---|
-| `public` | `.` under `[hosting]`; required for a committed `[sites.*]` | Folder to serve |
+| `public` | `[hosting]`: see above. Required for a committed `[sites.*]` | Folder to serve |
 | `spa` | `false` | Serve `index.html` for unknown non-asset paths |
 | `headers` | none | Response headers, `[….headers]` and `[….headers."/path"]` |
 | `function_egress` (`[hosting]` only) | open | `false` or a host list: ceiling for functions |

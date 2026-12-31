@@ -1,6 +1,6 @@
 use super::*;
 use crate::body::ActivityBody;
-use crate::headers::{build_forward_headers, forwarded_node, is_client_identity_header};
+use crate::headers::{build_forward_headers, forwarded_node, is_reserved};
 use http_body_util::BodyExt;
 use hyper::body::{Body, Bytes, Frame};
 use std::task::{Context, Poll};
@@ -259,11 +259,11 @@ fn host_is_dropped_only_for_ip_addressed_backends() {
 
 #[test]
 fn identity_header_match_is_case_insensitive() {
-    assert!(is_client_identity_header("X-Forwarded-For"));
-    assert!(is_client_identity_header("x-real-ip"));
-    assert!(is_client_identity_header("FORWARDED"));
-    assert!(!is_client_identity_header("x-forwarded-for-real"));
-    assert!(!is_client_identity_header("user-agent"));
+    assert!(is_reserved("X-Forwarded-For"));
+    assert!(is_reserved("x-real-ip"));
+    assert!(is_reserved("FORWARDED"));
+    assert!(!is_reserved("x-forwarded-for-real"));
+    assert!(!is_reserved("user-agent"));
 }
 
 #[test]

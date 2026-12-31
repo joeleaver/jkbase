@@ -106,7 +106,8 @@ The body is the message exactly as received (`Content-Type: message/rfc822`, not
 | `Jkbase-Mail-Timestamp` | Unix seconds when this request was signed. |
 | `Jkbase-Signature` | `v1=<hex>` |
 
-It also carries `x-jkbase-trigger: mail`. A hibernating app is woken for it.
+It also carries `x-jkbase-trigger: mail`, which a request from outside can't: jkbase removes every `x-jkbase-*`
+header from those. A hibernating app is woken for it.
 
 The envelope sender is not proof of who wrote: check `Jkbase-Mail-Auth` before trusting a sender. Treat the
 message itself as untrusted input.

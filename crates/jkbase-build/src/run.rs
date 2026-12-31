@@ -6,12 +6,12 @@
 
 use super::BuildDeps;
 use super::admission::tenant_key;
-use super::assemble::{assemble_sites, render_sidecars, write_sidecars};
+use super::assemble::{assemble_sites, no_site_note, render_sidecars, write_sidecars};
 use super::host_writes::VmPool;
 use super::job_need::{Planned, job_need};
 use super::manifest::{stage_db_file, validate_manifest};
 use super::now;
-use super::progress::{seed_targets, update_target};
+use super::progress::{add_note, seed_targets, update_target};
 use super::targets::{TargetSpec, enumerate_targets, target_tag};
 use super::vm_build::{BuiltTarget, build_one_target_inner};
 use super::workspace::unpack::{Survey, survey, unpack_tar_gz};
@@ -237,6 +237,11 @@ async fn run_inner(
     };
     job.settle(targets_files);
     let Plan { config, specs, .. } = plan;
+    // Before any target writes to the record.
+    let live = deps.deploy_dir.join(project_id).join("live");
+    if let Some(note) = no_site_note(&config, &live) {
+        add_note(&deps.store, project_id, build_id, note);
+    }
     let config = Arc::new(config);
     let src_dir = job.workspace().join("src");
 
