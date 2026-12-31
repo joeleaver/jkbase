@@ -53,6 +53,7 @@ fn limits_are_not_lowered_over_leftovers() {
         state: read_only("state"),
         mem: read_only("mem"),
         size: 1 << 20,
+        kept: None,
     };
     assert!(jail.settle_with(Some(files)).is_err());
     let max = std::fs::read_to_string(jail.layout.cgroup_dir.join("memory.max"));

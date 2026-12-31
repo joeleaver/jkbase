@@ -44,7 +44,7 @@ mod ram;
 mod snapshots;
 mod staging;
 pub use config::{ApiSocket, JailConfig};
-pub(super) use ram::Raised;
+pub(super) use ram::{BESIDES_GUEST, Raised};
 
 /// Uids below this belong to the system, to people, or to build VMs.
 const FIRST_UID: u32 = 100_001;

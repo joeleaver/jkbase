@@ -5,7 +5,8 @@
 //!   create nothing beside them (the directory is root's), its cgroup is charged for every page, and the
 //!   tmpfs has a size. A reader takes the length once, and no other than a whole snapshot's.
 //! - **P0-JAIL-RAM-2** Its limits are raised by that size for one snapshot. They come down only when the
-//!   files are empty: lowered over a full one, the kernel would kill the VM.
+//!   files are empty: lowered over a full one, the kernel would kill the VM. Until both is done the
+//!   host's memory counts as promised ([`Room`]).
 
 use super::clear::Dir;
 use crate::vm::snapshot::{Room, Sizes};
@@ -24,7 +25,7 @@ const STATE: &str = "state";
 const MEM: &str = "mem";
 /// What a snapshot may take beyond the guest's memory. Never change it while VMs may run that
 /// were started with another: by it a reader tells how large the guest is.
-pub(super) const BESIDES_GUEST: u64 = 64 << 20;
+pub(in crate::vm) const BESIDES_GUEST: u64 = 64 << 20;
 /// The directory and the two files, with a little to spare.
 const INODES: u32 = 8;
 
@@ -35,6 +36,8 @@ pub(super) struct RamFiles {
     pub(super) mem: File,
     /// Of the tmpfs, as the kernel says.
     pub(super) size: u64,
+    /// Of a snapshot whose end failed: until a later one's doesn't, or the VM is gone.
+    pub(super) kept: Option<Room>,
 }
 
 impl RamFiles {
@@ -85,7 +88,12 @@ impl RamFiles {
         let (Some(state), Some(mem)) = (open(STATE)?, open(MEM)?) else {
             return Ok(None);
         };
-        Ok(Some(Self { state, mem, size }))
+        Ok(Some(Self {
+            state,
+            mem,
+            size,
+            kept: None,
+        }))
     }
 
     /// Give the RAM back. Blocks for as long as the kernel needs to free it.
@@ -130,8 +138,9 @@ pub(in crate::vm) struct Raised(Option<Held>);
 #[derive(Debug)]
 struct Held {
     /// The cgroup's files, opened: when the VM is dead, the next one's of the same name isn't touched.
-    limits: Vec<(File, u64)>,
-    _room: Room,
+    limits: [(File, u64); 2],
+    /// `None` only once it is given back or kept.
+    room: Option<Room>,
     /// Last, so whoever gets them next finds them empty and the limits as they were.
     files: OwnedMutexGuard<RamFiles>,
 }
@@ -148,16 +157,17 @@ impl Raised {
         // The VMM may have put something there since.
         files.truncate()?;
         let size = files.size;
-        let mut held = Held {
-            limits: Vec::new(),
-            _room: room,
-            files,
-        };
-        for (name, normal) in limits {
+        let open = |(name, normal)| {
             let file = File::options().write(true).open(leaf.join(name));
             let file = file.with_context(|| format!("open the jail's {name}"))?;
-            held.limits.push((file, normal));
-        }
+            anyhow::Ok((file, normal))
+        };
+        let [ram, swap] = limits;
+        let mut held = Held {
+            limits: [open(ram)?, open(swap)?],
+            room: Some(room),
+            files,
+        };
         for (file, normal) in &mut held.limits {
             let raised = normal.checked_add(size).context("a limit out of range")?;
             set(file, raised).context("raise the jail's limits for a snapshot")?;
@@ -203,20 +213,34 @@ impl Drop for Raised {
     }
 }
 
-impl Drop for Held {
-    fn drop(&mut self) {
+impl Held {
+    /// Whether nothing is left of the snapshot.
+    fn give_back(&mut self) -> bool {
         if let Err(e) = self.files.truncate() {
             error!(error = %format!("{e:#}"), "a jail's limits stay raised");
-            return;
+            return false;
         }
+        let mut lowered = true;
         for (file, normal) in &mut self.limits {
             match set(file, *normal) {
                 // The cgroup went with the VM.
                 Err(e) if e.raw_os_error() == Some(libc::ENODEV) => {}
-                Err(e) => error!(error = %e, "a jail's limit stays raised"),
+                Err(e) => {
+                    error!(error = %e, "a jail's limit stays raised");
+                    lowered = false;
+                }
                 Ok(()) => {}
             }
         }
+        lowered
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let done = self.give_back();
+        let room = self.room.take();
+        self.files.kept = room.filter(|_| !done);
     }
 }
 

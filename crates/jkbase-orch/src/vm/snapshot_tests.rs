@@ -62,6 +62,7 @@ fn another_process_can_write_a_staged_file() {
 
 #[test]
 fn snapshots_share_the_ram_that_is_free() {
+    assert_eq!(Room::needed(128), (128 << 20) + BESIDES_GUEST);
     let promised = AtomicU64::new(0);
     let free = RAM_KEPT + 5 * MIB;
     let first = Room::within(3 * MIB, free, &promised);

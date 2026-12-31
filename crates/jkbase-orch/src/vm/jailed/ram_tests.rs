@@ -17,6 +17,7 @@ pub(in crate::vm::jailed) fn files_in(dir: &Path, size: u64) -> RamFiles {
         state: open(STATE),
         mem: open(MEM),
         size,
+        kept: None,
     }
 }
 
@@ -83,16 +84,27 @@ fn limits_stay_raised_over_files_that_cant_be_emptied() {
         state: read_only(STATE),
         mem: read_only(MEM),
         size: 500,
+        kept: None,
     }));
     let open = |name| File::options().write(true).open(dir.path().join(name));
     drop(Held {
-        limits: vec![(open("memory.max").unwrap(), 1000)],
-        _room: Room::unchecked(),
+        limits: LIMITS.map(|(name, normal)| (open(name).unwrap(), normal)),
+        room: Some(Room::unchecked()),
         files: files.clone().try_lock_owned().unwrap(),
     });
     assert_eq!(said(dir.path()), ["", ""]);
+    let kept = || files.try_lock().unwrap().kept.is_some();
+    assert!(kept(), "the RAM is still used");
     assert!(raise(&files, dir.path()).is_err(), "nor raised again");
+    assert!(kept());
     assert_eq!(said(dir.path()), ["", ""]);
+    // Once it can be emptied, the next one's end gives both back.
+    let writable = files_in(dir.path(), 500);
+    let mut there = files.try_lock().unwrap();
+    (there.state, there.mem) = (writable.state, writable.mem);
+    drop(there);
+    raise(&files, dir.path()).unwrap().end();
+    assert!(!kept());
 }
 
 #[test]
@@ -102,12 +114,13 @@ fn a_raise_that_fails_halfway_is_taken_back() {
     let files = Arc::new(Mutex::new(files_in(dir.path(), 500)));
     let max = || std::fs::read_to_string(dir.path().join("memory.max")).unwrap();
     assert!(raise(&files, dir.path()).is_err(), "no such limit");
-    assert_eq!(max(), "1000\n", "what it is anyway");
+    assert_eq!(max(), "", "neither is touched");
     // Every write to it fails.
     std::os::unix::fs::symlink("/dev/full", dir.path().join("memory.swap.max")).unwrap();
     assert!(raise(&files, dir.path()).is_err());
-    assert!(max().ends_with("1500\n1000\n"));
-    assert!(files.try_lock().is_ok());
+    assert_eq!(max(), "1500\n1000\n");
+    let files = files.try_lock().unwrap();
+    assert!(files.kept.is_some(), "the other one may be raised");
 }
 
 #[test]

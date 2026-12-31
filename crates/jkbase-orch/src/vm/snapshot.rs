@@ -9,7 +9,7 @@
 //! A snapshot and its VM must never both go on. Nothing here makes a snapshot usable; the caller
 //! does, after [`VmInstance::end_paused`] confirmed the VM's death, or resumes the VM and drops it.
 
-use super::jailed::{Jail, Raised};
+use super::jailed::{BESIDES_GUEST, Jail, Raised};
 use super::{FcHandle, VmInstance, proc_alive_at, proc_starttime};
 use crate::firecracker::Refused;
 use anyhow::{Context, Result, bail, ensure};
@@ -70,10 +70,16 @@ static PROMISED: AtomicU64 = AtomicU64::new(0);
 pub struct Room(u64);
 
 impl Room {
-    /// For a guest of `mem_mib`; `None` if the host is too short of memory.
+    /// For a guest of `mem_mib` and what a snapshot has besides; `None` if the host is too short of
+    /// memory.
     pub fn reserve(mem_mib: u32) -> Option<Self> {
         let info = std::fs::read_to_string("/proc/meminfo").ok()?;
-        Self::within(u64::from(mem_mib) << 20, available(&info)?, &PROMISED)
+        Self::within(Self::needed(mem_mib), available(&info)?, &PROMISED)
+    }
+
+    /// As much as a jail's limits are raised by.
+    fn needed(mem_mib: u32) -> u64 {
+        (u64::from(mem_mib) << 20) + BESIDES_GUEST
     }
 
     /// Without asking how much there is, for tests of what follows.
