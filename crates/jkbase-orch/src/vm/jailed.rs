@@ -157,20 +157,27 @@ impl Jail {
             .context("failed to spawn the jailer")?;
         let ready = async {
             let deadline = Instant::now() + SOCKET_WAIT;
+            let mut bound = None;
             loop {
                 if let Some(status) = process.try_wait()? {
                     bail!("the jailer ended with {status} (see console.log)");
                 }
-                if self.layout.host_socket.exists() {
+                if bound.is_none() && self.layout.host_socket.exists() {
                     // The jailer execs Firecracker, so the pid stays.
                     let pid = process.id().context("Firecracker is gone")?;
                     self.verify(pid)?;
                     self.take_back_dirs()?;
-                    return Ok(FirecrackerClient::pinned(&self.layout.host_socket, pid));
+                    bound = Some(FirecrackerClient::pinned(&self.layout.host_socket, pid));
+                }
+                if let Some(client) = bound.take() {
+                    if client.listens().await? {
+                        return Ok(client);
+                    }
+                    bound = Some(client);
                 }
                 ensure!(
                     Instant::now() < deadline,
-                    "the jailed Firecracker's socket did not appear"
+                    "the jailed Firecracker doesn't listen on its socket"
                 );
                 tokio::time::sleep(SOCKET_POLL).await;
             }
