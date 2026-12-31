@@ -1,6 +1,6 @@
 # Managed RhypeDB — backups-to-object-store design (P1)
 
-> Status: design (P1). Companion to `docs/managed-rhypedb-design.md` and
+> Status: **shipped** (`jkbase db backup`, `backups`, `restore`; nightly, newest 14 kept; copies also go off the server, see [backups](guide/backups.md)). The text below is the design as written. Companion to `docs/managed-rhypedb-design.md` and
 > `docs/managed-rhypedb-tcp-ingress-design.md`. This adds **managed backup + restore** to the
 > v1 "managed RhypeDB for your own backend" offering: snapshot a project's co-located RhypeDB to
 > platform-owned object storage, list snapshots, and restore one. On-demand (CLI/API) **and**
@@ -12,7 +12,7 @@
 > `/admin/backup/stream`) is gated only by a bearer token. Every defense below follows from those
 > two facts. This seam gets a full multi-agent adversarial review before merge (project convention).
 >
-> **Decisions (Joe, 2026-07-01):**
+> **Decisions (maintainer, 2026-07-01):**
 > **(B1)** Backups are **platform-owned** (a separate host-internal object store, never tenant-
 > addressable), delivered by a **host-relay pull** — NOT written to the tenant's own bucket. Durable
 > (tenant can't delete), off tenant quota, minimal guest secret surface.
@@ -28,7 +28,7 @@
 
 ---
 
-## 1. The rhypedb contract we build on (verified against sibling `/home/joe/dev/rhypedb`)
+## 1. The rhypedb contract we build on (verified against the sibling `rhypedb` repo)
 
 - **Backup:** `GET /admin/backup/stream` (`rhypedb-server/src/admin.rs:782`) — `Authorization: Bearer
   <RHYPEDB_ADMIN_TOKEN>`; freezes a physical snapshot (SSTs + `wal.log` + `hnsw_*.bin` +

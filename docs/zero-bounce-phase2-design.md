@@ -1,5 +1,7 @@
 # Zero-bounce continuity Phase 2 — proxy/TLS socket hand-off
 
+> **Status (2026-12-31):** live since 2026-06-29.
+
 Follow-on to **Phase 1** (`docs/vm-readoption-design.md`, shipped + live): Phase 1 keeps tenant
 Firecracker VMs RUNNING across a `jkbase-server` upgrade and re-adopts them, but the proxy/TLS
 listeners still go down for the restart window → in-flight + new connections get

@@ -1,5 +1,8 @@
 # Design note: Trunk buildpack + static build targets
 
+> **Status (2026-12-31):** live since June 2026.
+> The status written below is from when this was written.
+
 Status: **DRAFT — needs sign-off on the two public-API proposals below.**
 Branch: `feat/trunk-buildpack`.
 Author: prepared for Joe's review.

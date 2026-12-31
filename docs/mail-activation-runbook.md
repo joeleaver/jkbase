@@ -5,6 +5,9 @@ Turns on managed mail on the single prod host (`ubuntu@54.39.17.150`, OVH, `eno1
 M6). Each step has a **check** (how you know it worked) and an **undo**. Run the steps in order.
 Stop at the first check that fails.
 
+**Done on the hosted platform: mail for apps is live since 2026-12-29** ([Record](#record)). Mailboxes came after
+([mail VMs](mail-vm.md), [client ports](mailbox-client-ports.md)). The sections below say what was so on the day.
+
 Written 2026-12-16, brought up to date 2026-12-29 (UTC) from read-only checks ("Starting state").
 Re-read the starting state on the day: if any of it has changed, stop and fix this document first.
 What has really been run is in "Record", at the end.

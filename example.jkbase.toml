@@ -1,3 +1,5 @@
+# An example. Every key is described in docs/guide/jkbase-toml.md.
+
 [project]
 name = "my-app"
 
@@ -5,7 +7,7 @@ name = "my-app"
 public = "./dist"
 spa = true
 
-# Response headers for the site's files, and per path within it (README, "Response headers").
+# Response headers for the site's files, and per path within it (docs/guide/static-sites.md).
 # These two let a page use threads (SharedArrayBuffer, wasm workers):
 #   [hosting.headers]
 #   "Cross-Origin-Opener-Policy" = "same-origin"
@@ -13,10 +15,8 @@ spa = true
 #   [hosting.headers."/embed/*"]
 #   "Cross-Origin-Resource-Policy" = "cross-origin"
 
-# Server-side build: push raw source, the platform builds it (no Dockerfile).
-# `language` is optional — it's auto-detected from the source (e.g. bun.lock /
-# bun.lockb / a "bun@…" packageManager). Bun, Node, Rust, Python and Go all
-# build server-side from source.
+# Built on the platform: push source, no Dockerfile. `language` is optional, detected
+# from the source (bun, node, rust, python or go).
 [servers.api]
 source = "./server"
 language = "bun"
@@ -24,20 +24,15 @@ port = 8080
 health_check = { path = "/health", interval = "10s", timeout = "5s" }
 volumes = [{ name = "data", mount = "/app/data" }]
 
-# Bring-your-own Dockerfile is a supported escape hatch, not a requirement. The
-# platform builds it SERVER-SIDE (no docker on your machine) and runs the resulting
-# image. `language` must be omitted (the image carries its own runtime); `dockerfile`
-# defaults to <source>/Dockerfile. `port` is still authoritative for routing.
+# Or bring your own Dockerfile. The platform builds it (no Docker on your machine).
+# Leave `language` out; `dockerfile` defaults to <source>/Dockerfile.
 #   [servers.api]
 #   builder = "dockerfile"
 #   dockerfile = "./Dockerfile"
 #   port = 8080
 
-# Server-side BUILT static site (a Rust/WASM frontend). The platform runs
-# `trunk build --release` from `source` and serves the produced static bundle as
-# this site — no need to commit a pre-built dist/. `build = "trunk"` selects the
-# trunk buildpack; `source` is a crate with a Trunk.toml. A site WITHOUT `build`
-# is a committed static site served from `public`, unchanged.
+# A static site built on the platform: a Rust/WASM frontend built with trunk.
+# It goes in [sites.<name>], and then [hosting] public/spa above are ignored.
 #   [sites.app]
 #   source = "./web"
 #   build  = "trunk"

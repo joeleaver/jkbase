@@ -1,5 +1,7 @@
 # Base-image redeploys without bricking projects: content-addressed rootfs + snapshot durability
 
+> **Status (2026-12-31):** live since 2026-06-26.
+
 ## Problem
 
 A `jkbase-server` redeploy rebuilds `/var/jkbase/base-rootfs.ext4` (the guest rootfs: Wolfi

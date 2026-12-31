@@ -1,12 +1,14 @@
 # Managed RhypeDB P4 — Data-plane authorization (verified principal + default-deny rules)
 
+Status: **shipped** (`[database].rules`; see the [database guide](guide/databases.md)). The browser gateway (P5) isn't built.
+
 Grounded implementation plan for **P4** of the managed-RhypeDB arc — the **Firestore core**: an
 authenticated **end-user principal** threaded through the query engine plus a **default-deny,
 relationship-aware security-rules evaluator**. Parent design + phase map:
 `docs/managed-rhypedb-design.md` §3 (identity & rules), §5 #5–6 (rhypedb hooks), §7 (roadmap).
 Prior phases: P2 `docs/managed-rhypedb-p2-design.md`, P3 `docs/managed-rhypedb-p3-design.md`.
 
-**This is the one phase whose code lives in the sibling repo `/home/joe/dev/rhypedb` (branch
+**This is the one phase whose code lives in the sibling `rhypedb` repo (branch
 `feat/data-plane-authz-p4`), not jkbase.** This doc lives in jkbase for arc continuity; the rhypedb
 PR references it. File:line refs below are grounded in a fresh post-P3 recon of rhypedb `master`
 (the recon confirmed the data plane is **fully unauthenticated** — zero principal/JWT/rules/Ed25519
@@ -18,10 +20,10 @@ consumer** — the engine that verifies P3's tokens and enforces rules on them.
 
 ---
 
-## 0. Scope + decisions taken (Joe AFK 2026-07-08 → recommended defaults, reversible)
+## 0. Scope + decisions taken (maintainer AFK 2026-07-08 → recommended defaults, reversible)
 
-Two forks were genuinely Joe's call. **Both CONFIRMED by Joe on 2026-07-08** (he was first asked
-while AFK; I proceeded on the recommended option for each and he then confirmed both). They remain
+Two forks were genuinely the maintainer's call. **Both CONFIRMED by the maintainer on 2026-07-08** (they were first asked
+while AFK; I proceeded on the recommended option for each and they then confirmed both). They remain
 structured to be reversible (the DSL is a self-contained parser; the trust seam is behind a
 `PrincipalSource` seam) but this is now the committed direction, not a provisional default.
 
@@ -44,7 +46,7 @@ structured to be reversible (the DSL is a self-contained parser; the trust seam 
   **Reversibility (load-bearing):** principal extraction is a small **`PrincipalSource` seam**
   (§4.1) — a JWT-verify source today; an HMAC-header source can be added later **without touching
   the rules engine or the executor gates**, so P0-DB-5 can be reinstated as an *additional* trust
-  path if Joe wants belt-and-suspenders at P5.
+  path if the maintainer wants belt-and-suspenders at P5.
 
 Net P4 = a new `rhypedb-authz` crate (JWT verify + `Principal` + the rules language) + a `principal`
 on `ExecContext` + authz gates in the executor + principal extraction at all three entrypoints + a

@@ -335,6 +335,30 @@ something of it moved to the slow tier: a project of which nothing did gets none
   domains: step 8), git repositories of push-to-deploy (tenants push again: step 10), logs, build caches, and the server's
   configuration and mirror CA ("What you need").
 
+## Setting up disk backups
+
+Owners can turn on a nightly off-server copy of their app's data disk once you offer it. In the server's
+`--backup-config` file, set
+
+```toml
+offer_disk_backups = true          # the default is false
+```
+
+and restart the server. It reads the file at boot, and stops on a setting it can't use.
+
+- **Before you turn it on:** the backup bucket needs its rule for unfinished uploads, which the server can't check
+  ([cold-storage-tier-design.md](cold-storage-tier-design.md), "Setting up a backup bucket"), and the keeper should be
+  running to check the copies ([keeper.md](keeper.md)).
+- **Look for** `off-host backups of data disks` in the server's log, with `offered=true`. A warning that the
+  server's disks can't be copied means they aren't.
+- **What it takes:** each copy needs free room for the disk's image and at least a fifth of the file system left free.
+  A disk is read at 30 MB/s, on top of `read_limit_mb_per_s`, for 15 minutes at most, so more than about 27 GB in use
+  isn't copied. A running app pauses twice per copy.
+- **Price:** owners agree to it when they turn it on. It is fixed in the code (`jkbase-common`, `disk_backup::PRICING`).
+- **Mail servers' disks are copied whether or not you set this**, as soon as backups are configured.
+- **To stop offering it:** set it back to `false`. Nobody's app disk is copied, nothing is billed, and the copies there
+  are stay. Take the line out before going back to a server that doesn't know it: it would refuse the config.
+
 ## Disks
 
 `jkbase-server restore-disk` puts an app's data disk back from its off-host copy, for projects whose owner turned disk backups on.
