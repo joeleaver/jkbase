@@ -6,7 +6,7 @@ For the operator. The design is [managed-mailboxes-design.md](managed-mailboxes-
 **Off until you give them memory.** With `JKBASE_MAIL_VM_BUDGET_MIB` at 0 and no project that has mailboxes, the server
 offers none, starts no mail VM, and makes nothing for them at the mail provider. Once there are any, setting it back to 0 only
 stops new ones. With memory, a project's VM starts when its mailboxes are switched on, before it has any mailbox. Until the
-platform has its first mailbox only an operator can switch them on.
+platform has its first mailbox only an operator can switch them on. (The hosted platform has mailboxes since 2026-12-29.)
 
 ## What must be there before the first one
 
@@ -94,7 +94,7 @@ that builds from before 2026-12-25 can't read.
 
 ## Setting mail up for a customer
 
-With the operator's token (`JKBASE_ADMIN_TOKEN`), signed in as anybody, these work on a project of another owner. What they make is
+The full order, DNS included, is in [operating mail](operating-mail.md#setting-up-a-customers-mail). With the operator's token (`JKBASE_ADMIN_TOKEN`), signed in as anybody, these work on a project of another owner. What they make is
 the owner's, and counts against the owner's limits:
 
 ```bash

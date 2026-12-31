@@ -3,7 +3,7 @@
 jkbase-server serves mail programs on 993 (IMAP), 465 and 587 (submission) for the
 [managed mailboxes](managed-mailboxes-design.md) (§4). **Off by default:** without `--mailbox-ports`
 (`JKBASE_MAILBOX_PORTS=true`) it opens none of them and orders no certificate, and neither
-`provision.sh` nor `deploy-server.sh` installs their sockets.
+`provision.sh` nor `deploy-server.sh` installs their sockets. The hosted platform has them on since 2026-12-29/30.
 
 A session leads to the project's mail VM ([mail-vm.md](mail-vm.md)) once its mailboxes are `on`. While no
 project has a mailbox, a server with the ports on does the TLS handshake and then turns every client away.

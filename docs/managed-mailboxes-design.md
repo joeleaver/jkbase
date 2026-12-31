@@ -1,7 +1,7 @@
 # Managed mailboxes (mail Phase 2): detailed design
 
-Status: **design** (2026-12-24), being built in the order of [§13](#13-order-of-work). Built: PRs 1, 2,
-3, 4, 5a, 7 and 8a, none of them switched on. The decisions behind it (MB1–MB6) are in
+Status: **built and live since 2026-12-29/30** ([how to use it](guide/mailboxes.md)); the text below is the design of 2026-12-24.
+The decisions behind it (MB1–MB6) are in
 [managed-mail-design.md §12](managed-mail-design.md#12-phase-2-mailboxes-decisions-settled); this
 document says how to build them. Phase 1 (mail into apps, sending through SES) is that document's.
 
