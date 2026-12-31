@@ -138,8 +138,9 @@ pub(super) fn no_site_note(config: &ProjectConfig, live: &Path) -> Option<String
             .flatten()
             .any(|e| !e.file_name().to_string_lossy().starts_with('_'))
     });
-    let configured =
-        (config.hosting.as_ref()).is_some_and(|h| h.spa.is_some() || !h.headers.is_empty());
+    // A `public` that made no site is a blank one.
+    let configured = (config.hosting.as_ref())
+        .is_some_and(|h| h.public.is_some() || h.spa.is_some() || !h.headers.is_empty());
     let unknown = config.unknown.keys().next();
     if !had_one && !configured && unknown.is_none() {
         return None;

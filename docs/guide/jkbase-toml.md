@@ -102,7 +102,7 @@ guest_port = 9987                # REQUIRED
 
 A key or table the platform doesn't know is **ignored without a word**, so a typo such as `spaa = true` does
 nothing. The exceptions are `[volumes]`, `[mail]`, `[mail.inbound]`, `[mail.events]` and `[storage]`, where an
-unknown key is refused. A table with an unknown name also keeps the project folder from being served as a
+unknown key is refused. An unknown key or table at the top level also keeps the project folder from being served as a
 [default site](static-sites.md), and the deploy says so.
 
 ## Top level and `[project]`
