@@ -1,20 +1,33 @@
-# Managing secrets
+# Secrets
+
+A secret is a value the platform hands to your servers and functions as an environment variable, so it never
+sits in your repo.
 
 ```bash
-jkbase secret set STRIPE_KEY=sk_live_...
-jkbase secret list
+jkbase secret set STRIPE_KEY=sk_test_...
+jkbase secret list                 # names only; values are never returned
+jkbase restart                     # apply it now, without a rebuild
 jkbase secret rm STRIPE_KEY
 ```
 
-Secrets are scoped to the project from your `jkbase.toml` (or pass `--project`). They're injected
-into your server's environment and **never** touch the on-disk deployment artifact — they live only
-in the per-VM metadata image. Reserved vars (`PORT`/`HOME`/`HOSTNAME`/`PATH`) can't be clobbered by a
-secret, no matter how creatively you name it.
+Secrets belong to the project named in your `jkbase.toml` (or pass `--project`).
 
-A change applies on your next `jkbase deploy` — or, without a rebuild, with **`jkbase restart`**,
-which re-injects current secrets/env and restarts the server in place:
+## When a change applies
 
-```bash
-jkbase secret set STRIPE_KEY=sk_live_...
-jkbase restart                 # apply it now, no rebuild (deploy rebuilds from source)
-```
+A change applies at your next `jkbase deploy`, or without a rebuild with **`jkbase restart`**, which puts the
+current secrets in place and restarts your app. `restart` asks for confirmation (`--force` skips it). A rollback
+also picks up the current secrets.
+
+## Rules
+
+- **Names** are letters, digits and `_`, not starting with a digit. Values can't contain NUL characters.
+- **`PORT`, `HOME`, `HOSTNAME` and `PATH`** are reserved: a secret with one of these names is ignored.
+- A secret overrides a build-provided variable of the same name, such as `NODE_ENV`.
+- **Where they go:** servers get them in their environment; functions read them as `process.env` (JavaScript)
+  or `std::env` (Rust). Static sites get none: anything in your site's files is public.
+- They're kept out of your build and out of the deployed code.
+
+## What isn't there
+
+- No reading a value back, and no per-server or per-environment secrets: every server and function of the
+  project gets all of them.

@@ -1,59 +1,110 @@
-# Functions (WASI components)
+# Functions
 
-Write a function in **Rust or JavaScript/TypeScript**; the platform builds it server-side (no local
-toolchain) to a single **`wasi:http` component** and runs it in the project's microVM — on request
-or on a cron schedule. One component ABI (`wasi:http/incoming-handler`) across every language,
-executed via [wasmtime](https://wasmtime.dev/).
+A function is a small WebAssembly program that runs on request or on a schedule. **Functions are
+experimental**: they work, but expect rough edges and changes. You write one in **Rust or
+JavaScript/TypeScript**, and the platform builds it to a `wasi:http` component (no local toolchain).
 
 ```toml
-[functions.hello]
-source   = "./functions/hello"   # source dir; built to a wasi:http component server-side
-language = "rust"                # rust | javascript (auto-detected from the source if omitted)
-# schedule = "*/5 * * * *"       # optional: also (or instead) run it on a 5-field cron
-# egress   = ["api.stripe.com"]  # optional: enforce an outbound allowlist (see below)
+[project]
+name = "my-app"
 
-# Reach it at /functions/hello, or route it explicitly:
+[functions.hello]
+source = "./functions/hello"
+
 [routes]
 "/hello/*" = { service = "function", name = "hello" }
 ```
 
-A Rust function exports a handler via the `wasi` crate's `proxy::export!`; a JS function is a
-Service-Worker-style `addEventListener('fetch', …)` handler (ComponentizeJS / StarlingMonkey). See
-`templates/function-rust` and `templates/function-js`. (Only **Rust** and **JavaScript/TypeScript**
-build today.)
+`functions/hello/package.json`:
 
-**What functions can do:** handle HTTP, compute, run on a schedule, read their project's
-**secrets** (Rust via `std::env`, JS via `process.env`), make **outbound HTTP** with `fetch`, and
-read/write their project's **own object store**. Each invocation is sandboxed and bounded (epoch +
-30s wall-clock + 128 MiB memory; 10 MiB request/response bodies) and runs fresh — no state persists
-between calls. A scheduled invocation arrives as a plain `POST /functions/<name>` with header
-`x-jkbase-trigger: schedule`. Function routes are request/response only (a WebSocket/upgrade request
-gets `426 Upgrade Required`).
+```json
+{ "name": "hello", "type": "module", "module": "index.js" }
+```
 
-## Outbound network & object store
+`functions/hello/index.js`:
 
-Both are **host-mediated and default-deny SSRF-guarded** — the guest owns no kernel sockets; every
-outbound request goes through one vetted door that pins DNS and IPs and refuses the platform's own
-addresses, all private/metadata ranges, and IPv6, and never follows redirects.
+```js
+addEventListener('fetch', (event) => {
+  event.respondWith(new Response('hello\n', { headers: { 'content-type': 'text/plain' } }));
+});
+```
 
-**Public egress** is policed **per function** by `egress` in `jkbase.toml`:
+`jkbase deploy`, then open `https://my-app.jkbase.app/hello/`. A function is also reachable at
+`/functions/hello` without a route.
+
+## Writing one
+
+- **JavaScript/TypeScript:** a Service-Worker-style `addEventListener('fetch', …)` handler. The entry is
+  `module` or `main` in `package.json`, else `index.ts`, `index.mjs` or `index.js`. Dependencies are installed
+  with npm, without install scripts. Start from [`templates/function-js`](../../templates/function-js).
+- **Rust:** a `cdylib` crate that exports a handler with the `wasi` crate's `proxy::export!`. Start from
+  [`templates/function-rust`](../../templates/function-rust).
+
+`language` is optional (`Cargo.toml` means Rust, `package.json` JavaScript) and takes `rust`, `javascript` or
+`typescript`; other languages don't build. Leave `runtime` unset. `exclude` trims what the build sees, as for
+[servers](servers.md).
+
+A function can handle HTTP, compute, read your project's **[secrets](secrets.md)** (`process.env` in JS,
+`std::env` in Rust), make **outbound HTTP** calls and, from Rust, use your project's object store. Each call
+runs fresh: nothing is kept in memory between calls. Functions take requests and give responses only; a
+WebSocket or other upgrade gets `426 Upgrade Required`.
+
+## Running on a schedule
+
+```toml
+[functions.report]
+source   = "./functions/report"
+schedule = "0 6 * * mon-fri"   # 06:00 UTC, Monday to Friday
+```
+
+- Five fields: minute, hour, day of month, month, day of week. Times are **UTC**.
+- **Write days of the week as names** (`mon`, `fri`). As numbers, `1` is Sunday and `7` Saturday, and `0` is
+  not accepted.
+- **Check your expression:** an invalid one never runs, and the deploy doesn't complain.
+- A run arrives as `POST /functions/<name>` with the header `x-jkbase-trigger: schedule`. It wakes a sleeping
+  project.
+- Runs may start up to about 30 seconds late. After an outage, missed runs from the last hour become one run.
+
+## Outbound calls
+
+`egress` says where a function may connect:
 
 | `egress =` | Behaviour |
 |---|---|
-| *(omitted)* | **Default** — public egress allowed and observed/metered. |
-| `["api.stripe.com", "api.twilio.com"]` | **Allowlist** — only these exact hosts. |
-| `false` | **Sandbox** — deny all public egress. |
+| *(omitted)* | Public internet allowed, and logged |
+| `["api.stripe.com", "api.twilio.com"]` | Only these exact host names |
+| `false` | No public internet |
 
-Set a project-wide **ceiling** with `[hosting] function_egress = …` (same three shapes); a function
-may narrow it but never widen past it. (`egress = []` / `function_egress = []` are rejected — use
-`false` to sandbox.)
+`[hosting] function_egress` sets the same three shapes as a ceiling for the whole project: a function may
+narrow it, never widen it. An empty list (`[]`) is refused; use `false`.
 
-**Object store**: a typed capability (`jkbase:objectstore/store`) gives `get` / `put` / `delete` /
-`list` over keys in your project's own `functions` bucket. The credential is minted per deploy and
-injected host-side — it never appears in `process.env`, and it keeps working even under
-`egress = false`. (Need other buckets? Hold your own [S3 access key](object-storage.md)
-as a secret and `fetch` the storage host, subject to your egress policy.)
+Private, internal and platform addresses are always refused, as is IPv6, whatever `egress` says. The platform
+doesn't follow redirects for you.
 
-> The legacy WASI **preview1** path (`_start` + stdin/stdout JSON) still runs unchanged beside the
-> component runtime, so older functions keep working; `runtime = "wasip1"` is a supported build path
-> for Rust (compute + secrets only — no outbound, no object store).
+## Object store (Rust only)
+
+A Rust function can `get`, `put`, `delete` and `list-objects` keys in your project's `functions` bucket by
+importing `jkbase:objectstore/store`; the interface is
+[`objectstore.wit`](../../crates/jkbase-agent/wit/objectstore.wit). The platform holds the credential, so your
+code never sees one, and it works even with `egress = false`. JavaScript functions don't have this import. For
+other buckets, keep an [S3 access key](object-storage.md) as a secret and call the storage host, within your
+`egress`.
+
+## Limits
+
+| | |
+|---|---|
+| Time per call | 30 seconds |
+| Memory per call | 128 MiB |
+| Request and response body | 10 MiB each |
+| Calls at once, per project | 32; more wait |
+| Outbound connections at once | 16 |
+| Outbound rate | 20 a second, bursts of 60 |
+| Outbound bytes per call | 64 MiB |
+| Outbound timeouts | 5 s to connect, 10 s to the first byte, 10 s between bytes |
+
+## What isn't there
+
+- No languages other than Rust and JavaScript/TypeScript.
+- No WebSockets, no state between calls, no queue or retry for scheduled runs.
+- No object store from JavaScript.
