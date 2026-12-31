@@ -54,6 +54,8 @@ pub mod disk_check;
 /// The mail disks that restores replaced. Unix-only like [`storage`], which counts them.
 #[cfg(unix)]
 pub mod kept_mail_disks;
+/// The size of a VM's metadata image, before it is written.
+pub mod metadata_image;
 #[cfg(unix)]
 pub mod static_copies;
 pub mod static_edge_switch;

@@ -23,7 +23,7 @@ pub(crate) struct DiskBudget {
 }
 
 impl DiskBudget {
-    /// For a deploy, which was checked to have room for what it asks.
+    /// For a deploy, which was checked to have room for what it asks, or a rollback.
     pub(crate) fn of(plat: &PlatformState, project_id: &str) -> Self {
         Self {
             cap_bytes: plat.store.storage_cap_bytes(project_id),
@@ -78,8 +78,9 @@ impl DiskSize {
 /// Past the budget nothing fails, so the project still boots:
 /// - `[database].size` alone is clamped to it.
 /// - With `[volumes].size` the deploy was refused unless all of it fit
-///   ([`jkbase_common::storage::DiskGrowth`]). Its own boot may still find the room a little smaller
-///   (the VM's new metadata image is written after the check) and takes what there is. A wake
+///   ([`jkbase_common::storage::DiskGrowth`]). Its own boot may still find less room (an upload
+///   finished since, or many secrets went into the metadata image) and takes what there is, as does
+///   a rollback's, which nothing refuses. A wake
 ///   (`whole_or_keep`) grows the disk to the whole size or keeps the one it has: creeping after a
 ///   budget that changes daily would void the snapshot at every wake.
 ///

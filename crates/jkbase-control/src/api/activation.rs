@@ -342,23 +342,31 @@ fn over_cap(
     .into()
 }
 
-/// Why a deploy that makes the volumes' disk larger is refused: what it asks for, what else is
-/// reserved, and the cap.
+/// Why a deploy that makes a data disk larger is refused: what it asks for, what else is reserved,
+/// and the cap.
 fn disk_too_large(growth: &jkbase_common::storage::DiskGrowth, footprint: u64, cap: u64) -> String {
     let mib = |bytes: u64| bytes.div_ceil(1 << 20);
-    let asked = growth.app.mib();
-    let volumes = growth.app.volumes_mib.unwrap_or(0);
-    let sizes = match growth.app.database_mib {
-        Some(db) => format!("[volumes] size {volumes} MiB + [database] size {db} MiB"),
-        None => format!("[volumes] size {volumes} MiB"),
+    // The app's disk; or the dedicated database's, when that one alone grows.
+    let ask = match growth.app_bytes {
+        0 => &growth.database,
+        _ => &growth.app,
     };
+    let sizes: Vec<String> = [("volumes", ask.volumes_mib), ("database", ask.database_mib)]
+        .iter()
+        .filter_map(|(table, size)| size.map(|mib| format!("[{table}] size {mib} MiB")))
+        .collect();
+    let sizes = match sizes.is_empty() {
+        true => "the default size".to_string(),
+        false => sizes.join(" + "),
+    };
+    let asked = ask.mib();
     let others = mib(footprint).saturating_sub(asked);
     let database = match growth.database_bytes {
-        0 => String::new(),
-        b => format!(
+        b if b > 0 && growth.app_bytes > 0 => format!(
             " (of which {} MiB for the database's own disk to grow)",
             mib(b)
         ),
+        _ => String::new(),
     };
     format!(
         "storage quota exceeded: this deploy asks for a data disk of {asked} MiB ({sizes}), which \

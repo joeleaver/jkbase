@@ -10,6 +10,9 @@ pub const VOLUMES_SIDECAR: &str = "_volumes.json";
 /// The sidecar carrying `[database]`.
 pub const DATABASE_SIDECAR: &str = "_database.json";
 
+/// Far above any sidecar a build writes; a larger one is a tenant's own and isn't read into memory.
+const SIDECAR_MAX: u64 = 1 << 20;
+
 /// A host-read sidecar of a deployment tree, only if it is a REGULAR file: a tenant-planted
 /// symlink (a raw deploy tarball keeps them) must not let the tier/rules/size decisions read a file
 /// outside the tree that the tenant can rewrite later. Activation refuses such trees; this
@@ -17,7 +20,7 @@ pub const DATABASE_SIDECAR: &str = "_database.json";
 pub fn read_tree_sidecar(deployment_dir: &Path, name: &str) -> Option<String> {
     let path = deployment_dir.join(name);
     let md = std::fs::symlink_metadata(&path).ok()?;
-    if !md.file_type().is_file() {
+    if !md.file_type().is_file() || md.len() > SIDECAR_MAX {
         return None;
     }
     std::fs::read_to_string(&path).ok()

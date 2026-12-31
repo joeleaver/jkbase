@@ -114,8 +114,9 @@ pub fn storage_in_use(data_dir: &Path, project_id: &str) -> StorageInUse {
 
 /// The deploy-time storage cap: `Some(footprint)` when deploying `deployment_dir` must be REFUSED.
 /// The footprint is the would-be-live [`project_reserved_bytes_for`], with the disks as large as the
-/// deploy's `[volumes].size` will make them ([`DiskGrowth`]). Refused only when it exceeds
-/// `cap` AND grows the project past what is live now: a project already over its cap (quota
+/// deploy's `[volumes].size` will make them ([`DiskGrowth`]). A deploy that grows a disk so must fit
+/// within `cap`, whatever is live: its disk would be cut short. Any other is refused only when it
+/// exceeds `cap` AND grows the project past what is live now: a project already over its cap (quota
 /// lowered, or disks sized before the cap counted them all) may still ship a deploy that doesn't
 /// grow it — refusing would lock it out of shipping fixes while bounding nothing. (Such a project
 /// can trade freed object bytes for deployment bytes; its total still never grows.)
@@ -128,8 +129,8 @@ pub fn deploy_exceeds_cap(
     let growth = DiskGrowth::of_deploy(data_dir, project_id, deployment_dir);
     let footprint = project_reserved_bytes_for(data_dir, project_id, deployment_dir)
         .saturating_add(growth.map_or(0, |g| g.bytes()));
-    (footprint > cap && footprint > project_reserved_bytes(data_dir, project_id))
-        .then_some(footprint)
+    let grows = || growth.is_some() || footprint > project_reserved_bytes(data_dir, project_id);
+    (footprint > cap && grows()).then_some(footprint)
 }
 
 /// The project's data disks at their full logical size — the share of

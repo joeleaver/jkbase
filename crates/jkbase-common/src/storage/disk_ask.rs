@@ -11,7 +11,8 @@ use crate::deployment_tree::{
     DATABASE_SIDECAR, VOLUMES_SIDECAR, deployment_has_volumes, deployment_is_dedicated,
     sidecar_size_mib,
 };
-use crate::vm_role::VmRole;
+use crate::vm_role::{VmRole, vm_id};
+use crate::{metadata_image, vm_paths};
 use std::path::Path;
 
 const MIB: u64 = 1024 * 1024;
@@ -69,41 +70,60 @@ pub fn disk_len(data_dir: &Path, project_id: &str, role: VmRole) -> u64 {
         .map_or(0, |md| md.len())
 }
 
-/// What a deploy that sets `[volumes].size` would add to the project's data disks.
+/// What a deploy that sets `[volumes].size` would add to the project beside its files: the growth of
+/// its data disks, and of the VMs' metadata images, which are written before the disks are sized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiskGrowth {
     /// What is asked of the app VM's disk.
     pub app: DiskAsk,
     pub app_bytes: u64,
-    /// A dedicated database's disk, as far as it isn't there yet: the two must fit together, or
-    /// the volumes would take the room the database asked for.
+    /// What is asked of a dedicated database's disk; nothing without one.
+    pub database: DiskAsk,
     pub database_bytes: u64,
+    pub images_bytes: u64,
 }
 
 impl DiskGrowth {
-    /// `None` when `tree` doesn't set `[volumes].size`, or the disk is that large already. Then
+    /// `None` when `tree` doesn't set `[volumes].size`, or its disks are that large already. Then
     /// nothing is asked for that a cap could refuse: a `[database].size` alone is cut to the room
-    /// there is at boot, as it always was.
+    /// there is at boot, as it always was. With `[volumes].size` a dedicated database's disk has to
+    /// fit too, or the volumes would take the room the database asked for.
     pub fn of_deploy(data_dir: &Path, project_id: &str, tree: &Path) -> Option<Self> {
         let dedicated = deployment_is_dedicated(tree);
         let app = DiskAsk::of_app(tree, !dedicated);
         app.volumes_mib?;
         let app_bytes = app.missing_bytes(data_dir, project_id, VmRole::App);
-        if app_bytes == 0 {
+        let (database, database_bytes) = match dedicated {
+            true => {
+                let ask = DiskAsk::of_db(tree);
+                (ask, ask.missing_bytes(data_dir, project_id, VmRole::Db))
+            }
+            false => (DiskAsk::default(), 0),
+        };
+        if app_bytes == 0 && database_bytes == 0 {
             return None;
         }
-        let database_bytes = match dedicated {
-            true => DiskAsk::of_db(tree).missing_bytes(data_dir, project_id, VmRole::Db),
-            false => 0,
+        let image = |role, will_be: u64| {
+            let is = vm_paths::metadata_image(data_dir, &vm_id(project_id, role));
+            will_be.saturating_sub(std::fs::metadata(is).map_or(0, |md| md.len()))
         };
+        let mut images_bytes = image(VmRole::App, metadata_image::app_image_bytes(tree));
+        if dedicated {
+            let database = image(VmRole::Db, metadata_image::db_image_bytes(tree));
+            images_bytes = images_bytes.saturating_add(database);
+        }
         Some(Self {
             app,
             app_bytes,
+            database,
             database_bytes,
+            images_bytes,
         })
     }
 
     pub fn bytes(&self) -> u64 {
-        self.app_bytes.saturating_add(self.database_bytes)
+        self.app_bytes
+            .saturating_add(self.database_bytes)
+            .saturating_add(self.images_bytes)
     }
 }

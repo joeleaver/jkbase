@@ -315,6 +315,7 @@ The disk grows at the deploy that raises `size`; what is on it stays. Before you
 - **It counts at its full size against the storage quota** (16 GiB by default), however little is on it. A deploy whose disk
   doesn't fit beside the rest of the project is refused, and your current version keeps running.
 - **It can't shrink.** With a smaller `size`, none, or after a rollback the disk stays as large as it is, and keeps counting so.
+  A rollback is never refused for its size: a disk that has yet to grow then gets what room there is.
 - **There is no limit per volume:** one that fills the disk leaves the others no room. A `colocated` database is on that disk
   too. If `[database]` sets a `size` as well, the disk gets the sum of the two. A `dedicated` database has a disk of its own,
   sized by `[database]` alone, and both disks must fit in the quota.

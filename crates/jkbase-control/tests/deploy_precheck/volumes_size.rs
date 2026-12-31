@@ -37,15 +37,21 @@ async fn a_volumes_size_over_the_quota_is_refused_and_a_smaller_one_never_is() {
     let colocated = r#"{"engine":"rhypedb","size_mib":7168}"#;
     for (volumes, database, says) in [
         (
-            20,
+            20 * 1024,
             None,
             "data disk of 20480 MiB ([volumes] size 20480 MiB)",
         ),
+        // The files' image comes out of the quota too, before the disk is made.
+        (16380, None, "data disk of 16380 MiB"),
         // Together on one disk, or on a disk each: both have to fit.
-        (10, Some(colocated), "data disk of 17408 MiB"),
-        (13, Some(dedicated), "4096 MiB for the database's own disk"),
+        (10 * 1024, Some(colocated), "data disk of 17408 MiB"),
+        (
+            13 * 1024,
+            Some(dedicated),
+            "4096 MiB for the database's own disk",
+        ),
     ] {
-        let volumes = size(volumes * 1024);
+        let volumes = size(volumes);
         let mut files = vec![VOLUMES, ("_volumes.json", volumes.as_str())];
         files.extend(database.map(|d| ("_database.json", d)));
         let r = h.deploy(&files).await;
