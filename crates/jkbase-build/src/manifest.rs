@@ -299,6 +299,8 @@ pub(super) fn validate_manifest(config: &ProjectConfig) -> Result<()> {
         }
     }
 
+    config.validate_volumes()?;
+
     // Raw L4 ingress ports: each `[l4.<name>]` resolves its proto (reject unknown), has a
     // non-zero `guest_port`, and — in v1 — is UDP (TCP rejected until the follow-on data
     // path lands). Fail-closed so a typo'd proto or an unbuilt transport aborts the deploy

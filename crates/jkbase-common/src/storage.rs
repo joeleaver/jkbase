@@ -38,7 +38,11 @@ use crate::vm_role::{VmRole, vm_id};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-/// Data disk size (MiB) created on first use for projects that declare volumes.
+mod disk_ask;
+pub use disk_ask::{DiskAsk, DiskGrowth, disk_len};
+
+/// Data disk size (MiB) created on first use for projects that declare volumes, unless
+/// `[volumes].size` or `[database].size` asks for more.
 pub const DATA_DISK_MIB: u64 = 1024;
 
 /// How a data disk counts toward a footprint (see the module docs).
@@ -109,7 +113,8 @@ pub fn storage_in_use(data_dir: &Path, project_id: &str) -> StorageInUse {
 }
 
 /// The deploy-time storage cap: `Some(footprint)` when deploying `deployment_dir` must be REFUSED.
-/// The footprint is the would-be-live [`project_reserved_bytes_for`]. Refused only when it exceeds
+/// The footprint is the would-be-live [`project_reserved_bytes_for`], with the disks as large as the
+/// deploy's `[volumes].size` will make them ([`DiskGrowth`]). Refused only when it exceeds
 /// `cap` AND grows the project past what is live now: a project already over its cap (quota
 /// lowered, or disks sized before the cap counted them all) may still ship a deploy that doesn't
 /// grow it — refusing would lock it out of shipping fixes while bounding nothing. (Such a project
@@ -120,7 +125,9 @@ pub fn deploy_exceeds_cap(
     deployment_dir: &Path,
     cap: u64,
 ) -> Option<u64> {
-    let footprint = project_reserved_bytes_for(data_dir, project_id, deployment_dir);
+    let growth = DiskGrowth::of_deploy(data_dir, project_id, deployment_dir);
+    let footprint = project_reserved_bytes_for(data_dir, project_id, deployment_dir)
+        .saturating_add(growth.map_or(0, |g| g.bytes()));
     (footprint > cap && footprint > project_reserved_bytes(data_dir, project_id))
         .then_some(footprint)
 }

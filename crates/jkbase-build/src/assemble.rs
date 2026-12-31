@@ -25,6 +25,8 @@ pub(super) fn render_sidecars(config: &ProjectConfig) -> Result<Vec<(PathBuf, Ve
     // reserved channel, injected host-side at build_metadata_image). Its presence drives
     // both compute_layer_plan (attach the rhypedb runtime) and the agent's DB supervisor.
     put("_database.json", config.database_json());
+    // Room for the servers' volumes: the host sizes the app VM's data disk by it.
+    put("_volumes.json", config.volumes_json());
     // Raw L4 ports marker (name/proto/guest_port; NEVER a host-asserted external_port or
     // agent_udp_port — those the host allocates at deploy and delivers over the reserved
     // `_l4.json` channel). Its presence drives the host's port allocation + firewall open.

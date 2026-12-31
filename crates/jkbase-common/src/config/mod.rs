@@ -12,6 +12,7 @@ mod mail;
 mod server;
 mod site;
 mod storage;
+mod volumes;
 
 pub use access::{AccessClass, AccessMap};
 pub use database::{DatabaseConfig, DatabaseEngine, DatabaseTier};
@@ -29,6 +30,7 @@ pub use storage::{
     MAX_KEY_LEN, MAX_SLOW_BUCKETS, MAX_SLOW_PREFIXES, MAX_SLOW_PREFIXES_PER_BUCKET, SlowSet,
     StorageConfig, is_valid_bucket_name, overlaps, refuse_slow_overlap, validate_slow_table,
 };
+pub use volumes::VolumesConfig;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -56,6 +58,8 @@ pub struct ProjectConfig {
     /// the project VM, reachable only by the project's own app/functions over
     /// loopback (no end-user identity yet).
     pub database: Option<DatabaseConfig>,
+    /// `[volumes]` — the size of the data disk that holds every server's volumes.
+    pub volumes: Option<VolumesConfig>,
     /// `[l4.<name>]` — raw L4 (UDP/TCP) ingress ports served behind the always-on host
     /// edge socket with scale-to-zero (the guest service still hibernates to zero and
     /// wakes on a return-routability-proven datagram). See
@@ -288,6 +292,21 @@ impl ProjectConfig {
             "tier": tier,
         }))
         .ok()
+    }
+
+    /// Deploy preflight of `[volumes]`.
+    pub fn validate_volumes(&self) -> Result<()> {
+        let declared = self.servers.values().any(|s| !s.volumes.is_empty());
+        self.volumes
+            .as_ref()
+            .map_or(Ok(()), |v| v.validate(declared))
+    }
+
+    /// `_volumes.json` sidecar: the parsed `size_mib` of `[volumes]`, which the host adds to the app
+    /// VM's data disk. `None` when it isn't set (the platform default).
+    pub fn volumes_json(&self) -> Option<String> {
+        let size_mib = self.volumes.as_ref()?.size_mib().ok()?;
+        serde_json::to_string_pretty(&serde_json::json!({ "size_mib": size_mib })).ok()
     }
 
     /// `_l4_ports.json` sidecar: the tenant's declared `[l4.*]` ports as

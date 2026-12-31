@@ -94,6 +94,16 @@ fn parse_size_bytes(s: &str) -> Result<u64> {
     Ok((num * mult).ceil() as u64)
 }
 
+/// A data-disk size in whole MiB (rounded up), the unit the host sizes disks in.
+pub(super) fn parse_size_mib(s: &str) -> Result<u64> {
+    const MIB: u64 = 1024 * 1024;
+    let mib = parse_size_bytes(s)?.div_ceil(MIB);
+    if mib == 0 {
+        anyhow::bail!("{s:?} rounds to 0 MiB (too small)");
+    }
+    Ok(mib)
+}
+
 impl DatabaseConfig {
     /// Resolve the `engine` field. Omitted/empty → RhypeDB (the only engine);
     /// errors on an unrecognised value so `engine = "rhypdb"` fails the deploy
@@ -149,14 +159,7 @@ impl DatabaseConfig {
     pub fn size_mib(&self) -> Result<Option<u64>> {
         match self.size.as_deref().map(str::trim) {
             None | Some("") => Ok(None),
-            Some(s) => {
-                const MIB: u64 = 1024 * 1024;
-                let mib = parse_size_bytes(s)?.div_ceil(MIB);
-                if mib == 0 {
-                    anyhow::bail!("[database]: `size` {s:?} rounds to 0 MiB (too small)");
-                }
-                Ok(Some(mib))
-            }
+            Some(s) => parse_size_mib(s).map(Some),
         }
     }
 }
