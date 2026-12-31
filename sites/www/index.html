@@ -455,6 +455,23 @@ footer {
     gap: 1.25rem;
     text-align: center;
   }
+
+  .footer-links {
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 0.75rem 1.5rem;
+  }
+  .footer-links a {
+    white-space: nowrap;
+  }
+}
+
+/* Phones: the four links go under the logo. */
+@media (max-width: 480px) {
+  nav {
+    flex-direction: column;
+    gap: 0.9rem;
+  }
 }
 
 @media (max-width: 1024px) and (min-width: 769px) {
@@ -517,6 +534,7 @@ footer {
     <div class="nav-logo">jkbase<span>.app</span></div>
     <ul class="nav-links">
       <li><a href="#features">Features</a></li>
+      <li><a href="https://github.com/joeleaver/jkbase/blob/main/docs/guide/README.md">Docs</a></li>
       <li><a href="https://github.com/joeleaver/jkbase">GitHub</a></li>
       <li><a href="https://console.jkbase.app">Console</a></li>
     </ul>
@@ -667,6 +685,7 @@ footer {
   <footer>
     <span>jkbase -- built in Rust</span>
     <ul class="footer-links">
+      <li><a href="https://github.com/joeleaver/jkbase/blob/main/docs/guide/README.md">Docs</a></li>
       <li><a href="https://github.com/joeleaver/jkbase">GitHub</a></li>
       <li><a href="https://console.jkbase.app">Console</a></li>
       <li><a href="/aup/">Acceptable use</a></li>
