@@ -107,7 +107,7 @@ jkbase mail mailbox add jo@example.com --project <project> --as-operator  # also
 ```
 
 The domain must be a verified custom domain of the project first (`jkbase domain add`, `verify`): that is the owner's to do, and so
-is everything else about its mail. App passwords, invites, export, held mail, mail keys, the send log, switching off and deleting
+are the owner's other mail commands. App passwords, invites, export, held mail, mail keys, the send log, switching off and deleting
 answer an operator as if the project weren't there; suspending answers `403`. So the customer makes their own password.
 
 The server's log has a line `operator, for the owner: …` for each such call, with the project, its owner and who was signed in. In
