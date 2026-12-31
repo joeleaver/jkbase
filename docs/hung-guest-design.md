@@ -1,6 +1,6 @@
 # A health check for disks
 
-Status: approved, built in the [steps below](#7-tests-and-order-of-work): first the agent's answer, then the server's question (`jkbase-server/src/disk_health/`), which logs, counts and writes reports. Then what the moves for [disk copies](disk-backups-design.md) make of it (`mover.rs`, `moved.rs`): it decides which copies begin and which count. Then the first two [steps](#2-getting-out) for a guest that hangs (`steps.rs`, `hands.rs`, `ledger.rs`): a pause and resume, and the end of a copy that is on. Then the [mail keeper's part](#4-mail-vms) (`left.rs`, `mail_vm/keeper.rs`): it restarts a mail VM that still hangs. **No other VM is restarted for its disk yet**; that comes in the later steps. It adds a question about the data disk to the health checks there are, and says what may follow from the answer.
+Status: **built and running, except the restarts for apps and databases**: the agent's answer, the server's check, what [disk copies](disk-backups-design.md) make of it, pause/resume and ending a copy ([getting out](#2-getting-out)), and the [mail keeper's restart](#4-mail-vms) of a mail VM that still hangs. **No app or database VM is restarted for its disk** (steps 5 and 7 of the [order of work](#7-tests-and-order-of-work) aren't built).
 It covers every VM with a data disk: an app's, a dedicated database's, a mail server's. **[FC]** marks what was read in Firecracker 1.15.1's source or documents.
 
 ## In short

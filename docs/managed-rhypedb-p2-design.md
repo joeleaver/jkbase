@@ -1,9 +1,8 @@
 # Managed RhypeDB — P2: Dedicated DB VM — implementation plan
 
-Status: **PLAN / awaiting review** (2026-07-07). P0 (boot DB in app VM) + P1 (GA) are DONE + live on
-prod. This is the grounded P2 plan, mapped against **current** code (the parent design doc
-`managed-rhypedb-design.md` §6/§7 line refs are ~2 weeks stale). Threat model unchanged: **all
-tenants untrusted**; every new host/guest seam is probed for cross-tenant bypass.
+Status: **shipped** (`tier = "dedicated"`; see the [database guide](guide/databases.md)). The text below is the plan as written (2026-07-07).
+
+This is the grounded P2 plan, mapped against **current** code (the parent design doc `managed-rhypedb-design.md` §6/§7 line refs are ~2 weeks stale). Threat model unchanged: **all tenants untrusted**; every new host/guest seam is probed for cross-tenant bypass.
 
 P2 done-state (parent doc §7): *App VM reaches its sibling DB VM; DB VM runs lean (~512–1024 MiB);
 noisy-neighbor isolation; rule-cardinality assertion passes.* P2 is the **safety substrate that must
@@ -151,7 +150,7 @@ Introduce `VmKey{project_id, role}` and thread it through, **additively** (App r
 6. **Hibernate/restore size consistency** (P2a) — the DB VM's snapshot size must match its restore
    size; keep them both sourced from the same per-role `VmSize`.
 
-## 4. Open decisions for Joe (recommendations inline)
+## 4. Open decisions for the maintainer (recommendations inline)
 
 1. **Dedicated: opt-in tier, or default for all `[database]` projects?**
    **Rec: opt-in `[database] tier="dedicated"`.** Co-located stays the default (GA fleet untouched,
@@ -366,9 +365,9 @@ The implementation kept the mechanism above but tightened three points; the secu
   and it would add a rotation-drift failure mode (the secret rotates every deploy) + a
   guest-controlled parse before the splice. The gateway looks up the **current** splice secret
   host-side (`get_db_splice_secret`, the same value the console/edge path already dials with) and
-  presents it to the DB agent — so the loopback DB stays gated exactly as before. Joe was asked and
-  was away; proceeded on the safer/cleaner default (documented in `db_gateway.rs`), reversible if he
-  wants the belt-and-suspenders secret.
+  presents it to the DB agent — so the loopback DB stays gated exactly as before. The maintainer was asked and
+  was away; proceeded on the safer/cleaner default (documented in `db_gateway.rs`), reversible if they
+  want the belt-and-suspenders secret.
 - **Warm-keeping.** Each leg relay registers in the shared `DbRelayRegistry` keyed on the BASE
   project with `tenant_id=None` (internal — must not be refused by the external-reach warm-VM quota)
   and a synthetic akid. `conn_count(base) > 0` then excludes BOTH the app VM and `{base}.db` from

@@ -1,5 +1,7 @@
 # Managed RhypeDB P3 — jkbase Auth (per-project EdDSA-JWT issuer)
 
+Status: **shipped** (the `auth.<domain>` issuer and `jkbase auth`; see the [database guide](guide/databases.md)).
+
 Grounded implementation plan for **P3** of the managed-RhypeDB arc. Parent design +
 phase map: `docs/managed-rhypedb-design.md` §3 (identity), §5 #5–6 (rhypedb hooks), §6 #11
 (issuer), §7 (roadmap), OPEN DECISION 4 (scope). Prior phase: `docs/managed-rhypedb-p2-design.md`.
@@ -28,8 +30,8 @@ part. The fork is how far this first increment goes on top of it:
   directory (`AUTH_USERS`) + console Auth tab = the zero-backend Firebase-Auth competitor. Bigger
   surface (email verification, reset, OIDC/social). **Not** required to reach the Firestore end-state
   if tenants bring their own auth. It sits cleanly on the *same* core, so building it later is **not
-  rework**. Joe was asked (2026-07-07) but AFK → proceeding on the recommended safer subset per the
-  P2 precedent; **reversible/additive** if he wants the full platform.
+  rework**. The maintainer was asked (2026-07-07) but AFK → proceeding on the recommended safer subset per the
+  P2 precedent; **reversible/additive** if they want the full platform.
 
 Net: P3 = a host-side, per-project JWT signing service + JWKS + rotation + issuer keys + CLI. Zero
 rhypedb changes (the recon confirms nothing in the engine consumes a JWT yet — see §6).
@@ -192,7 +194,7 @@ later refinement, not a P3-core requirement.
 
 ## 6. Why P3 is cleanly separable from P4 (and validated jkbase-side only)
 
-Recon of the sibling `rhypedb` repo (`/home/joe/dev/rhypedb`, `master`): the data plane is **fully
+Recon of the sibling `rhypedb` repo (`master`): the data plane is **fully
 unauthenticated** — HTTP `/query` (`crates/rhypedb-server/src/lib.rs:250`), the binary TCP handler
 (`lib.rs:1246→1257`, and the wire `Frame` has no identity field / no `REQ_AUTH` frame,
 `rhypedb-wire/src/protocol.rs:106-146`), and the TCP-only subscribe path (`lib.rs:1608`, no
