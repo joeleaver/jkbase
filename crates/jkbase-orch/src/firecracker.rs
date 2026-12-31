@@ -106,7 +106,7 @@ impl FirecrackerClient {
         let limit = std::time::Duration::from_secs(match path {
             "/snapshot/load" => 300,
             // On a busy disk these wait for the guest's writes. `vm::snapshot` gives up long before,
-            // unless a snapshot keeps growing; this ends one that is made to grow for ever.
+            // unless a snapshot on the disk keeps growing; this ends one that is made to grow for ever.
             "/snapshot/create" | "/vm" => 3600,
             // Starting reads the kernel, from a disk that may be busy.
             "/actions" => 60,

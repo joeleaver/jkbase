@@ -29,6 +29,10 @@ use tracing::{info, warn};
 /// everybody else's writes. Giving up means killing the VM, so a caller for whom somebody waits
 /// gives up sooner.
 const QUIET: Duration = Duration::from_secs(600);
+/// How long a snapshot into RAM may take in all, whatever its files do: they are the VMM's, which could
+/// make them look busy for ever and keep the [`Room`] from others. The flush of the drives may be as slow
+/// as [`QUIET`] allows; what follows only fills RAM.
+const INTO_RAM: Duration = QUIET.saturating_add(Duration::from_secs(300));
 /// Host RAM that snapshots leave alone.
 const RAM_KEPT: u64 = 2 << 30;
 /// Memory is skipped or written in pieces of this size.
@@ -475,7 +479,10 @@ impl VmInstance {
         if let Some(jail) = &self.jail {
             let ours = jail.raise(room).await?;
             let (state, mem) = Jail::SNAPSHOT_IN_RAM;
-            return match self.snapshot(state, mem, || ours.written()).await {
+            return match self
+                .snapshot(state, mem, || ours.written(), Some(INTO_RAM))
+                .await
+            {
                 // It may still be writing.
                 Err(e) if !e.is::<Refused>() => Err(e),
                 answered => {
@@ -491,7 +498,7 @@ impl VmInstance {
             seen_from_outside(&staged.mem),
         );
         let written = || staged.mem.metadata().map_or(0, |m| m.blocks());
-        self.snapshot(&state, &mem, written).await?;
+        self.snapshot(&state, &mem, written, Some(INTO_RAM)).await?;
         Ok(staged)
     }
 
@@ -501,20 +508,32 @@ impl VmInstance {
         if let Some(jail) = &self.jail {
             let (state, mem) = Jail::SNAPSHOT;
             let written = || blocks_of(jail.memory_file());
-            self.snapshot(state, mem, written).await?;
+            self.snapshot(state, mem, written, None).await?;
             return jail.keep_snapshot(dir);
         }
         let (state, mem) = files_in(dir);
         let written = || blocks_of(&mem);
-        self.snapshot(&state.to_string_lossy(), &mem.to_string_lossy(), written)
-            .await
+        self.snapshot(
+            &state.to_string_lossy(),
+            &mem.to_string_lossy(),
+            written,
+            None,
+        )
+        .await
     }
 
-    /// `state` and `mem` as Firecracker sees them, `written` how much there is of the memory.
-    async fn snapshot(&self, state: &str, mem: &str, written: impl Fn() -> u64) -> Result<()> {
+    /// `state` and `mem` as Firecracker sees them, `written` how much there is of the memory,
+    /// `most` how long it may take even so.
+    async fn snapshot(
+        &self,
+        state: &str,
+        mem: &str,
+        written: impl Fn() -> u64,
+        most: Option<Duration>,
+    ) -> Result<()> {
         info!(self.id, "creating snapshot");
         let work = self.client.create_snapshot(state, mem);
-        while_it_moves(work, written, QUIET).await
+        while_it_moves(work, written, QUIET, most).await
     }
 
     /// Let the VM go on where it stopped, also after a pause that failed. An error means that it
@@ -552,17 +571,22 @@ fn blocks_of(file: &Path) -> u64 {
     std::fs::metadata(file).map_or(0, |m| m.blocks())
 }
 
-/// `work`, given up once `written` has stood still for `quiet`.
+/// `work`, given up once `written` has stood still for `quiet`, or after `most`.
 async fn while_it_moves(
     work: impl Future<Output = Result<()>>,
     written: impl Fn() -> u64,
     quiet: Duration,
+    most: Option<Duration>,
 ) -> Result<()> {
     tokio::pin!(work);
+    let began = Instant::now();
     let (mut seen, mut since) = (written(), Instant::now());
     loop {
         if let Ok(done) = timeout(Duration::from_secs(1), &mut work).await {
             return done;
+        }
+        if let Some(most) = most.filter(|m| began.elapsed() >= *m) {
+            return Err(Hung(format!("the snapshot isn't done after {most:?}")).into());
         }
         let now = written();
         if now != seen {
