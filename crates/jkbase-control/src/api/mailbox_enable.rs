@@ -3,6 +3,7 @@
 
 use super::first_mailbox::OPERATOR_ENABLES;
 use super::mail_approval::not_approved;
+use super::mail_operator::mail_setup_for;
 use super::mailboxes::{answer, no_mailboxes, plane_status};
 use super::*;
 use crate::store::{EnableRefusal, PlaneEnable, PlaneState};
@@ -31,11 +32,12 @@ struct NoPlane {
 async fn get_mailbox_plane(
     State(state): State<Arc<AppState>>,
     Extension(tenant): Extension<Tenant>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if !owns_project(&state, &tenant, &id) {
+    let Some(owner) = mail_setup_for(&state, &tenant, &headers, &id, "see whether it has mailboxes") else {
         return project_not_found(&id);
-    }
+    };
     let plane = match state.store.mailbox_plane(&id) {
         Ok(p) => p,
         Err(e) => return internal_error(e),
@@ -43,7 +45,7 @@ async fn get_mailbox_plane(
     let stopped = |s| matches!(s, PlaneState::Off | PlaneState::Revoked);
     let cannot_enable = match &plane {
         Some(p) if !stopped(p.state) => None,
-        _ => match cannot_enable(&state, &tenant, &id) {
+        _ => match cannot_enable(&state, &owner.tenant_id, &id) {
             Ok(why) => why,
             Err(e) => return internal_error(e),
         },
@@ -65,12 +67,12 @@ async fn get_mailbox_plane(
     }
 }
 
-fn cannot_enable(state: &AppState, tenant: &Tenant, id: &str) -> anyhow::Result<Option<String>> {
+fn cannot_enable(state: &AppState, tenant_id: &str, id: &str) -> anyhow::Result<Option<String>> {
     if !state.mailboxes {
         return Ok(Some(NOT_NOW.into()));
     }
     let (budget, now) = (state.mail_vm_budget_mib, crate::auth::timestamp());
-    let no = state.store.enable_refusal(id, &tenant.id, budget, now)?;
+    let no = state.store.enable_refusal(id, tenant_id, budget, now)?;
     Ok(no.map(|r| refused(id, r).1))
 }
 
@@ -82,15 +84,15 @@ async fn enable_mailbox_plane(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if !owns_project(&state, &tenant, &id) {
+    let Some(owner) = mail_setup_for(&state, &tenant, &headers, &id, "switch mailboxes on") else {
         return project_not_found(&id);
-    }
+    };
     if !state.mailboxes {
         return answer(StatusCode::SERVICE_UNAVAILABLE, NOT_NOW);
     }
     let (budget, now) = (state.mail_vm_budget_mib, crate::auth::timestamp());
     let (store, operator) = (&state.store, state.is_admin_request(&headers));
-    match store.enable_mailboxes_by(&id, &tenant.id, operator, budget, now) {
+    match store.enable_mailboxes_by(&id, &owner.tenant_id, operator, budget, now) {
         Ok(PlaneEnable::Enabled(p)) => {
             // Its letters' stream at the provider.
             state.mail.changed();

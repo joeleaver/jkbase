@@ -1104,7 +1104,9 @@ through to the VM.
 
 ### 8.3 API, CLI, console
 
-All under the project's usual authorisation; "admin" is the project's.
+All under the project's usual authorisation; "admin" is the project's. With the operator's token (`--as-operator`) a jkbase admin
+can also do `GET`, `POST plane`, `GET`, `POST mailboxes` and `PATCH mailboxes/{addr}` (not `suspended`) for a project of another
+owner, to set it up ([mail-vm.md](mail-vm.md#setting-mail-up-for-a-customer)); no other row.
 
 | API (`/projects/{id}/mail/…`) | CLI (`jkbase mail …`) | Who |
 |---|---|---|

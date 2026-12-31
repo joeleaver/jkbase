@@ -1,13 +1,15 @@
 //! Managed mailboxes: the plane, its mailboxes and their log (docs/managed-mailboxes-design.md
 //! §10). Two levels of say: an operator approves mail for a project, and the project's owner makes
 //! mailboxes within the limits. Every rule is the store's ([`crate::store::MailboxRefusal`]); here
-//! are only ownership, the switch and the words. An operator who owns the project sends the token
-//! along to give the names on the platform's own domain that only an operator gives.
+//! are only ownership, the switch and the words. An operator sends the token along to list, add and
+//! change mailboxes of a project it doesn't own ([`mail_setup_for`]), and to give the names on the
+//! platform's own domain that only an operator gives.
 //!
 //! **Off until this build can take mail for them** ([`AppState::mailboxes`]): what would give a
 //! project something it can't use answers 503. Reading and deleting work even so.
 
 use super::git::data_dir;
+use super::mail_operator::mail_setup_for;
 use super::*;
 use crate::store::{
     By, MailVmMemory, Mailbox, MailboxChange, MailboxChangeEntry, MailboxPlane, MailboxRefusal,
@@ -313,9 +315,10 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
 pub(super) async fn list_mailboxes(
     State(state): State<Arc<AppState>>,
     Extension(tenant): Extension<Tenant>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if !owns_project(&state, &tenant, &id) {
+    if mail_setup_for(&state, &tenant, &headers, &id, "list mailboxes").is_none() {
         return project_not_found(&id);
     }
     // The plane last: a restore that ended meanwhile then tells the later date.
@@ -345,7 +348,7 @@ pub(super) enum Gives {
     Mailbox,
 }
 
-/// What every change does around its rule.
+/// [`change_of`], for the project's owner only.
 pub(super) async fn change(
     state: &AppState,
     tenant: &Tenant,
@@ -357,6 +360,18 @@ pub(super) async fn change(
     if !owns_project(state, tenant, id) {
         return project_not_found(id);
     }
+    change_of(state, &tenant.id, headers, id, gives, rule).await
+}
+
+/// What every change does around its rule. `owner`: the project's, which the caller has made sure of.
+async fn change_of(
+    state: &AppState,
+    owner: &str,
+    headers: &HeaderMap,
+    id: &str,
+    gives: Gives,
+    rule: impl FnOnce(By, StorageInUse, u64) -> anyhow::Result<Result<Mailbox, MailboxRefusal>>,
+) -> Response {
     if gives != Gives::Nothing && !state.mailboxes {
         return not_available();
     }
@@ -384,7 +399,7 @@ pub(super) async fn change(
         };
     }
     let by = By {
-        tenant_id: &tenant.id,
+        tenant_id: owner,
         platform_domain: &jkbase_common::routing::normalize_host(&state.platform_domain),
         operator: state.is_admin_request(headers),
         first,
@@ -418,9 +433,12 @@ pub(super) async fn add_mailbox(
     Path(id): Path<String>,
     Json(b): Json<AddMailboxBody>,
 ) -> Response {
-    change(
+    let Some(owner) = mail_setup_for(&state, &tenant, &headers, &id, "add a mailbox") else {
+        return project_not_found(&id);
+    };
+    change_of(
         &state,
-        &tenant,
+        &owner.tenant_id,
         &headers,
         &id,
         Gives::Mailbox,
@@ -440,6 +458,13 @@ pub(super) async fn change_mailbox(
     Path((id, address)): Path<(String, String)>,
     Json(b): Json<ChangeMailboxBody>,
 ) -> Response {
+    let Some(owner) = mail_setup_for(&state, &tenant, &headers, &id, "change a mailbox") else {
+        return project_not_found(&id);
+    };
+    if owner.for_another && b.suspended.is_some() {
+        let no = "only the project's owner suspends a mailbox or allows sign-in again";
+        return answer(StatusCode::FORBIDDEN, no);
+    }
     let c = MailboxChange {
         quota_bytes: b.quota_bytes,
         suspended: b.suspended,
@@ -450,7 +475,8 @@ pub(super) async fn change_mailbox(
         Some(_) => Gives::Storage,
         None => Gives::Something,
     };
-    change(&state, &tenant, &headers, &id, gives, |by, storage, now| {
+    let owner = &owner.tenant_id;
+    change_of(&state, owner, &headers, &id, gives, |by, storage, now| {
         let s = &state.store;
         s.change_mailbox(&id, by, &address, &c, storage, now)
     })

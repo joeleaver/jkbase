@@ -273,8 +273,7 @@ async fn deleting_the_project_takes_the_row_and_the_keys() {
     assert!(st.store.get_mail_domain(APEX).unwrap().is_none());
 }
 
-/// The operator's token, sent along with an owner's call, gives the official names; alone it opens
-/// nobody's mailboxes.
+/// The operator's token gives the official names; without it another's mailboxes aren't there.
 #[tokio::test]
 async fn official_names_need_the_token() {
     use crate::mail::dkim::{DkimKey, Selector};
@@ -305,7 +304,7 @@ async fn official_names_need_the_token() {
     let plus = || j!({"add_aliases": ["postmaster@jkbase.app"]});
     let (s, _) = call(&st, "t1", plain(), "PATCH", jo, plus()).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
-    let (s, _) = call(&st, "t2", admin(), "PATCH", jo, plus()).await;
+    let (s, _) = call(&st, "t2", plain(), "PATCH", jo, plus()).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
     let (s, v) = call(&st, "t1", admin(), "PATCH", jo, plus()).await;
     assert_eq!(

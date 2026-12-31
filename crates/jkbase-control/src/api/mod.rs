@@ -58,6 +58,7 @@ mod mail_backup;
 mod mail_client_setup;
 mod mail_keys;
 mod mail_marketing;
+mod mail_operator;
 mod mail_outbound;
 mod mail_platform_domain;
 mod mailbox_access;
@@ -412,6 +413,8 @@ mod mail_approval_tests;
 mod mail_backup_tests;
 #[cfg(test)]
 mod mail_client_setup_tests;
+#[cfg(test)]
+mod mail_operator_tests;
 #[cfg(test)]
 mod mail_outbound_tests;
 #[cfg(test)]

@@ -172,7 +172,7 @@ async fn an_unverified_domain_or_a_revoked_project_isnt_named() {
     }
     let listed = |st: &Arc<AppState>| {
         let who = super::mail_outbound_tests::tenant("t1");
-        super::mail::list_mail_domains(State(st.clone()), who, Path("a".to_string()))
+        super::mail::list_mail_domains(State(st.clone()), who, HeaderMap::new(), Path("a".to_string()))
     };
     let (_, v) = json(listed(&st).await).await;
     assert!(v.to_string().contains("SRV"), "{v}");
@@ -245,7 +245,7 @@ fn dns(
 async fn verify(st: &Arc<AppState>, who: &str) -> (StatusCode, Value) {
     let path = Path(("a".to_string(), "a.example".to_string()));
     let who = super::mail_outbound_tests::tenant(who);
-    json(super::mail::verify_mail_domain(State(st.clone()), who, path).await).await
+    json(super::mail::verify_mail_domain(State(st.clone()), who, HeaderMap::new(), path).await).await
 }
 
 #[tokio::test]
@@ -297,7 +297,7 @@ async fn the_srv_records_are_listed_and_checked() {
 
     let list = Path("a".to_string());
     let who = super::mail_outbound_tests::tenant("t1");
-    let (_, v) = json(super::mail::list_mail_domains(State(st), who, list).await).await;
+    let (_, v) = json(super::mail::list_mail_domains(State(st), who, HeaderMap::new(), list).await).await;
     let records = v[0]["records"].as_array().unwrap();
     let srv: Vec<_> = records.iter().filter(|r| r["type"] == "SRV").collect();
     assert_eq!(srv.len(), 5);

@@ -5,6 +5,7 @@
 use clap::Subcommand;
 use serde_json::Value;
 
+use super::mailbox::AsOperator;
 use super::{api_json, auth_client, resolve_project_id};
 
 #[derive(Subcommand)]
@@ -14,6 +15,8 @@ pub enum OutboundCommand {
     Request {
         #[arg(long, default_value = "")]
         note: String,
+        #[command(flatten)]
+        operator: AsOperator,
         #[arg(long)]
         project: Option<String>,
         #[arg(long, default_value = "https://api.jkbase.app")]
@@ -21,6 +24,8 @@ pub enum OutboundCommand {
     },
     /// Approval, pauses, today's cap and the reputation window
     Status {
+        #[command(flatten)]
+        operator: AsOperator,
         #[arg(long)]
         project: Option<String>,
         #[arg(long, default_value = "https://api.jkbase.app")]
@@ -190,10 +195,10 @@ pub(super) async fn admin_post(
 
 pub(super) async fn run_outbound(cmd: OutboundCommand) -> anyhow::Result<()> {
     match cmd {
-        OutboundCommand::Request { note, project, api } => {
+        OutboundCommand::Request { note, operator, project, api } => {
             let id = resolve_project_id(project)?;
-            let resp = auth_client()?
-                .post(format!("{api}/projects/{id}/mail/outbound"))
+            let resp = operator
+                .on(auth_client()?.post(format!("{api}/projects/{id}/mail/outbound")))
                 .json(&serde_json::json!({ "note": note }))
                 .send()
                 .await?;
@@ -205,10 +210,10 @@ pub(super) async fn run_outbound(cmd: OutboundCommand) -> anyhow::Result<()> {
                 );
             }
         }
-        OutboundCommand::Status { project, api } => {
+        OutboundCommand::Status { operator, project, api } => {
             let id = resolve_project_id(project)?;
-            let resp = auth_client()?
-                .get(format!("{api}/projects/{id}/mail/outbound"))
+            let resp = operator
+                .on(auth_client()?.get(format!("{api}/projects/{id}/mail/outbound")))
                 .send()
                 .await?;
             print_status(&api_json(resp).await?);

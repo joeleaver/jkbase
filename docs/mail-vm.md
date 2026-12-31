@@ -70,8 +70,8 @@ needs its record put right too: ship it from a store that has it, then the newes
 ## The first mailbox
 
 **It can't be undone.** With it the store needs `mailboxes`, and no build of the server or the mail edge without them starts
-on this machine again ([start-check.md](start-check.md)). So it takes the operator's token. That token opens no
-other owner's project: sign in as the owner of the project it is to be in, which has mail approved and a verified mail domain.
+on this machine again ([start-check.md](start-check.md)). So it takes the operator's token. The project it
+is to be in has mail approved and a verified mail domain; if it isn't yours, add `--project` ([below](#setting-mail-up-for-a-customer)).
 Until there is a first mailbox, switching a project's mailboxes on takes the token too; a customer gets a 403. In this order:
 
 ```bash
@@ -91,6 +91,27 @@ switch mailboxes on and make their own.
 
 Everything before that step can be taken back, with one limit: a project that has switched mailboxes on may have a row
 that builds from before 2026-12-25 can't read.
+
+## Setting mail up for a customer
+
+With the operator's token (`JKBASE_ADMIN_TOKEN`), signed in as anybody, these work on a project of another owner. What they make is
+the owner's, and counts against the owner's limits:
+
+```bash
+jkbase mail approval approve <project>
+jkbase mail domain add example.com --project <project> --as-operator      # shows the DNS records; also list, verify
+jkbase mail outbound request --project <project> --as-operator --note "…" # also status
+jkbase mail outbound approve <project>
+jkbase mail mailboxes enable --project <project> --as-operator            # also status
+jkbase mail mailbox add jo@example.com --project <project> --as-operator  # also list, set (quota, aliases)
+```
+
+The domain must be a verified custom domain of the project first (`jkbase domain add`, `verify`): that is the owner's to do, and so
+is everything else about its mail. App passwords, invites, export, held mail, mail keys, the send log, switching off and deleting
+answer an operator as if the project weren't there; suspending answers `403`. So the customer makes their own password.
+
+The server's log has a line `operator, for the owner: …` for each such call, with the project, its owner and who was signed in. In
+the owner's `mailbox log`, switching on and each change of a mailbox are by `operator`; domains and the request to send aren't in it.
 
 ## Where things are
 

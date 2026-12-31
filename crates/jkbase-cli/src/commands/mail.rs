@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::mail_approval::{ApprovalCommand, run_approval};
 use super::mail_outbound::{OutboundCommand, SuppressionCommand, run_log, run_outbound, run_suppression};
-use super::mailbox::{MailAdminCommand, MailboxCommand, MailboxesCommand, run_mail_admin, run_mailbox, run_mailboxes};
+use super::mailbox::{AsOperator, MailAdminCommand, MailboxCommand, MailboxesCommand, run_mail_admin, run_mailbox, run_mailboxes};
 use super::{api_json, auth_client, resolve_project_id};
 
 #[derive(Subcommand)]
@@ -56,6 +56,8 @@ pub enum MailDomainCommand {
     /// Add a sending domain. It must already be a verified custom domain of this project.
     Add {
         domain: String,
+        #[command(flatten)]
+        operator: AsOperator,
         #[arg(long)]
         project: Option<String>,
         #[arg(long, default_value = "https://api.jkbase.app")]
@@ -63,6 +65,8 @@ pub enum MailDomainCommand {
     },
     /// List sending domains with their status and DNS records
     List {
+        #[command(flatten)]
+        operator: AsOperator,
         #[arg(long)]
         project: Option<String>,
         #[arg(long, default_value = "https://api.jkbase.app")]
@@ -71,6 +75,8 @@ pub enum MailDomainCommand {
     /// Check the domain's DNS records; on success the domain is verified and its DKIM key minted
     Verify {
         domain: String,
+        #[command(flatten)]
+        operator: AsOperator,
         #[arg(long)]
         project: Option<String>,
         #[arg(long, default_value = "https://api.jkbase.app")]
@@ -177,20 +183,23 @@ pub(super) fn print_domain(d: &Value) {
 async fn run_domain(cmd: MailDomainCommand) -> anyhow::Result<()> {
     let client = auth_client()?;
     match cmd {
-        MailDomainCommand::Add { domain, project, api } => {
+        MailDomainCommand::Add { domain, operator, project, api } => {
             let id = resolve_project_id(project)?;
-            let resp = client
-                .post(format!("{api}/projects/{id}/mail/domains"))
+            let again = operator.again(&id);
+            let resp = operator
+                .on(client.post(format!("{api}/projects/{id}/mail/domains")))
                 .json(&serde_json::json!({ "domain": domain }))
                 .send()
                 .await?;
             let d: Value = api_json(resp).await?;
             print_domain(&d);
-            println!("\nThen run: jkbase mail domain verify {}", d["domain"].as_str().unwrap_or(&domain));
+            let domain = d["domain"].as_str().unwrap_or(&domain);
+            println!("\nThen run: jkbase mail domain verify {domain}{again}");
         }
-        MailDomainCommand::List { project, api } => {
+        MailDomainCommand::List { operator, project, api } => {
             let id = resolve_project_id(project)?;
-            let resp = client.get(format!("{api}/projects/{id}/mail/domains")).send().await?;
+            let req = client.get(format!("{api}/projects/{id}/mail/domains"));
+            let resp = operator.on(req).send().await?;
             let list: Vec<Value> = api_json(resp).await?;
             if list.is_empty() {
                 println!("No mail domains for project '{id}'.");
@@ -199,11 +208,11 @@ async fn run_domain(cmd: MailDomainCommand) -> anyhow::Result<()> {
                 print_domain(d);
             }
         }
-        MailDomainCommand::Verify { domain, project, api } => {
+        MailDomainCommand::Verify { domain, operator, project, api } => {
             let id = resolve_project_id(project)?;
             let seg = domain_segment(&domain)?;
-            let resp = client
-                .post(format!("{api}/projects/{id}/mail/domains/{seg}/verify"))
+            let resp = operator
+                .on(client.post(format!("{api}/projects/{id}/mail/domains/{seg}/verify")))
                 .send()
                 .await?;
             let v: Value = api_json(resp).await?;

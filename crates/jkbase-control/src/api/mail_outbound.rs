@@ -1,9 +1,11 @@
 //! Managed mail (M2) outbound: the approval flow (D11), pauses, the owner's delivery log and
 //! suppression list. Design: docs/managed-mail-design.md §4(f), §4(k).
 //!
-//! Owner routes are owner-scoped (another project answers 404). Admin routes need the platform
-//! admin token and also answer 404 without it, so they reveal nothing to a tenant.
+//! Owner routes are owner-scoped (another project answers 404); the request and the status are an
+//! operator's too ([`mail_setup_for`]). Admin routes need the platform admin token and also answer
+//! 404 without it, so they reveal nothing to a tenant.
 
+use super::mail_operator::mail_setup_for;
 use super::*;
 use crate::mail::policy::{self, GATE_MIN_SENT, GATE_WINDOW_DAYS};
 use crate::store::{
@@ -161,18 +163,19 @@ fn bad_note() -> Response {
 pub(super) async fn request_mail_outbound(
     State(state): State<Arc<AppState>>,
     Extension(tenant): Extension<Tenant>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(body): Json<OutboundRequestBody>,
 ) -> Response {
-    if !owns_project(&state, &tenant, &id) {
+    let Some(owner) = mail_setup_for(&state, &tenant, &headers, &id, "ask to send") else {
         return project_not_found(&id);
-    }
+    };
     let Some(note) = clean_note(&body.note) else {
         return bad_note();
     };
     match state
         .store
-        .request_mail_outbound(&id, &tenant.id, &note, crate::auth::timestamp())
+        .request_mail_outbound(&id, &owner.tenant_id, &note, crate::auth::timestamp())
     {
         Ok(OutboundWrite::ProjectGone) => project_not_found(&id),
         Ok(_) => {
@@ -187,9 +190,10 @@ pub(super) async fn request_mail_outbound(
 pub(super) async fn get_mail_outbound(
     State(state): State<Arc<AppState>>,
     Extension(tenant): Extension<Tenant>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if !owns_project(&state, &tenant, &id) {
+    if mail_setup_for(&state, &tenant, &headers, &id, "see the sending status").is_none() {
         return project_not_found(&id);
     }
     status_response(&state, &id)
