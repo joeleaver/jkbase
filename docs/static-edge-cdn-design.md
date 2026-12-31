@@ -1,9 +1,6 @@
 # Serving static files and large files without the VM
 
-> Status: Part A is built: static files of running and sleeping projects, compressed, under limits, with a
-> switch that needs no restart. Which projects it serves is the operator's
-> setting; the way there is in `static-edge-rollout.md`. Part B is a proposal. Written 2026-12-17 from `main` at `0074de6`.
-> Decisions still open are in "Decisions for Joe".
+> Status: static files (since 2026-12-29, compressed since 12-31), public files and the CDN (2026-12-30) are live; signed links are not built.
 
 ## Goals
 

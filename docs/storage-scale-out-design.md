@@ -1,5 +1,7 @@
 # Storage scale-out: getting tenant bytes off the single host
 
+Status: steps 1 and 3 (opt-in disk backups) are built; step 2 exists only as the slow tier, not offered at present; step 4 is not built.
+
 ## Problem
 
 Every byte jkbase stores lives on the one prod host's local disks (2× 4 TB HDD, md RAID1; 163 GB
@@ -144,7 +146,7 @@ likely sit on the `object_store` crate for remote), but not the trait.
 
 ## Phases
 
-### Step 1 — index/bytes split, local only (no behavior change) ← this branch
+### Step 1 — index/bytes split, local only (no behavior change)
 
 - `ObjectIndex` + `SegmentStore` trait + `LocalSegments`, all inside `jkbase-objectstore`.
 - Public `ObjectStore` API unchanged except `get_object`, which returns a manifest handle that streams

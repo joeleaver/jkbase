@@ -4,8 +4,9 @@ The design is in `static-edge-cdn-design.md`, "The CDN" to "Paying for CDN traff
 code: `crates/jkbase-cdn` (the provider), `crates/jkbase-control/src/cdn` (zones and budgets),
 `crates/jkbase-server/src/boot/cdn.rs` (start), `tools/cdn-zones.py` (the operator's part).
 
-Off by default. It carries the files addresses (`files-address.md`) and nothing else; how the two fit together is at the
-end, "The files address on the CDN".
+Off by default on a server you set up. The hosted platform has had it configured since 2026-12-30; a project goes on it only
+when the operator gives it a budget. It carries the files addresses (`files-address.md`) and nothing else; how the two fit
+together is at the end, "The files address on the CDN". What a tenant sees is in [guide/public-files.md](guide/public-files.md#the-cdn).
 
 ## What protects what
 
@@ -47,7 +48,7 @@ Nothing at Bunny slows this down without also slowing an honest launch, so **all
 - A cap set below the budget would stop an honest project short of what it was given, and saves little at the speeds
   that matter: at 10 Gbit/s, 5% of 2 TB is 80 seconds.
 
-**To decide before a customer gets a budget:** whether the amounts above are acceptable. What bounds the loss for sure
+**Before you give a customer a budget,** decide whether the amounts above are acceptable. What bounds the loss for sure
 is the account's balance: keep it, and the automatic top-up, at an amount you can afford to lose.
 
 ## Setting up
@@ -91,6 +92,7 @@ No records are made by hand for projects: the server makes and removes them.
    Without them nothing of the CDN runs. With only one, a key file that others can read, or something from the first list
    missing, the server refuses to start and says what. It doesn't look at DNS then.
 4. After the restart, enter the zones. The server reads each first and refuses one that has no cap or is in use.
+   The `jkbase cdn` commands that change something take the admin token, as `--admin-token` or `JKBASE_ADMIN_TOKEN`.
    ```bash
    jkbase cdn zones --add ID,ID,…
    jkbase cdn zones

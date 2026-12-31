@@ -3,9 +3,13 @@
 `https://<project>.files.<platform>/<bucket>/<key>`: the host serves the objects a project declares public
 (`[storage.public]` in its `jkbase.toml`) straight from the object store. The design is in
 `static-edge-cdn-design.md`, "Public files"; the code is in `jkbase-proxy/src/files/` and
-`jkbase-storage/src/objectstore_service/public_files.rs`. Every step on production needs Joe's yes.
+`jkbase-storage/src/objectstore_service/public_files.rs`. The tenant's view is in
+[guide/public-files.md](guide/public-files.md).
 
-It is **off by default**. Off, `<project>.files.<platform>` is a name nobody has (404) and no certificate is
+**On the hosted platform it is on** (since 2026-12-30). What follows is for switching it on, checking it and taking it
+back on another server, or again. Every step on production needs the platform owner's yes.
+
+On a server you set up it is **off by default**. Off, `<project>.files.<platform>` is a name nobody has (404) and no certificate is
 ordered.
 
 ## Flags
@@ -106,7 +110,7 @@ Other names must answer as before: a project's site, `api.`, `storage.`, and `fi
    certificate. Nothing is written anywhere, so there is nothing to undo.
    Limits set for single projects stay in their quotas. A server from before there were such limits ignores them,
    and drops both from a project's quota whenever it writes it, whatever limit is being set. After going forward again,
-   look at `jkbase quota <project>` and set them anew where they are gone.
+   look at `jkbase quota --project <project>` and set them anew where they are gone.
 2. Leave the DNS records. To remove them after all, take `*.files.<platform>` away first, and
    `files.<platform>`, if there is one, last, once no `_acme-challenge.files.<platform>` record is left either.
 
@@ -134,7 +138,7 @@ one doesn't end anything: downloads under way finish with the version they start
   within 5 seconds:
 
   ```bash
-  jkbase quota <project> --set-files-requests-per-sec 2000 --set-files-downloads 4096 --admin-token <token>
+  jkbase quota --project <project> --set-files-requests-per-sec 2000 --set-files-downloads 4096 --admin-token <token>
   ```
 
   Requests take 1 to 50000 a second, downloads 1 to 8192; `0` returns the default. Tenants can't set either. Under a
