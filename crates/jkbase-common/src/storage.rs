@@ -9,7 +9,7 @@
 //! project's usable quota is its live footprint, not `cap − history`. Symlinks are never
 //! followed for sizing.
 //!
-//! Two views differ ONLY in how a data disk counts:
+//! Two views differ in how a data disk counts:
 //! - **Billed** ([`project_storage_bytes`]): a disk's ACTUAL allocated blocks — what the host
 //!   really spends, metered for usage/billing.
 //! - **Reserved** ([`project_reserved_bytes`]): a disk at its full LOGICAL size — what its guest
@@ -18,6 +18,8 @@
 //!   data disk can never newly push a project over its cap (freed guest blocks aren't returned to
 //!   a sparse image — the guest disk has no discard — so an allocated-blocks cap would only
 //!   ratchet).
+//!
+//! They differ in the compressed copies of the live version's static files too: billed, never reserved.
 //!
 //! And the copy of a mail disk that an upgrade of the mail VM keeps for some days, with its image:
 //! reserved, for the host has to hold it, but never billed.
@@ -30,6 +32,7 @@
 //! TTL-bounded soft cap), which a disk sized meanwhile doesn't see.
 
 use crate::kept_mail_disks;
+use crate::static_copies;
 use crate::vm_paths;
 use crate::vm_role::{VmRole, vm_id};
 use std::os::unix::fs::MetadataExt;
@@ -251,6 +254,12 @@ fn footprint(data_dir: &Path, project_id: &str, deployment_dir: &Path, view: Dis
     // The single deployment version being billed (live, or the one being
     // deployed). Excludes other retained versions; never follows symlinks.
     total = total.saturating_add(dir_bytes(deployment_dir));
+
+    // Its files' compressed copies. Billed, but in no quota check: the host made them, so they are
+    // never why a deploy or an upload is refused. They go when the project needs the room.
+    if matches!(view, DiskView::Billed) {
+        total = total.saturating_add(static_copies::copies_bytes_of(deployment_dir));
+    }
 
     total
 }

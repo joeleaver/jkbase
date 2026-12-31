@@ -3,6 +3,7 @@
 //! host's tree without touching the VM, asleep or not, and meters what it sends.
 
 mod compare;
+mod compressed;
 mod limits;
 mod serving;
 mod sleeping;
@@ -258,6 +259,13 @@ async fn send(port: u16, method: &str, path: &str) -> (String, String, String) {
 
 /// [`send`] with more header lines, each ending in CRLF.
 async fn send_with(port: u16, method: &str, path: &str, headers: &str) -> (String, String, String) {
+    let (head, body) = send_raw(port, method, path, headers).await;
+    let status = head.lines().next().unwrap_or_default().to_string();
+    (status, head, String::from_utf8_lossy(&body).to_string())
+}
+
+/// `(raw head, body)`, the body as the bytes it is.
+async fn send_raw(port: u16, method: &str, path: &str, headers: &str) -> (String, Vec<u8>) {
     let mut sock = connect(port).await;
     sock.write_all(
         format!("{method} {path} HTTP/1.1\r\nHost: {HOST}\r\n{headers}Connection: close\r\n\r\n")
@@ -270,10 +278,10 @@ async fn send_with(port: u16, method: &str, path: &str, headers: &str) -> (Strin
         .await
         .expect("timed out reading response")
         .unwrap();
-    let text = String::from_utf8_lossy(&all).to_string();
-    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
-    let status = head.lines().next().unwrap_or_default().to_string();
-    (status, head.to_string(), body.to_string())
+    let end = all.windows(4).position(|w| w == b"\r\n\r\n");
+    let head = end.unwrap_or(all.len());
+    let body = all.get(head + 4..).unwrap_or_default().to_vec();
+    (String::from_utf8_lossy(&all[..head]).to_string(), body)
 }
 
 /// Wait until the background comparisons have settled to `want`.

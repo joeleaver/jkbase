@@ -41,9 +41,11 @@ const TAP_FRAMES: usize = 256;
 
 /// Headers that differ by design, or that each connection writes for itself. `Content-Length` is
 /// compared as a length.
-const NOT_COMPARED: [HeaderName; 4] = [
+const NOT_COMPARED: [HeaderName; 5] = [
     header::ETAG,
     header::LAST_MODIFIED,
+    // The edge has compressed copies, the VM none.
+    header::VARY,
     header::DATE,
     header::CONTENT_LENGTH,
 ];
@@ -204,7 +206,7 @@ async fn run(
                 move |d: &Disk| {
                     resolve(
                         edge.hosting.fd(d),
-                        &edge.tables,
+                        &edge.sources(),
                         &project_id,
                         &served,
                         &request,

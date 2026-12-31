@@ -11,6 +11,8 @@
 //!   a per-project disk budget (the edge's `io.max`), charged by measuring every disk read in
 //!   one place, [`disk`], the only way to a tenant's bytes. [`room`] bounds the memory its
 //!   chunks take, and [`visitor`] closes a connection that doesn't take what it asked for.
+//! - [`copies`] makes compressed copies of static files in the background, and finds them for a
+//!   request that accepts them.
 //! - A project over its bandwidth cap gets nothing from the edge ([`StaticEdge::set_over_quota`]).
 //! - [`EdgeMode::Compare`] (the default) leaves every answer to the VM and compares a sample
 //!   off the response path ([`compare`]). [`EdgeMode::Serve`], globally or for listed
@@ -23,6 +25,7 @@
 mod beneath;
 pub(crate) mod body;
 mod compare;
+mod copies;
 pub(crate) mod disk;
 pub(crate) mod limits;
 mod meter;
@@ -37,6 +40,8 @@ mod tables;
 mod tests;
 pub(crate) mod visitor;
 
+pub use copies::child::run as compress_child;
+pub use copies::maker::{Host as CopiesHost, Maker, Program, Room};
 pub use limits::ReadLimitsConfig;
 pub use meter::{DeclinedSnapshot, EdgeMeter, EdgeStats, EdgeStatsSnapshot};
 pub(crate) use sleeping::answer_sleeping;
@@ -45,6 +50,7 @@ pub use visitor::VisitorStream;
 use crate::SharedState;
 use crate::body::ProxyBody;
 use crate::visit::{self, App, Backend};
+use copies::IndexCache;
 use disk::{Charge, HostingRoot};
 use hyper::{Request, Response};
 use jkbase_common::served_deployment::{ServedDeployment, ServedDeployments};
@@ -52,7 +58,7 @@ use jkbase_common::static_edge_switch::{Answers, Rule, StaticEdgeSwitch};
 use limits::ReadLimits;
 use pool::ReadPool;
 use request::EdgeRequest;
-use resolve::Resolved;
+use resolve::{Resolved, Sources};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -112,6 +118,7 @@ pub(crate) struct EdgeInner {
     served: ServedDeployments,
     hosting: HostingRoot,
     tables: TableCache,
+    indexes: IndexCache,
     compares: Arc<Semaphore>,
     limits: ReadLimits,
     pool: Arc<ReadPool>,
@@ -145,6 +152,7 @@ impl StaticEdge {
                 served,
                 hosting,
                 tables: TableCache::default(),
+                indexes: IndexCache::default(),
                 compares: Arc::new(Semaphore::new(config.max_compares)),
                 pool: Arc::new(ReadPool::new(config.limits.threads)?),
                 limits: ReadLimits::new(config.limits),
@@ -225,6 +233,14 @@ impl EdgeInner {
             Rule::Set(Answers::Vm) => EdgeMode::Compare,
             Rule::Flags if self.serve_projects.contains(project_id) => EdgeMode::Serve,
             Rule::Flags => self.mode,
+        }
+    }
+
+    /// What answers are worked out with, beside the tree itself.
+    fn sources(&self) -> Sources<'_> {
+        Sources {
+            tables: &self.tables,
+            indexes: self.switch.compresses().then_some(&self.indexes),
         }
     }
 
@@ -316,7 +332,8 @@ impl EdgeInner {
         let looked_up = served.deployment_id.clone();
         let lifetime = self.served.lifetime(project_id);
         let job = move |d: &disk::Disk| {
-            resolve::resolve(edge.hosting.fd(d), &edge.tables, &pid, &served, &request)
+            let from = edge.sources();
+            resolve::resolve(edge.hosting.fd(d), &from, &pid, &served, &request)
         };
         // A page asks for more files at once than a project has slots, so a request waits for
         // one. How many wait is bounded: each holds a body permit.
@@ -346,15 +363,7 @@ impl EdgeInner {
         let head_bytes = response_head_bytes(&answer);
         let pid: Arc<str> = Arc::from(project_id);
         let sending = visitor.map(|v| v.sending(self.clone()));
-        let body = body::metered(
-            self,
-            answer.body,
-            &pid,
-            lifetime,
-            &project,
-            permit,
-            sending,
-        );
+        let body = body::metered(self, answer.body, &pid, lifetime, &project, permit, sending);
         self.meter.add(project_id, request_bytes, head_bytes);
         EdgeStats::bump(&self.stats.served);
         let mut resp = Response::new(body);

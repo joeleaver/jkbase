@@ -21,6 +21,7 @@ curl -s https://api.jkbase.app/static-edge -H "Authorization: Bearer $TOKEN" -H 
 | `{"projects": {"shop": "default"}}` | it goes with everyone again |
 | `{"everyone": "edge"}` | the proxy answers for every project not named |
 | `{"everyone": "default"}` | as the server's flags say (production: the VM, with comparisons) |
+| `{"uncompressed": true}` | the proxy sends files as they are and makes no compressed copies. Those there are stay for `{"uncompressed": false}` |
 | `{"stopped": true}` | **off for all, at once**, comparisons too. The rest is kept for `{"stopped": false}` |
 
 `available: false` in the answer means this server has no edge: `--static-edge off`, or it couldn't start
@@ -35,9 +36,12 @@ curl -s https://api.jkbase.app/static-edge -H "Authorization: Bearer $TOKEN" -H 
 3. Browsers need nothing. The proxy's `ETag`s are its own, so a file kept from the proxy is fetched again
    from the VM once. A redirect to a folder is cached for an hour either way, and is the same.
 
-There is no data to undo: the edge writes nothing but the switch. That is kept in the table `mail_global`,
+There is no data to undo. The edge writes two things. Compressed copies, in `hosting/<project>/compressed/`:
+an older server ignores them, and deletes them with the project; those of versions pruned meanwhile go after
+the next upgrade. By hand, that folder may be deleted at any time. And the switch, which is kept in the table `mail_global`,
 which older servers have too, so they start on this store and go on copying it off the host. They ignore the
-switch; after the next upgrade it holds again, except for projects deleted in between.
+switch; after the next upgrade it holds again, except for projects deleted in between. A server from before
+compression that is told to change the switch forgets `uncompressed`: set it again after the upgrade.
 
 ## A sleeping site at the edge's limits is woken, not refused
 
@@ -77,7 +81,7 @@ After step 3 this also works the other way: a deploy of such a project puts it o
 names it (`served deployment committed`), and whoever watches adds it to the probe in the same round.
 
 Before switching a project, fetch all its pages and files and keep status, headers and a checksum of each body;
-fetch them again right after. Only `ETag`, `Last-Modified` and `Date` may differ. Any other difference: that
+fetch them again right after. Fetch without `Accept-Encoding`. Only `ETag`, `Last-Modified`, `Vary` and `Date` may differ. Any other difference: that
 project goes back to its VM until it is explained.
 
 By hand, right after each switch: a page, a script, a missing file and part of a large file are right, and
@@ -158,5 +162,8 @@ It answers with the state, `"stopped":true` in it. Then see that `served` stops 
 - `ETag` and `Last-Modified` differ from the VM's: the first visit after a switch downloads files again.
 - A visitor who takes less than 64 KiB a minute, a paused download for instance, is cut off. The browser
   can resume it.
-- Nothing is compressed, as today: the VM doesn't compress either. Compression comes later.
+- Text, scripts, `.wasm` and the like go out compressed (Brotli or gzip) to browsers that accept it, once the
+  background job has made the copies. Until then, and from the VM, they go out as they are. When a file's
+  copies are there its `ETag` changes once; from then on it stays the same for as long as the content does,
+  across deploys. The copies of the live version count as storage, the bytes sent as bandwidth.
 - A deploy with a site or route prefix over 256 characters is refused.

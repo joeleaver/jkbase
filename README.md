@@ -1388,6 +1388,11 @@ A single `jkbase-server` process is the control plane, the reverse proxy, and th
   everyone), the proxy answers static requests itself from the live deployment, so a sleeping site needs no
   wake. A page of a project that also has an app wakes it in the background. These bytes count towards the
   bandwidth cap. Anything else, or over the proxy's limits, goes to the VM.
+- **Compressed static files.** The files the proxy serves itself go out as Brotli or gzip to browsers that
+  accept it: text, scripts, `.wasm`, `.json`, `.svg` and the like, up to 128 MiB each. There is nothing to
+  configure: the copies are made in the background after a deploy, and until then the file is sent as it is.
+  Bandwidth counts the bytes sent. The live version's copies count as storage, but never stop a deploy or an
+  upload: they go when the project needs the room.
 - **Per-project microVM.** Each project boots its own kernel under Firecracker + the jailer with a
   content-addressed, layered read-only rootfs (shared Wolfi base + per-language runtime, page-cached
   across tenants) plus a thin app layer. An in-VM `jkbase-agent` mounts the layers, injects secrets,

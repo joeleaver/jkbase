@@ -30,6 +30,9 @@ socket2 = "0.6"
 libc = "0.2"
 sha2 = { workspace = true }
 httpdate = { workspace = true }
+# The compressed copies of static files, made in a process of their own.
+brotli = { workspace = true }
+flate2 = { workspace = true }
 
 [dev-dependencies]
 # Paused-clock tests (`#[tokio::test(start_paused = true)]`) for timeout paths.

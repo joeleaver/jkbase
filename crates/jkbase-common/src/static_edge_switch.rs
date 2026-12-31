@@ -26,6 +26,8 @@ pub struct SwitchSettings {
     /// For every project not named below. `None`: as the server's flags say.
     pub everyone: Option<Answers>,
     pub projects: BTreeMap<String, Answers>,
+    /// The edge sends files as they are, and makes no compressed copies. Those there are stay.
+    pub uncompressed: bool,
 }
 
 /// What the switch says for one project.
@@ -55,6 +57,12 @@ impl StaticEdgeSwitch {
             Some(answers) => Rule::Set(answers),
             None => Rule::Flags,
         }
+    }
+
+    /// Whether the edge sends compressed copies, and has them made.
+    pub fn compresses(&self) -> bool {
+        let s = (self.settings.read()).unwrap_or_else(PoisonError::into_inner);
+        !s.stopped && !s.uncompressed
     }
 
     /// Make the settings what `change` stored and returns. If it fails nothing changes here, and
@@ -95,6 +103,7 @@ mod tests {
             stopped: false,
             everyone: Some(Answers::Edge),
             projects: [("a".to_string(), Answers::Vm)].into(),
+            uncompressed: false,
         };
         switch.sync(|| Ok::<_, ()>(s.clone())).unwrap();
         assert_eq!(switch.rule("a"), Rule::Set(Answers::Vm));

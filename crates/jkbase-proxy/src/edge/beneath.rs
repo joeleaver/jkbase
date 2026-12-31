@@ -14,6 +14,7 @@
 //! reading, through its own descriptor's `/proc/self/fd` link — the same inode, never a second
 //! lookup by name — and checked again (same device and inode, still regular).
 
+use jkbase_common::static_copies::TreeId;
 use std::ffi::{CString, OsStr};
 use std::fs::File;
 use std::io::{self, Read};
@@ -187,6 +188,15 @@ fn reopen_for_reading(fd: &OwnedFd, st: &libc::stat) -> Option<File> {
     let again = fstat(file.as_fd()).ok()?;
     (again.st_dev == st.st_dev && again.st_ino == st.st_ino && is_type(&again, libc::S_IFREG))
         .then_some(file)
+}
+
+/// Which folder `dir` is (it may be open `O_PATH`).
+pub(crate) fn tree_id(dir: BorrowedFd<'_>) -> io::Result<TreeId> {
+    let st = fstat(dir)?;
+    Ok(TreeId {
+        inode: st.st_ino,
+        changed: (st.st_ctime, st.st_ctime_nsec),
+    })
 }
 
 /// Open the directory at `path` (one or more plain components joined by `/`) beneath `dir`,

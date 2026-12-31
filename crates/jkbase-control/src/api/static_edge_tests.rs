@@ -46,13 +46,22 @@ async fn an_operator_switches_it_at_once_and_for_good() {
 
     let (_, v) = call(&st, admin(), "PUT", j!({ "stopped": true })).await;
     let stopped = j!({
-        "available": true, "stopped": true, "everyone": null, "projects": { "a": "edge" }
+        "available": true, "stopped": true, "everyone": null, "projects": { "a": "edge" },
+        "uncompressed": false
     });
     assert_eq!(v, stopped);
     assert_eq!(switch.rule("a"), Rule::Stopped);
     // What a restart reads.
     let stored = st.store.static_edge_settings().unwrap();
     assert!(stored.stopped && stored.projects["a"] == Answers::Edge);
+
+    assert!(!switch.compresses(), "stopped");
+    let on = j!({ "stopped": false });
+    call(&st, admin(), "PUT", on).await;
+    assert!(switch.compresses(), "on unless switched off");
+    call(&st, admin(), "PUT", j!({ "uncompressed": true })).await;
+    assert!(!switch.compresses() && switch.rule("a") == Rule::Set(Answers::Edge));
+    assert!(st.store.static_edge_settings().unwrap().uncompressed);
 
     // Deleted by a server that doesn't know these rows, then registered again: not its setting.
     let mut project = st.store.get_project("a").unwrap().unwrap();

@@ -118,6 +118,8 @@ use tokio::sync::{Mutex, RwLock};
 use tracing::info;
 
 fn main() -> Result<()> {
+    // The child that reads one tenant's file: before all else, with no thread and no secret.
+    boot::static_copies::run_if_child();
     if jkbase_common::needs::answered_capabilities(jkbase_common::needs::SERVER_CAPABILITIES) {
         return Ok(());
     }
@@ -563,6 +565,10 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
     // so the teardown sees the settled platform state.
     tokio::spawn(jkbase_control::api::server_names_loop(state.clone()));
     boot::loops::spawn_project_delete_retry_loop(state);
+
+    if let Some(edge) = &static_edge {
+        boot::static_copies::start(edge, &data_dir, &store);
+    }
 
     boot::loops::spawn_loops(
         &args,

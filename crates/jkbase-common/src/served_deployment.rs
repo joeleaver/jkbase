@@ -63,6 +63,15 @@ impl ServedDeployments {
             .cloned()
     }
 
+    /// Every project's, as of now.
+    pub fn all(&self) -> Vec<(String, ServedDeployment)> {
+        (self.map.read())
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(id, d)| (id.clone(), d.clone()))
+            .collect()
+    }
+
     /// The lifetime of the project now called `project_id`. Take it before [`Self::get`]: with an
     /// entry still there after it, it is that entry's project's.
     pub fn lifetime(&self, project_id: &str) -> Lifetime {

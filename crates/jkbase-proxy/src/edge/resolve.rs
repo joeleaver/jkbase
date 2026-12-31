@@ -8,12 +8,14 @@
 //! correct fallback for everything.
 
 use super::beneath::{self, Entry};
+use super::copies::{self, Found as Known, IndexCache};
 use super::disk::TenantFile;
 use super::request::EdgeRequest;
 use super::tables::TableCache;
 use hyper::StatusCode;
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use jkbase_common::served_deployment::ServedDeployment;
+use jkbase_routing::encoding::{Encoding, compressible};
 use jkbase_routing::policy::{
     Conditionals, RangeOutcome, cache_control, guess_mime, not_modified, parse_range, range_applies,
 };
@@ -85,10 +87,17 @@ fn plain_component(id: &str) -> bool {
     !id.is_empty() && id != "." && id != ".." && !id.bytes().any(|b| b == b'/' || b == 0)
 }
 
+/// What the edge keeps in memory to answer from.
+pub(crate) struct Sources<'a> {
+    pub(crate) tables: &'a TableCache,
+    /// `None`: files are sent as they are.
+    pub(crate) indexes: Option<&'a IndexCache>,
+}
+
 /// Resolve `req` for `project_id`, serving `served`, from the hosting root `hosting`.
 pub(crate) fn resolve(
     hosting: BorrowedFd<'_>,
-    cache: &TableCache,
+    from: &Sources<'_>,
     project_id: &str,
     served: &ServedDeployment,
     req: &EdgeRequest,
@@ -101,10 +110,10 @@ pub(crate) fn resolve(
         return Resolved::Vm(Declined::NoTree);
     };
     let id = &served.deployment_id;
-    let known = cache.get(id).unwrap_or_else(|| {
+    let known = from.tables.get(id).unwrap_or_else(|| {
         let (tables, bytes) = load_tables(root.as_fd());
         let tables = tables.map(Arc::new);
-        cache.put(id, tables.clone(), bytes);
+        from.tables.put(id, tables.clone(), bytes);
         tables
     });
     let Some(tables) = known else {
@@ -114,6 +123,16 @@ pub(crate) fn resolve(
         Ok(target) => target,
         Err(why) => return Resolved::Vm(why),
     };
+    let copies = from.indexes.and_then(|cache| {
+        Some(copies::Source {
+            cache,
+            hosting,
+            project_id,
+            deployment_id: id,
+            version: served.version,
+            tree: beneath::tree_id(root.as_fd()).ok()?,
+        })
+    });
     let (site_dir, label) = match target.root {
         StaticRoot::Site(site) => {
             let name = site.dir_name();
@@ -128,6 +147,7 @@ pub(crate) fn resolve(
         served,
         label: &label,
         req,
+        copies,
     };
     let mut resolved = walk(site_dir, target.walk(), target.block_internal(), &ctx);
     if let Resolved::Answer(answer) = &mut resolved {
@@ -217,6 +237,19 @@ struct FileCtx<'a> {
     /// The site folder (`_site_<name>`), or empty for the deployment root.
     label: &'a str,
     req: &'a EdgeRequest,
+    /// `None`: no compressed copies.
+    copies: Option<copies::Source<'a>>,
+}
+
+impl FileCtx<'_> {
+    /// What is known of the file at `path`, of a kind that may have copies.
+    fn known(&self, path: &SitePath, size: u64) -> Option<Known> {
+        let label = Some(self.label.as_bytes()).filter(|l| !l.is_empty());
+        let parts = path.segments().map(OsStr::as_encoded_bytes);
+        self.copies
+            .as_ref()?
+            .find(label.into_iter().chain(parts), size)
+    }
 }
 
 fn walk(
@@ -285,8 +318,8 @@ fn probe(
     }
 }
 
-/// The `ETag` until content hashes exist (design, "Headers"): deployment id, size and path.
-/// A file's own mtime is tenant-chosen (and repeated by a reproducible build), so it can't
+/// The `ETag` of a file whose content hash isn't known (design, "Headers"): deployment id, size and
+/// path. A file's own mtime is tenant-chosen (and repeated by a reproducible build), so it can't
 /// tell versions apart; the deployment id is never reused.
 fn etag(ctx: &FileCtx<'_>, path: &SitePath, size: u64) -> String {
     let mut h = Sha256::new();
@@ -300,12 +333,26 @@ fn etag(ctx: &FileCtx<'_>, path: &SitePath, size: u64) -> String {
     format!("\"{id}-{size:x}-{}\"", hex8(&path_hash))
 }
 
+/// The `ETag` of content whose hash is known: the same in every version that has it, and another
+/// one for each encoding, as a validator names the bytes sent.
+fn content_etag(known: &Known, encoding: Option<Encoding>) -> String {
+    let hash = copies::hex(&known.content()[..16]);
+    match encoding {
+        Some(e) => format!("\"{hash}-{}\"", e.suffix()),
+        None => format!("\"{hash}\""),
+    }
+}
+
 fn hex8(bytes: &[u8]) -> String {
     bytes.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
 /// A located file: 200, 206/416 (Range) or 304 (conditional), with the agent's headers except
 /// the validators: `ETag` (above) and `Last-Modified`, the activation time.
+///
+/// Compressed if the client accepts it and there is a copy. A range is of the file as it is: with
+/// an `If-Range`, only for a client that holds that. It can't take one for the other, as each has
+/// its own `ETag`, and a compressed answer has no `Last-Modified`, which would be the same for both.
 fn file_response(
     ctx: &FileCtx<'_>,
     path: &SitePath,
@@ -313,9 +360,26 @@ fn file_response(
     size: u64,
     conds: &Conditionals<'_>,
 ) -> EdgeAnswer {
-    let etag = etag(ctx, path, size);
-    let activated = ctx.served.activated_at;
     let name = path.under(Path::new(""));
+    let may_have_copies = ctx.copies.is_some() && compressible(&name);
+    let known = may_have_copies.then(|| ctx.known(path, size)).flatten();
+    let plain_etag = match &known {
+        Some(known) => content_etag(known, None),
+        None => etag(ctx, path, size),
+    };
+    let activated = ctx.served.activated_at;
+    let range = (conds.range)
+        .filter(|_| range_applies(conds, &plain_etag, activated))
+        .map_or(RangeOutcome::Full, |spec| parse_range(spec, size));
+    let copy = (known.as_ref())
+        .filter(|_| range == RangeOutcome::Full)
+        // Who still has the file as it is keeps it.
+        .filter(|_| !not_modified(conds, &plain_etag, activated))
+        .and_then(|known| {
+            let (encoding, len) = ctx.req.accept.choose(known.copies())?;
+            Some((encoding, known.open(encoding)?, len, known))
+        });
+
     let mut headers = HeaderMap::new();
     let set = |h: &mut HeaderMap, k: HeaderName, v: &str| {
         if let Ok(v) = HeaderValue::from_str(v) {
@@ -323,16 +387,31 @@ fn file_response(
         }
     };
     set(&mut headers, header::CONTENT_TYPE, guess_mime(&name));
-    set(&mut headers, header::ETAG, &etag);
-    set(
-        &mut headers,
-        header::LAST_MODIFIED,
-        &httpdate::fmt_http_date(UNIX_EPOCH + Duration::from_secs(activated)),
-    );
     set(&mut headers, header::CACHE_CONTROL, cache_control(&name));
-    set(&mut headers, header::ACCEPT_RANGES, "bytes");
+    if may_have_copies {
+        // Also before there is a copy: a cache mustn't hold on to the answer for everyone.
+        set(&mut headers, header::VARY, "Accept-Encoding");
+    }
+    let etag = match &copy {
+        Some((encoding, _, _, known)) => {
+            set(&mut headers, header::CONTENT_ENCODING, encoding.token());
+            content_etag(known, Some(*encoding))
+        }
+        None => {
+            set(
+                &mut headers,
+                header::LAST_MODIFIED,
+                &httpdate::fmt_http_date(UNIX_EPOCH + Duration::from_secs(activated)),
+            );
+            set(&mut headers, header::ACCEPT_RANGES, "bytes");
+            plain_etag
+        }
+    };
+    set(&mut headers, header::ETAG, &etag);
 
     if not_modified(conds, &etag, activated) {
+        // The `ETag` says which; a cache mustn't put this on what it has.
+        headers.remove(header::CONTENT_ENCODING);
         return finish(
             StatusCode::NOT_MODIFIED,
             headers,
@@ -341,35 +420,30 @@ fn file_response(
             ctx.req.head,
         );
     }
-    let (status, start, len) = match conds
-        .range
-        .filter(|_| range_applies(conds, &etag, activated))
-    {
-        Some(spec) => match parse_range(spec, size) {
-            RangeOutcome::Partial { start, end } => {
-                set(
-                    &mut headers,
-                    header::CONTENT_RANGE,
-                    &format!("bytes {start}-{end}/{size}"),
-                );
-                (StatusCode::PARTIAL_CONTENT, start, end - start + 1)
-            }
-            RangeOutcome::Unsatisfiable => {
-                // The agent's 416 carries only these two.
-                let mut h = HeaderMap::new();
-                set(&mut h, header::ACCEPT_RANGES, "bytes");
-                set(&mut h, header::CONTENT_RANGE, &format!("bytes */{size}"));
-                return finish(
-                    StatusCode::RANGE_NOT_SATISFIABLE,
-                    h,
-                    AnswerBody::Empty,
-                    0,
-                    ctx.req.head,
-                );
-            }
-            RangeOutcome::Full => (StatusCode::OK, 0, size),
-        },
-        None => (StatusCode::OK, 0, size),
+    let (status, file, start, len) = match (range, copy) {
+        (RangeOutcome::Partial { start, end }, _) => {
+            set(
+                &mut headers,
+                header::CONTENT_RANGE,
+                &format!("bytes {start}-{end}/{size}"),
+            );
+            (StatusCode::PARTIAL_CONTENT, file, start, end - start + 1)
+        }
+        (RangeOutcome::Unsatisfiable, _) => {
+            // The agent's 416 carries only these two.
+            let mut h = HeaderMap::new();
+            set(&mut h, header::ACCEPT_RANGES, "bytes");
+            set(&mut h, header::CONTENT_RANGE, &format!("bytes */{size}"));
+            return finish(
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                h,
+                AnswerBody::Empty,
+                0,
+                ctx.req.head,
+            );
+        }
+        (RangeOutcome::Full, Some((_, copy, len, _))) => (StatusCode::OK, copy, 0, len),
+        (RangeOutcome::Full, None) => (StatusCode::OK, file, 0, size),
     };
     let body = AnswerBody::File {
         file: TenantFile::new(file),

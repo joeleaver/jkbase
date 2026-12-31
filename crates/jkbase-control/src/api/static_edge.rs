@@ -42,6 +42,7 @@ impl From<Setting> for Option<Answers> {
 pub(super) struct ChangeRequest {
     stopped: Option<bool>,
     everyone: Option<Setting>,
+    uncompressed: Option<bool>,
     #[serde(default)]
     projects: BTreeMap<String, Setting>,
 }
@@ -86,6 +87,7 @@ async fn change(
     let change = SwitchChange {
         stopped: req.stopped,
         everyone: req.everyone.map(Into::into),
+        uncompressed: req.uncompressed,
         projects: (req.projects.into_iter())
             .map(|(id, setting)| (id, setting.into()))
             .collect(),

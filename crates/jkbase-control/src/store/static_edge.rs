@@ -15,6 +15,9 @@ const PROJECT: &str = "static_edge:project:";
 struct Everyone {
     stopped: bool,
     answers: Option<Answers>,
+    /// A server that doesn't know it drops it at its next change: compression is on again then.
+    #[serde(default)]
+    uncompressed: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -31,6 +34,7 @@ pub struct SwitchChange {
     pub stopped: Option<bool>,
     /// `Some(None)`: back to the server's flags.
     pub everyone: Option<Option<Answers>>,
+    pub uncompressed: Option<bool>,
     /// `None` for a project: it goes with everyone again.
     pub projects: Vec<(String, Option<Answers>)>,
 }
@@ -91,6 +95,7 @@ impl Store {
             let mut everyone = read_everyone(&table)?;
             everyone.stopped = change.stopped.unwrap_or(everyone.stopped);
             everyone.answers = change.everyone.unwrap_or(everyone.answers);
+            everyone.uncompressed = change.uncompressed.unwrap_or(everyone.uncompressed);
             table.insert(EVERYONE, serde_json::to_vec(&everyone)?.as_slice())?;
             read_settings(&table, &projects)?
         };
@@ -127,7 +132,7 @@ fn read_everyone(table: &impl ReadableTable<&'static str, &'static [u8]>) -> Res
         tracing::error!(error = %e, "the static edge's switch is unreadable; the edge is stopped");
         Everyone {
             stopped: true,
-            answers: None,
+            ..Everyone::default()
         }
     }))
 }
@@ -161,5 +166,6 @@ fn read_settings(
         stopped: everyone.stopped,
         everyone: everyone.answers,
         projects: named,
+        uncompressed: everyone.uncompressed,
     })
 }
