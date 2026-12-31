@@ -206,18 +206,23 @@ pub(crate) fn check_owner(dir: &Path) -> Result<()> {
 /// control store, which the server made itself. The directory may be another's (made at setup, by an
 /// admin who then runs the server as root); it counts only where there is no store yet.
 pub(crate) fn check_server_user(data: &Path) -> Result<()> {
-    is_server_user(data, euid())
+    is_server_user(&data.join("jkbase.redb"), data, euid())
 }
 
-pub(super) fn is_server_user(data: &Path, euid: u32) -> Result<()> {
-    let store = data.join("jkbase.redb");
+pub(super) fn is_server_user(store: &Path, data: &Path, euid: u32) -> Result<()> {
     // The entry itself: a link the directory's owner made mustn't lend them its target's owner.
     match store.symlink_metadata() {
-        Ok(entry) => owned_by(&store, &entry, euid),
-        Err(e) if e.kind() == ErrorKind::NotFound => owned_by(data, &data.metadata()?, euid).context(
-            "there is no control store here to tell the server's user by, so the data dir must be \
-             theirs: if the server is to run as you, chown it to yourself (the directory alone)",
-        ),
+        Ok(entry) => owned_by(store, &entry, euid),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let dir = data
+                .metadata()
+                .with_context(|| data.display().to_string())?;
+            owned_by(data, &dir, euid).context(
+                "there is no control store here to tell the server's user by, so the data dir's \
+                 owner counts. On a new machine whose server is to run as you, give yourself the \
+                 directory (chown it alone); else check --data-dir",
+            )
+        }
         Err(e) => Err(e).with_context(|| store.display().to_string()),
     }
 }
