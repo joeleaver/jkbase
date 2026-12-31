@@ -50,7 +50,7 @@ Paths under `/_jkbase` are reserved for the platform: from the internet they alw
 every host, whatever your routes say. The platform itself still reaches them inside your VM; that is how
 `[mail.inbound] route = "/_jkbase/mail"` [gets your mail](receiving-mail.md).
 
-WebSocket and other HTTP upgrades are passed through to servers.
+WebSocket and other HTTP upgrades are passed through to servers, except upgrades to HTTP/2 (`h2c`) or TLS.
 
 ## What your app gets
 

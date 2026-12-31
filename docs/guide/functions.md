@@ -32,8 +32,8 @@ addEventListener('fetch', (event) => {
 });
 ```
 
-**Keep the `[hosting]` table.** Without it, a project that has only functions also serves its whole source tree as
-a static site ([static sites](static-sites.md)).
+Paths no route or function answers get `404`. To serve files beside your functions, name their folder with
+`[hosting] public` ([static sites](static-sites.md)).
 
 `jkbase deploy`, then open `https://my-app.jkbase.app/hello/`. A function is also reachable at
 `/functions/hello` without a route.
@@ -69,6 +69,8 @@ schedule = "0 6 * * mon-fri"   # 06:00 UTC, Monday to Friday
 - **Check your expression:** an invalid one never runs, and the deploy doesn't complain.
 - A run arrives as `POST /functions/<name>` with the header `x-jkbase-trigger: schedule`. It wakes a sleeping
   project.
+- The function's address is public, so check that header if only the schedule may run it. Nobody outside can send
+  it: jkbase removes every `x-jkbase-*` header from requests that come in from the internet.
 - Runs may start up to about 30 seconds late. After an outage, missed runs from the last hour become one run.
 
 ## Outbound calls

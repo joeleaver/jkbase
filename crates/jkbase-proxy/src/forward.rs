@@ -150,7 +150,7 @@ pub(crate) async fn forward_to_api(
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
     spawn_backend_conn(conn, upgrade);
 
-    // Strips host, the trusted internal site header, and any client-supplied identity headers,
+    // Strips host, the platform's own headers, and any client-supplied identity headers,
     // then stamps the verified ones (anti-spoof).
     let mut builder = Request::builder().method(req.method()).uri(&uri);
     for (key, value) in &build_forward_headers(req.headers(), client, true) {
@@ -232,8 +232,8 @@ pub(crate) async fn forward_request(
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
     spawn_backend_conn(conn, out.client_upgrade.is_some());
 
-    // Drops any inbound site header (a client must not pick the served site) and any inbound
-    // client-identity headers, then stamps the verified client IP + scheme. The proxy is the sole
+    // Drops the platform's own headers from a client's request (it must not pick the served site,
+    // nor pass for the scheduler) and any inbound client-identity headers, then stamps the verified client IP + scheme. The proxy is the sole
     // authority for all of them.
     let mut builder = Request::builder().method(out.head.method.clone()).uri(&uri);
     for (key, value) in &build_forward_headers(&out.head.headers, app.client, false) {
