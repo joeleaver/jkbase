@@ -6,7 +6,7 @@ use super::super::restore::by_hand::{Opened, ended};
 use super::super::restore::cli::{
     Console, age, clean, on_process, open_control, parsed, typed, utc,
 };
-use super::super::restore::install::check_owner;
+use super::super::restore::install::check_server_user;
 use super::super::restore::interrupt::{self, Interrupt};
 use super::super::restore::pick::{Picked, checked};
 use super::choose::{self, Kind, Newest, Stands};
@@ -148,8 +148,8 @@ async fn command(
         chosen || !args.replace,
         "--replace needs --newest or --record: which copy is to take the disk's place"
     );
+    check_server_user(&args.data_dir)?;
     let control = open_control(&args.data_dir)?;
-    check_owner(&args.data_dir)?;
     // Before anything else: a run that was cut off may have left a tenant's disk.
     clear(&args.data_dir)?;
     let mut told = false;

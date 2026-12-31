@@ -1,7 +1,7 @@
 //! The machine a run restores to: its data dir, locked, and what the run has done there so far.
 //! However the run ends, this takes back what it can and says how things stand.
 
-use super::super::restore::install::{check_owner, remove_tree, sync_dir};
+use super::super::restore::install::{check_server_user, remove_tree, sync_dir};
 use super::super::restore::interrupt::Interrupt;
 use super::ending::{Ending, Failed, Live};
 use super::{Report, STAGING, disk, hold, install};
@@ -34,7 +34,7 @@ pub(crate) async fn run_on<'a>(
     work: impl AsyncFnOnce(&mut Machine<'a>) -> Result<Report>,
 ) -> Result<Report, Failed> {
     let dir = File::open(data).with_context(|| format!("data dir {}", data.display()))?;
-    check_owner(data)?;
+    check_server_user(data)?;
     let _alone = install::lock(dir, "another restore-control is running on this data dir")?;
     let mut m = Machine {
         data,

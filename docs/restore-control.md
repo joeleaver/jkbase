@@ -62,6 +62,23 @@ only copy**, on one disk ("If an owner can't be reached" below).
     then rebake the toolchains with it (`tools/rebake-toolchains.sh --ca <ca.crt>`): baked for the old CA, they can't fetch packages.
 
 Run every command as the server's user (root in production).
+`restore-control`, `restore-db` and `restore-disk` refuse anyone else, whose files the server couldn't open. The control
+store's owner tells them who that is; on a machine without one, the data directory's.
+
+**"… belongs to uid …, not to you"**, and you are the server's user:
+
+- It names `jkbase.redb`: the control store was put there by another user. `sudo chown root <data-dir>/jkbase.redb`, if
+  root is who the server runs as.
+- It names the data directory: there is no control store in it, or this build is an older one, which always asks for the
+  directory's owner. An admin who made it at setup still has it. Give it to the server's user for the restore, the directory
+  alone and not what is in it, and give it back afterwards:
+
+```bash
+stat -Lc %u <data-dir>           # note it
+sudo chown root <data-dir>      # not -R
+# … the restore …
+sudo chown <uid> <data-dir>
+```
 
 ## Steps
 
