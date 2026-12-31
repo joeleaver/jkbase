@@ -33,6 +33,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use tokio::process::{Child, Command};
+use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tracing::{info, warn};
@@ -245,14 +246,16 @@ impl Jail {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
-        // An unfinished hibernate leaves the guest's memory here.
-        remove_if_there(&self.next.0)?;
-        remove_if_there(&self.next.1)?;
-        self.snapshot_is_over();
-        for chroot in self.chroots()? {
-            clear::clear(&chroot)?;
-        }
-        Ok(())
+        in_one_go(|| {
+            // An unfinished hibernate leaves the guest's memory here.
+            remove_if_there(&self.next.0)?;
+            remove_if_there(&self.next.1)?;
+            self.snapshot_is_over();
+            for chroot in self.chroots()? {
+                clear::clear(&chroot)?;
+            }
+            Ok(())
+        })
     }
 
     /// Where a chroot of this id may be: under each Firecracker release that ever ran. The cgroup is
@@ -271,6 +274,16 @@ impl Jail {
             }
         }
         Ok(chroots)
+    }
+}
+
+/// `work`, which blocks, while the runtime's other tasks go on elsewhere. Not `spawn_blocking`: a caller
+/// that is dropped would leave that behind, still at work on a jail that may be another VM's by then.
+/// This ends before anybody can drop the caller. A runtime of one thread, as in tests, just waits.
+fn in_one_go<T>(work: impl FnOnce() -> T) -> T {
+    match Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
+        _ => work(),
     }
 }
 
@@ -384,8 +397,8 @@ impl VmInstance {
     /// [`adopt`](Self::adopt), jailed. Refused unless process `fc_pid` is still the one that
     /// started at `fc_starttime` and sits in this very jail as its uid; the caller then clears the
     /// jail with [`reap_jail`] before it boots the VM again. The jail's limits are written anew, so a
-    /// release may change them. Blocks for a moment. **Only a VM whose guest answers:** one that is
-    /// still being snapshotted has its RAM taken away.
+    /// release may change them. Blocks for a moment, but no other task of the runtime. **Only a VM
+    /// whose guest answers:** one that is still being snapshotted has its RAM taken away.
     pub fn adopt_jailed(
         id: &str,
         firecracker_bin: &Path,
@@ -401,7 +414,7 @@ impl VmInstance {
             proc_alive_at(fc_pid, fc_starttime),
             "pid {fc_pid} is not the VM's any more"
         );
-        jail.settle()?;
+        in_one_go(|| jail.settle())?;
         Ok(VmInstance {
             id: id.to_string(),
             socket_path: jail.layout.host_socket.clone(),
