@@ -5,8 +5,7 @@ separate program that extends their locks, checks them and deletes the old ones.
 [cold-storage-tier-design.md](cold-storage-tier-design.md), "The life of a copy" and "What the keeper trusts".
 
 Checking a copy opens tenants' data, which only ever happens in a throwaway microVM: "The check VM" below. It checks
-databases, files indexes, the control store, and the disks of apps and mail VMs. No disk is copied before the server's
-copy job is there.
+databases, files indexes, the control store, and the disks of apps and mail VMs.
 
 **Nobody is told by the keeper itself**, and the unit has no `OnFailure=`. The server reads the reports once it has
 `keeper_report_key`, and a check outside it must ask what it found: "What the server does with a report", below. Until both

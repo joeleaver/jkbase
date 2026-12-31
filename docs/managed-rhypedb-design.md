@@ -1,6 +1,6 @@
 # Managed RhypeDB on jkbase — Design
 
-> Status: design. Target path `docs/managed-rhypedb-design.md`. Companion to `docs/build-subsystem-design.md` and `docs/function-outbound-io-design.md`. **Threat model is load-bearing: ALL tenants AND (in the end-state) all end-users are untrusted.** Every new host/guest or gateway/engine seam below is marked `P0-…`.
+> Status: **shipped up to P4** (database, dedicated VM, jkbase-Auth, rules; see the [database guide](guide/databases.md)). **P5, direct browser access (a JWT-checking `db.` gateway, rules editor, Auth tab), isn't built.** The text below is the design as written, and reads ahead of that. Companion to `docs/build-subsystem-design.md` and `docs/function-outbound-io-design.md`. **Threat model is load-bearing: ALL tenants AND (in the end-state) all end-users are untrusted.** Every new host/guest or gateway/engine seam below is marked `P0-…`.
 
 ## TL;DR
 
@@ -262,4 +262,4 @@ Each phase is a small shippable increment with a crisp done-state. Small atomic 
 - jkbase: routing/reserved-host `crates/jkbase-proxy/src/lib.rs:268-301`, WS relay `:442-474`; VM keys `crates/jkbase-server/src/main.rs:791-792`, IP budget `:879-886`, data-disk size `:820`, per-VM sizing `:1313-1314,2515-2516`, port-isolation+source-guard `:2948-2985`, fence `:2696-2802,3271`; hibernate `crates/jkbase-orch/src/vm.rs:238-262`; config `crates/jkbase-common/src/config.rs:7-22`; reserved-channel injection `crates/jkbase-server/src/layer_plan.rs:21-28,568-571`; object-store template `crates/jkbase-server/src/objectstore_service.rs:99-199,482-489`.
 - RhypeDB: open data plane + admin-only auth `crates/rhypedb-server/src/lib.rs:805-813`, `crates/rhypedb-server/src/admin.rs:37-95`; SIGTERM flush (unused on hibernate) `lib.rs:848-879`; no-principal `ExecContext` `crates/rhypedb-query/src/executor.rs:59-72`; uncapped limit/scan `executor.rs:546-560,1162-1164`; vector clamp `executor.rs:583,649,662`; TCP handler no-auth `lib.rs:1157-1216`; single-writer lock `crates/rhypedb-storage/src/lock.rs:10-29`; local-only restore `crates/rhypedb-server/src/restore.rs:288-303`; instance-per-DB `lib.rs:109-114`.
 
-Recommended file path for this document: `/home/joe/dev/jkbase/docs/managed-rhypedb-design.md`.
+Recommended file path for this document: `docs/managed-rhypedb-design.md`.

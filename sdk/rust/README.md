@@ -10,7 +10,7 @@ dependencies are `reqwest` and the tiny signer.
 
 ```toml
 [dependencies]
-jkbase-objectstore-client = "0.1"
+jkbase-objectstore-client = { git = "https://github.com/joeleaver/jkbase" }   # not on crates.io
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

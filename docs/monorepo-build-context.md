@@ -1,5 +1,8 @@
 # Design note: monorepo build context
 
+> **Status (2026-12-31):** live since 2026-06-24 (the `context` field of a server or site).
+> The status written below is from when this was written.
+
 Status: **DRAFT — needs sign-off on the `context` knob shape (one public-API decision below).**
 Branch: `feat/monorepo-build-context`.
 Author: prepared for Joe's review.

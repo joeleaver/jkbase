@@ -1,6 +1,6 @@
 # Managed RhypeDB — native-TCP external ingress design
 
-> Status: design (P1). Companion to `docs/managed-rhypedb-design.md` (which deliberately
+> Status: **shipped** (`jkbase db key` and `jkbase db proxy`; see the [database guide](guide/databases.md)). The text below is the design as written. Companion to `docs/managed-rhypedb-design.md` (which deliberately
 > **deferred** raw-TCP ingress in §2.3 — "the edge is HTTP-only"). This reopens that decision:
 > the v1 reach-plane is **native L4** — the real `@rhypedb/client` (+ realtime subs) connects to
 > a per-project endpoint over TLS, authenticated by a jkbase-issued credential; the edge wakes
@@ -16,7 +16,7 @@
 > folded in below as **[R#] hard requirements**, not afterthoughts. This seam gets a full
 > multi-agent adversarial review before merge (project convention for any new host/guest seam).
 >
-> **Decisions — RESOLVED (Joe, 2026-06-30); this doc updated to match (see §10):**
+> **Decisions — RESOLVED (maintainer, 2026-06-30); this doc updated to match (see §10):**
 > **(D1)** reach-plane UX = **sidecar primary** (`jkbase db proxy`) + open the optional rhypedb
 > **client-TLS *packaging*** request in parallel (§8) for no-sidecar power users.
 > **(D2)** host = **`<project>.db.jkbase.app`** — project-leftmost under a fixed `db.jkbase.app`
@@ -321,7 +321,7 @@ owner re-bind, the WS-upgrade relay pattern for the agent backend leg.
 fingerprint store + live revocation [R4][R5], the agent splice backstop [R3], and the liveness gauge
 (no hibernate-mid-stream, no warm-pin via dead socket [R9]).
 
-## 10. Decisions — RESOLVED (Joe, 2026-06-30)
+## 10. Decisions — RESOLVED (maintainer, 2026-06-30)
 
 1. **Sidecar UX:** sidecar (`jkbase db proxy`) is the **primary** v1 reach UX; the optional
    `@rhypedb/client` TLS-*packaging* request opens in parallel (§8) for no-sidecar power users.

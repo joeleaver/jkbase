@@ -1,6 +1,6 @@
 # jkbase — managed mail design (inbound to apps, outbound transactional + marketing, mailboxes)
 
-> Status: **phase 1 is built and live since 2026-12-29** (§9, M6); mailboxes (§12) aren't. Decisions are marked
+> Status: **live**: mail for apps since 2026-12-29 (§9, M6), mailboxes (§12) since 2026-12-29/30. Decisions are marked
 > **(D#)**; §11 records what Joe decided on 2026-12-14. Phase 2 (mailboxes, §12) has its own open
 > decisions (**MB#**). Threat-model invariants are **P0-MAIL-#**.
 > Siblings: `docs/managed-turn-design.md` (branch `docs/managed-turn-design`; the "sandboxed host

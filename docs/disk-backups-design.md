@@ -1,7 +1,7 @@
 # Disk backups: a nightly off-server copy of an app's data disk
 
-Status: **the server's side is written, and off** (2026-12-25): nothing of it runs until the backup config says `offer_disk_backups = true` or a project has a [mail server's disk](#mail-disks), and the figures below are the prototype's. [The keeper's check](#the-keepers-check) is written too.
-So is [`restore-disk`](#the-whole-server) for a lost server. What is still to come is in the [order of work](#order-of-work). This is step 4 of the
+Status: **shipped, and live on the hosted platform since 2026-12-31**; off on a self-hosted server until its backup config says `offer_disk_backups = true` ([setup](restore-control.md#setting-up-disk-backups); [mail servers' disks](#mail-disks) are copied either way). Restoring one app's disk (PR 6 below) isn't built: an operator uses `restore-disk`. The figures below are the prototype's.
+This is step 4 of the
 [slow-tier design's order of work](cold-storage-tier-design.md#order-of-work) and step 3 of
 [storage-scale-out-design.md](storage-scale-out-design.md). Everything after "a file is ready to seal" (sealing, copy records,
 locks, the keeper, retire notes) is that first document's and isn't repeated here.

@@ -1,6 +1,8 @@
 # Wildcard custom domains (`*.sub.example.com`)
 
-**Status:** implemented; revised after adversarial review. User-facing docs: README → "Wildcard domains".
+> **Status (2026-12-31):** live since 2026-09-30.
+
+**Status:** implemented; revised after adversarial review. User-facing docs: [guide/domains.md](guide/domains.md#wildcard-domains).
 
 ## Why
 
@@ -163,7 +165,7 @@ until roll-forward. Don't hand-edit DOMAINS.
 | Burn the shared ACME account's limits (e.g. add → verify → remove over fresh names, with a CAA record that fails every order) | CNAME and CAA pre-checked for free; persisted per-tenant budget (20/day) that removal and restart don't refund; global tenant bucket (60/3 h) reserving the rest of the account for platform certs; persisted backoff/give-up; ≤4 wildcard orders/tick. Re-verify re-arms only within budget. |
 | Path traversal through the cert cache | Names are LDH-validated in control; `cert_cache_dir` re-checks before any write/`remove_dir_all`. |
 
-Tenant-side caveat (README): a wildcard **CNAME** for `*.<base>` also answers TXT lookups for every
+Tenant-side caveat ([guide](guide/domains.md#wildcard-domains)): a wildcard **CNAME** for `*.<base>` also answers TXT lookups for every
 unset name under `<base>`, including `_jkbase-challenge.<x>.<base>`. Point it only at a name nobody
 else can publish TXT under, or use A/AAAA.
 

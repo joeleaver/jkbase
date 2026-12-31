@@ -1,5 +1,10 @@
 # jkbase — Smarter L4 UDP limiting (arc design)
 
+> **Status (2026-12-31):** partly live since 2026-07-13: the return-path fixes, the ratio clamp off by default
+> with no automatic cut-off, and the operator's per-project egress override. The pressure-adaptive limits (W4)
+> are not built.
+> The status written below is from when this was written.
+
 > Status: **design (v2 — re-centered for arbitrary workloads)**. Follow-on arc to the L4 UDP
 > scale-to-zero ingress seam (`docs/managed-l4-udp-ingress-design.md`). Triggered by the first real
 > external UDP consumer — a TeamSpeak 3 (TS3) voice server in `corporate-legion-ts3-staging` — whose

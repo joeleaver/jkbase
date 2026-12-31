@@ -1,8 +1,8 @@
 # Slow storage tier: where cheap bytes live, and how jkbase fronts them
 
-Status: **backups being built** (encryption and keys #186, the S3 client #190, the copy format #192, sending files #212, nightly and hourly index copies). Storage trials ran in OVH Virginia on 2026-12-17 ([results](#trial-results)). Everything needed to
-build backups is decided; what the customer tier still needs is in [Decisions](#decisions-for-joe). All prices were read from the providers' own pages or price APIs on
-2026-12-17 and exclude tax. They will drift, so check them again before signing up.
+Status: backups are built and on; the customer slow tier is built but [not offered](guide/object-storage.md#slow-storage-tier) on the hosted platform at present.
+
+Research and decisions date from 2026-12-17 and 18. Prices were read from the providers then, exclude tax and drift: check them again.
 
 ## Decided
 

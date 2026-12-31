@@ -1,5 +1,9 @@
 # Dockerfile long builds + layer cache — Design
 
+> **Status (2026-12-31):** partly live since 2026-12-04: two-phase `fetch_stage`, the layer cache, `--no-cache`,
+> per-project build timeout and vCPUs, and the build-disk budget. The checkpoint at the window (D6) is not built.
+> The status written below is from when this was written.
+
 > Status: **design, decided 2026-12-03 — D1–D9 accepted as recommended, D4 = no (§10).** Card `cmx846r7f001rkaf0nk567exg` (Overboard
 > "jkbase"). Nothing here is built. Threat model: `docs/build-subsystem-design.md` §9 — every
 > tenant is hostile, the host never parses a guest filesystem, network-up time is bounded.
