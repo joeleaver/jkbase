@@ -12,6 +12,7 @@ mod db_restore;
 mod deploy;
 mod deployments;
 mod domain;
+mod earlier_vms;
 mod l4;
 mod logs;
 mod mail;
@@ -153,6 +154,9 @@ pub enum Command {
         #[arg(long, default_value = "https://api.jkbase.app")]
         api: String,
     },
+    /// Platform operators: the VMs that an earlier release started and that are still to be replaced;
+    /// replace one now, or put a project's off
+    EarlierVms(earlier_vms::EarlierVmsArgs),
     /// Show the slow storage tier: what is stored (and not yet moved), the budget, reads
     /// against the cap, and this month's estimated cost
     SlowTier {
@@ -362,6 +366,7 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
             admin_token,
             api,
         } => backup_status::run_backup_status(json, admin_token, api).await,
+        Command::EarlierVms(args) => earlier_vms::run_earlier_vms(args).await,
         Command::Cdn(args) => cdn::run_cdn(args).await,
         Command::SlowTier { project, api } => slow_tier::run_slow_tier(project, api).await,
         Command::Quota {
