@@ -62,6 +62,7 @@ fn another_process_can_write_a_staged_file() {
 
 #[test]
 fn snapshots_share_the_ram_that_is_free() {
+    assert_eq!(Room::needed(128), (128 << 20) + BESIDES_GUEST);
     let promised = AtomicU64::new(0);
     let free = RAM_KEPT + 5 * MIB;
     let first = Room::within(3 * MIB, free, &promised);
@@ -125,14 +126,35 @@ async fn only_a_snapshot_that_stands_still_is_given_up() {
         tokio::time::sleep(Duration::from_secs(1000)).await;
         Ok(())
     };
-    while_it_moves(slow, || began.elapsed().as_secs() / 30, quiet)
+    while_it_moves(slow, || began.elapsed().as_secs() / 30, quiet, None)
         .await
         .unwrap();
 
     let began = Instant::now();
     let hung = std::future::pending();
-    assert!(while_it_moves(hung, || 7, quiet).await.is_err());
+    assert!(while_it_moves(hung, || 7, quiet, None).await.is_err());
     assert!(began.elapsed() < Duration::from_secs(70));
+}
+
+/// A VMM that cuts its file and lets it grow again, over and over, doesn't keep its room by that.
+#[tokio::test(start_paused = true)]
+async fn a_snapshot_into_ram_ends_however_busy_it_looks() {
+    let began = Instant::now();
+    let busy = || began.elapsed().as_secs() % 2;
+    let never = std::future::pending();
+    let e = while_it_moves(never, busy, QUIET, Some(INTO_RAM)).await;
+    assert!(e.unwrap_err().is::<Hung>());
+    assert!(began.elapsed() < INTO_RAM + Duration::from_secs(2));
+    // Drives as slow to flush as they may be, and then the memory.
+    let slow = async {
+        tokio::time::sleep(QUIET + Duration::from_secs(200)).await;
+        Ok(())
+    };
+    let began = Instant::now();
+    let written = || began.elapsed().saturating_sub(QUIET / 2).as_secs();
+    while_it_moves(slow, written, QUIET, Some(INTO_RAM))
+        .await
+        .unwrap();
 }
 
 /// As sysfs has it: what is under a device is a link to that one's directory.

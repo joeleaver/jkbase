@@ -15,7 +15,7 @@ use tracing::info;
 mod data_drive;
 mod jailed;
 pub use data_drive::DataDrive;
-pub use jailed::{JailConfig, reap_jail};
+pub use jailed::{ApiSocket, JailConfig, reap_jail};
 
 #[derive(Clone)]
 pub struct VmConfig {
@@ -528,20 +528,8 @@ impl VmInstance {
                 // Fail-closed guard: only repoint a `data` drive the snapshot actually
                 // restored. FC v1.15.1 already errors on a PATCH for an absent drive, so this
                 // is upgrade-hardening against a future/looser FC that might instead CREATE
-                // the drive — binding the data disk OUTSIDE the read-write-once fence. Refuse
-                // ONLY on positive evidence (the loaded drive set is reported AND `data` is
-                // genuinely missing). If the set can't be read or comes back empty (an FC that
-                // doesn't surface restored drives via GET /vm/config), fall through to PATCH
-                // and rely on FC's native check — so the normal restore path never regresses.
-                match client.loaded_drive_ids().await {
-                    Ok(ids) if !ids.is_empty() && !ids.iter().any(|d| d == "data") => {
-                        anyhow::bail!(
-                            "restore {id}: snapshot has no 'data' drive to repoint (loaded: {ids:?}); \
-                             refusing PATCH to avoid binding the data disk outside the RWO fence"
-                        );
-                    }
-                    _ => {}
-                }
+                // the drive — binding the data disk OUTSIDE the read-write-once fence.
+                data_drive::is_loaded(id, &client).await?;
                 info!(id, data = %data_path.display(), "repointing data drive to fenced device");
                 client
                     .patch_drive("data", &data_path.to_string_lossy())

@@ -90,7 +90,7 @@ impl JailerConfig {
         // --no-seccomp / --seccomp-filter (keep the built-in advanced filter).
         a.push("--".into());
         a.push("--api-sock".into());
-        a.push(layout.api_sock_arg.into());
+        a.push(layout.api_sock_arg.as_str().into());
         a.push("--boot-timer".into());
         if let Some(level) = self.log_level {
             a.push("--level".into());
@@ -100,7 +100,8 @@ impl JailerConfig {
     }
 }
 
-/// Firecracker's API socket, chroot-relative.
+/// Firecracker's API socket, chroot-relative, unless the jail's owner names another
+/// ([`JailerLayout::with_api_socket`]).
 pub const API_SOCKET: &str = "run/firecracker.socket";
 
 /// All paths jailer's chroot layout implies, derived purely from
@@ -115,7 +116,7 @@ pub struct JailerLayout {
     /// Host path to the api socket (the host connects here).
     pub host_socket: PathBuf,
     /// Chroot-relative api-sock arg passed to firecracker.
-    pub api_sock_arg: &'static str,
+    pub api_sock_arg: String,
     /// Host path to the log vsock uds (the host log reader connects here).
     pub host_vsock: PathBuf,
     /// Chroot-relative vsock uds arg.
@@ -146,7 +147,7 @@ impl JailerLayout {
         let chroot_root = chroot_id_dir.join("root");
         Self {
             host_socket: chroot_root.join(API_SOCKET),
-            api_sock_arg: API_SOCKET,
+            api_sock_arg: API_SOCKET.into(),
             host_vsock: chroot_root.join("v.sock"),
             vsock_arg: "v.sock",
             drives_dir: chroot_root.join("drives"),
@@ -155,6 +156,13 @@ impl JailerLayout {
             chroot_root,
             chroot_id_dir,
         }
+    }
+
+    /// The same with the API socket at `rel`, chroot-relative.
+    pub fn with_api_socket(mut self, rel: String) -> Self {
+        self.host_socket = self.chroot_root.join(&rel);
+        self.api_sock_arg = rel;
+        self
     }
 
     /// Chroot-relative `path_on_host` for a drive backing file in `drives/`.

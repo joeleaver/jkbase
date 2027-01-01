@@ -9,7 +9,7 @@
 //! A snapshot and its VM must never both go on. Nothing here makes a snapshot usable; the caller
 //! does, after [`VmInstance::end_paused`] confirmed the VM's death, or resumes the VM and drops it.
 
-use super::jailed::Jail;
+use super::jailed::{BESIDES_GUEST, Jail, Raised};
 use super::{FcHandle, VmInstance, proc_alive_at, proc_starttime};
 use crate::firecracker::Refused;
 use anyhow::{Context, Result, bail, ensure};
@@ -29,6 +29,10 @@ use tracing::{info, warn};
 /// everybody else's writes. Giving up means killing the VM, so a caller for whom somebody waits
 /// gives up sooner.
 const QUIET: Duration = Duration::from_secs(600);
+/// How long a snapshot into RAM may take in all, whatever its files do: they are the VMM's, which could
+/// make them look busy for ever and keep the [`Room`] from others. The flush of the drives may be as slow
+/// as [`QUIET`] allows; what follows only fills RAM.
+const INTO_RAM: Duration = QUIET.saturating_add(Duration::from_secs(300));
 /// Host RAM that snapshots leave alone.
 const RAM_KEPT: u64 = 2 << 30;
 /// Memory is skipped or written in pieces of this size.
@@ -70,10 +74,16 @@ static PROMISED: AtomicU64 = AtomicU64::new(0);
 pub struct Room(u64);
 
 impl Room {
-    /// For a guest of `mem_mib`; `None` if the host is too short of memory.
+    /// For a guest of `mem_mib` and what a snapshot has besides; `None` if the host is too short of
+    /// memory.
     pub fn reserve(mem_mib: u32) -> Option<Self> {
         let info = std::fs::read_to_string("/proc/meminfo").ok()?;
-        Self::within(u64::from(mem_mib) << 20, available(&info)?, &PROMISED)
+        Self::within(Self::needed(mem_mib), available(&info)?, &PROMISED)
+    }
+
+    /// As much as a jail's limits are raised by.
+    fn needed(mem_mib: u32) -> u64 {
+        (u64::from(mem_mib) << 20) + BESIDES_GUEST
     }
 
     /// Without asking how much there is, for tests of what follows.
@@ -110,12 +120,31 @@ pub fn files_in(dir: &Path) -> (PathBuf, PathBuf) {
     (dir.join("snapshot"), dir.join("mem"))
 }
 
-/// A whole snapshot in host RAM, gone with this value or with our process.
+/// A whole snapshot in host RAM, gone with this value. If our process ends first: a jailed VM's at the
+/// VM's next adoption or end, any other's at once.
 #[derive(Debug)]
 pub struct Staged {
     state: File,
     mem: File,
-    _room: Room,
+    /// How long each has to be, where the host knows. A jailed VMM can still change its files, so nothing
+    /// it says about them is taken beyond this, and what is read may be worthless.
+    sizes: Option<Sizes>,
+    held: Held,
+}
+
+/// Of a whole snapshot.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Sizes {
+    /// The guest's memory, to the byte.
+    pub(super) mem: u64,
+    pub(super) most_state: u64,
+}
+
+/// What a snapshot in RAM keeps until it is gone.
+#[derive(Debug)]
+enum Held {
+    Room { _room: Room },
+    Jail(Raised),
 }
 
 fn ram_file(name: &std::ffi::CStr) -> Result<File> {
@@ -139,7 +168,18 @@ impl Staged {
         Ok(Staged {
             state: ram_file(c"vm-state")?,
             mem: ram_file(c"vm-memory")?,
-            _room: room,
+            sizes: None,
+            held: Held::Room { _room: room },
+        })
+    }
+
+    fn in_jail(raised: Raised) -> Result<Self> {
+        let (state, mem, sizes) = raised.to_read()?;
+        Ok(Staged {
+            state,
+            mem,
+            sizes: Some(sizes),
+            held: Held::Jail(raised),
         })
     }
 
@@ -147,17 +187,39 @@ impl Staged {
     /// same: most of a small app's memory was never used. An error, also after `stop`, leaves
     /// files that aren't a snapshot. Blocks.
     pub fn copy_to(self, dir: &Path, stop: &AtomicBool) -> Result<()> {
+        let copied = self.write_into(dir, stop);
+        // This thread is one that may wait for that.
+        if let Held::Jail(raised) = self.held {
+            raised.end();
+        }
+        copied
+    }
+
+    fn write_into(&self, dir: &Path, stop: &AtomicBool) -> Result<()> {
+        // Asked once: the files may grow while they are read.
+        let (state, mem) = (self.state.metadata()?.len(), self.mem.metadata()?.len());
+        // Emptied, or cut short, it would be the VM's end: the caller kills it for this one.
+        ensure!(state > 0 && mem > 0, "the snapshot is empty");
+        if let Some(whole) = self.sizes {
+            ensure!(
+                mem == whole.mem && state <= whole.most_state,
+                "the snapshot isn't the VM's: {mem} bytes of memory and {state} of state"
+            );
+        }
         let (state_path, mem_path) = files_in(dir);
-        for (from, to) in [(&self.state, &state_path), (&self.mem, &mem_path)] {
-            copy_sparse(from, to, stop).with_context(|| format!("write {}", to.display()))?;
+        for (from, len, to) in [
+            (&self.state, state, &state_path),
+            (&self.mem, mem, &mem_path),
+        ] {
+            copy_sparse(from, len, to, stop).with_context(|| format!("write {}", to.display()))?;
         }
         File::open(dir)?.sync_all()?;
         Ok(())
     }
 }
 
-fn copy_sparse(from: &File, to: &Path, stop: &AtomicBool) -> Result<()> {
-    let len = from.metadata()?.len();
+/// The first `len` bytes of `from`. An error if it is shorter by now.
+fn copy_sparse(from: &File, len: u64, to: &Path, stop: &AtomicBool) -> Result<()> {
     let out = File::create_new(to)?;
     out.set_len(len)?;
     let mut buf = vec![0u8; PIECE];
@@ -345,10 +407,16 @@ impl VmInstance {
         Some(MemoryReader { pid, starttime })
     }
 
-    /// Whether it runs in a jail, where it opens no file of ours: see
-    /// [`snapshot_into_ram`](Self::snapshot_into_ram).
+    /// Whether it runs in a jail, where it opens no file but those its jail holds ready.
     pub fn is_jailed(&self) -> bool {
         self.jail.is_some()
+    }
+
+    /// Whether [`snapshot_into_ram`](Self::snapshot_into_ram) can be asked for now, given [`Room`]. Not
+    /// if its jail has no RAM for that, nor while the VM's last snapshot is still in it, as one that was
+    /// called off is for a moment: [`snapshot_into_dir`](Self::snapshot_into_dir) always can.
+    pub fn takes_ram_snapshot(&self) -> bool {
+        self.jail.as_ref().is_none_or(|j| j.ram_is_free())
     }
 
     /// Whether the VM can no longer be snapshotted, only run on or be stopped.
@@ -377,6 +445,12 @@ impl VmInstance {
         {
             self.out_of_step.store(true, Ordering::Relaxed);
         }
+        // It answers one request after the other.
+        if let Some(jail) = &self.jail
+            && answer.as_ref().err().is_none_or(|e| e.is::<Refused>())
+        {
+            jail.snapshot_is_over();
+        }
         answer
     }
 
@@ -398,17 +472,33 @@ impl VmInstance {
             .map_err(|_| Hung("no answer to the drive's move".into()))?
     }
 
-    /// Snapshot the paused VM into RAM.
-    ///
-    /// Not a jailed VM: it can't open a file of ours, only the two that its jail holds ready.
+    /// Snapshot the paused VM into RAM. For a jailed VM only if it
+    /// [`takes_ram_snapshot`](Self::takes_ram_snapshot): it writes into its jail's own files, and has
+    /// that much more memory until the [`Staged`] is gone. The VM can go on at any moment of that.
     pub async fn snapshot_into_ram(&self, room: Room) -> Result<Staged> {
-        ensure!(self.jail.is_none(), "a jailed VM can't write into our RAM");
+        if let Some(jail) = &self.jail {
+            let ours = jail.raise(room).await?;
+            let (state, mem) = Jail::SNAPSHOT_IN_RAM;
+            return match self
+                .snapshot(state, mem, || ours.written(), Some(INTO_RAM))
+                .await
+            {
+                // It may still be writing.
+                Err(e) if !e.is::<Refused>() => Err(e),
+                answered => {
+                    let raised = ours.done();
+                    answered?;
+                    Staged::in_jail(raised)
+                }
+            };
+        }
         let staged = Staged::empty(room)?;
         let (state, mem) = (
             seen_from_outside(&staged.state),
             seen_from_outside(&staged.mem),
         );
-        self.snapshot(&state, &mem, Path::new(&mem)).await?;
+        let written = || staged.mem.metadata().map_or(0, |m| m.blocks());
+        self.snapshot(&state, &mem, written, Some(INTO_RAM)).await?;
         Ok(staged)
     }
 
@@ -417,20 +507,33 @@ impl VmInstance {
     pub async fn snapshot_into_dir(&self, dir: &Path) -> Result<()> {
         if let Some(jail) = &self.jail {
             let (state, mem) = Jail::SNAPSHOT;
-            self.snapshot(state, mem, jail.memory_file()).await?;
+            let written = || blocks_of(jail.memory_file());
+            self.snapshot(state, mem, written, None).await?;
             return jail.keep_snapshot(dir);
         }
         let (state, mem) = files_in(dir);
-        self.snapshot(&state.to_string_lossy(), &mem.to_string_lossy(), &mem)
-            .await
+        let written = || blocks_of(&mem);
+        self.snapshot(
+            &state.to_string_lossy(),
+            &mem.to_string_lossy(),
+            written,
+            None,
+        )
+        .await
     }
 
-    /// `state` and `mem` as Firecracker sees them, `seen_mem` as we do.
-    async fn snapshot(&self, state: &str, mem: &str, seen_mem: &Path) -> Result<()> {
+    /// `state` and `mem` as Firecracker sees them, `written` how much there is of the memory,
+    /// `most` how long it may take even so.
+    async fn snapshot(
+        &self,
+        state: &str,
+        mem: &str,
+        written: impl Fn() -> u64,
+        most: Option<Duration>,
+    ) -> Result<()> {
         info!(self.id, "creating snapshot");
-        let written = || std::fs::metadata(seen_mem).map_or(0, |m| m.blocks());
         let work = self.client.create_snapshot(state, mem);
-        while_it_moves(work, written, QUIET).await
+        while_it_moves(work, written, QUIET, most).await
     }
 
     /// Let the VM go on where it stopped, also after a pause that failed. An error means that it
@@ -464,17 +567,26 @@ impl VmInstance {
     }
 }
 
-/// `work`, given up once `written` has stood still for `quiet`.
+fn blocks_of(file: &Path) -> u64 {
+    std::fs::metadata(file).map_or(0, |m| m.blocks())
+}
+
+/// `work`, given up once `written` has stood still for `quiet`, or after `most`.
 async fn while_it_moves(
     work: impl Future<Output = Result<()>>,
     written: impl Fn() -> u64,
     quiet: Duration,
+    most: Option<Duration>,
 ) -> Result<()> {
     tokio::pin!(work);
+    let began = Instant::now();
     let (mut seen, mut since) = (written(), Instant::now());
     loop {
         if let Ok(done) = timeout(Duration::from_secs(1), &mut work).await {
             return done;
+        }
+        if let Some(most) = most.filter(|m| began.elapsed() >= *m) {
+            return Err(Hung(format!("the snapshot isn't done after {most:?}")).into());
         }
         let now = written();
         if now != seen {

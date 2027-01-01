@@ -106,7 +106,7 @@ impl FirecrackerClient {
         let limit = std::time::Duration::from_secs(match path {
             "/snapshot/load" => 300,
             // On a busy disk these wait for the guest's writes. `vm::snapshot` gives up long before,
-            // unless a snapshot keeps growing; this ends one that is made to grow for ever.
+            // unless a snapshot on the disk keeps growing; this ends one that is made to grow for ever.
             "/snapshot/create" | "/vm" => 3600,
             // Starting reads the kernel, from a disk that may be busy.
             "/actions" => 60,
@@ -117,7 +117,16 @@ impl FirecrackerClient {
             .with_context(|| format!("Firecracker didn't answer {path} in {limit:?}"))?
     }
 
-    async fn exchange(&self, method: &str, path: &str, body: Option<String>) -> Result<String> {
+    /// Whether it accepts connections yet: the socket's file is there a moment before that.
+    pub(crate) async fn listens(&self) -> Result<bool> {
+        let refused = |e: &std::io::Error| e.kind() == std::io::ErrorKind::ConnectionRefused;
+        match self.connect().await {
+            Err(e) if e.downcast_ref().is_some_and(refused) => Ok(false),
+            connected => connected.map(|_| true),
+        }
+    }
+
+    async fn connect(&self) -> Result<UnixStream> {
         // The jailer's socket can sit deeper than sun_path allows; `UdsAddr` reaches the same
         // inode through a short name (see `crate::uds`). Held until the connect returns.
         let addr = crate::uds::UdsAddr::resolve(&self.socket_path).with_context(|| {
@@ -142,7 +151,11 @@ impl FirecrackerClient {
             );
         }
 
-        let io = TokioIo::new(stream);
+        Ok(stream)
+    }
+
+    async fn exchange(&self, method: &str, path: &str, body: Option<String>) -> Result<String> {
+        let io = TokioIo::new(self.connect().await?);
         let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
             .await
             .context("HTTP handshake with Firecracker failed")?;

@@ -2,6 +2,7 @@
 //! always the same.
 
 use super::VmInstance;
+use crate::firecracker::FirecrackerClient;
 use anyhow::{Context, Result, ensure};
 use std::fs::File;
 use std::io::ErrorKind;
@@ -79,9 +80,9 @@ impl DataDrive {
 }
 
 /// How the owner of a node is changed; the tests can't.
-type Own<'a> = &'a dyn Fn(&File, u32) -> Result<()>;
+pub(super) type Own<'a> = &'a dyn Fn(&File, u32) -> Result<()>;
 
-fn take_away(path: &Path, own: Own) -> Result<()> {
+pub(super) fn take_away(path: &Path, own: Own) -> Result<()> {
     unlink(&unfinished(path), own)?;
     unlink(path, own)
 }
@@ -100,8 +101,8 @@ fn discard(node: &File, path: &Path, own: Own) -> Result<()> {
     super::jailed::remove_if_there(path).context("the jail's data drive")
 }
 
-/// The node at `path` itself, if there is one. A path descriptor: nothing opens the device.
-fn look_at(path: &Path) -> Result<Option<File>> {
+/// What is at `path` itself, a link too, if anything is. A path descriptor: nothing opens a device.
+pub(super) fn look_at(path: &Path) -> Result<Option<File>> {
     let node = File::options()
         .read(true)
         .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
@@ -122,28 +123,32 @@ fn shut(node: &File, own: Own) -> Result<()> {
 }
 
 /// Make `uid` the owner of what `file` is open on.
-fn own(file: &File, uid: u32) -> Result<()> {
+pub(super) fn own(file: &File, uid: u32) -> Result<()> {
+    chown(file, uid, uid)
+}
+
+pub(super) fn chown(file: &File, uid: u32, gid: u32) -> Result<()> {
     // SAFETY: the descriptor is open and the path is an empty string: the file itself is meant.
     let rc = unsafe {
         libc::fchownat(
             file.as_raw_fd(),
             c"".as_ptr(),
             uid,
-            uid,
+            gid,
             libc::AT_EMPTY_PATH,
         )
     };
     if rc != 0 {
-        return Err(std::io::Error::last_os_error()).context("change a node's owner");
+        return Err(std::io::Error::last_os_error()).context("change a file's owner");
     }
     Ok(())
 }
 
 /// `fchmod` refuses a path descriptor; its link in `/proc` leads to the file itself.
-fn set_mode(file: &File, mode: u32) -> Result<()> {
+pub(super) fn set_mode(file: &File, mode: u32) -> Result<()> {
     let itself = format!("/proc/self/fd/{}", file.as_raw_fd());
     std::fs::set_permissions(itself, PermissionsExt::from_mode(mode))
-        .context("change a node's mode")
+        .context("change a file's mode")
 }
 
 /// Do `act`, which takes the node at `path` from there, once nobody but root can open that node. Its
@@ -190,6 +195,21 @@ fn replace(path: &Path, own: Own, uid: u32, make: impl FnOnce(&Path) -> Result<(
         .map_err(|e| also(e, discard(&node, &new, own)))
 }
 
+/// Of a snapshot that is loaded, with the guest still paused: that it has the drive the VM's disk is to
+/// be. Refused only on positive evidence, a drive set that is reported and lacks `data`. One that can't
+/// be read or comes back empty (a Firecracker that doesn't report restored drives) passes, and its own
+/// checks decide.
+pub(super) async fn is_loaded(id: &str, client: &FirecrackerClient) -> Result<()> {
+    if let Ok(ids) = client.loaded_drive_ids().await {
+        ensure!(
+            ids.is_empty() || ids.iter().any(|d| d == "data"),
+            "restore {id}: the snapshot has no 'data' drive (loaded: {ids:?}); refusing to run it \
+             with the data disk outside the RWO fence"
+        );
+    }
+    Ok(())
+}
+
 impl VmInstance {
     pub fn data_drive(&self) -> DataDrive {
         self.jail
@@ -203,6 +223,33 @@ mod tests {
     use super::*;
 
     const VMM: u32 = 200_002;
+
+    /// Only a drive set that is told and lacks the disk is refused.
+    #[tokio::test]
+    async fn a_snapshot_without_the_disk_is_not_run() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let drive = |id: &str| format!(r#"{{"drive_id":"{id}"}}"#);
+        for (drives, ok) in [
+            (format!("[{},{}]", drive("rootfs"), drive("data")), true),
+            (format!("[{}]", drive("rootfs")), false),
+            ("[]".into(), true),
+            ("what?".into(), true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("s");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let body = format!(r#"{{"drives":{drives}}}"#);
+            let len = body.len();
+            tokio::spawn(async move {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let _ = s.read(&mut [0; 1024]).await;
+                let answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n{body}");
+                s.write_all(answer.as_bytes()).await.unwrap();
+            });
+            let client = FirecrackerClient::new(&socket);
+            assert_eq!(is_loaded("x", &client).await.is_ok(), ok, "{drives}");
+        }
+    }
 
     #[test]
     fn a_vm_without_a_jail_sees_the_device_itself() {

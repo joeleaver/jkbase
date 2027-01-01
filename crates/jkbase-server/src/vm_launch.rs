@@ -13,7 +13,7 @@ use crate::vm_runtime::reap_firecracker;
 use anyhow::{Context, Result, ensure};
 use jkbase_common::mailbox::MAIL_VM_SHARE_MIB;
 use jkbase_common::vm_paths;
-use jkbase_orch::vm::{JailConfig, VmConfig, VmInstance, reap_jail};
+use jkbase_orch::vm::{ApiSocket, JailConfig, VmConfig, VmInstance, reap_jail};
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -109,9 +109,12 @@ impl Launcher {
             chroot_base: vm_paths::mail_jails(&self.data_dir),
             cgroup_mount: self.cgroup_mount.clone(),
             parent_cgroup: MAIL_CGROUP.into(),
+            api_socket: ApiSocket::Plain,
             memory_max_bytes: u64::from(MAIL_VM_SHARE_MIB) << 20,
+            swap_max_bytes: 0,
             cpu_max: MAIL_CPU_MAX.into(),
             pids_max: MAIL_PIDS_MAX,
+            ram_snapshots: false,
         })
     }
 
@@ -199,7 +202,6 @@ impl Launcher {
                     .map_err(|e| format!("{e:#}"))?;
                 reap_jail(project, &self.firecracker_bin, &jail, &self.run(id))
                     .await
-                    .and_then(|()| self.remove_old_chroots(project))
                     .map_err(|e| format!("{e:#}"))
             }
         }
@@ -228,22 +230,6 @@ impl Launcher {
             .with_context(|| format!("what runs in {}", leaf.display()))?;
         let pid = |l: &str| l.parse().with_context(|| format!("no process id: {l:?}"));
         procs.lines().map(pid).collect()
-    }
-
-    /// The chroots of a jail that is proven empty, under every Firecracker release that ever ran:
-    /// `reap_jail` knows only the present one's.
-    fn remove_old_chroots(&self, project: &str) -> Result<()> {
-        let chroots = vm_paths::mail_jails(&self.data_dir);
-        for release in subdirs(&chroots)? {
-            let old = chroots.join(release).join(project);
-            match std::fs::remove_dir_all(&old) {
-                Err(e) if e.kind() != ErrorKind::NotFound => {
-                    return Err(e).with_context(|| format!("remove {}", old.display()));
-                }
-                _ => {}
-            }
-        }
-        Ok(())
     }
 
     /// Where a jail of the mail VM `id` is or was, under every Firecracker release that ever ran. None
@@ -323,7 +309,9 @@ mod tests {
         assert_eq!(jail.id, "shop");
         assert_eq!(jail.jailer_bin, dir.path().join("fc").join(JAILER));
         assert_eq!(jail.chroot_base, dir.path().join("data/mail/jail"));
-        assert_eq!(jail.memory_max_bytes, 640 << 20);
+        assert_eq!((jail.memory_max_bytes, jail.swap_max_bytes), (640 << 20, 0));
+        // Where a mail VM of an earlier server has it.
+        assert_eq!(jail.api_socket, ApiSocket::Plain);
         assert_eq!(
             (jail.cpu_max.as_str(), jail.pids_max),
             ("100000 100000", 32)
