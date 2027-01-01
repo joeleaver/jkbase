@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tracing::info;
 
-/// How long the last log fetch and sync may hold up a hibernation.
+/// How long the last log fetch may hold up a hibernation, and the sync after it that of a VM which must stop.
 const LAST_WORDS: Duration = Duration::from_secs(3);
 
 /// Why a VM is put to sleep, which decides whether that can be called off.
@@ -44,9 +44,13 @@ pub(crate) enum Why<'a> {
     /// Shutdown, over quota, the L4 kill switch: it stops, asleep or without a snapshot, whatever is
     /// connected to it, and within about a minute.
     MustStop,
+    /// An earlier release started it and its time is over: it stops whoever uses it, unless the operator
+    /// put that off meanwhile.
+    Replaced,
 }
 
-/// All that a VM which must stop gets for its snapshot. The shutdown's budget counts on it.
+/// All that a VM which must stop gets for its flush and its snapshot, after the logs' [`LAST_WORDS`]. The
+/// shutdown's budget counts on it.
 const MUST_STOP_WITHIN: Duration = Duration::from_secs(60);
 
 /// Kill `vm` and wait until it is dead, however long that takes: a Firecracker that waits for the disk
@@ -82,28 +86,40 @@ async fn end(
 /// What becomes of a VM that was asked to write its files out. An error: it runs on for now, and why.
 ///
 /// One that must stop goes whatever was said, and so does an idle one whose [tries](crate::flush_tries)
-/// have run out. `leaves_nothing`: it is stopped without a snapshot. A mail VM has rules of its own for
+/// have run out. `leaves_nothing`: it is stopped without a snapshot. `earlier`: it is of that kind, and
+/// the operator may have been promised since that it is let be. A mail VM has rules of its own for
 /// when it may sleep ([`crate::mail_vm::may_snapshot`]).
 fn after_flush(
     plat: &mut PlatformState,
     id: &str,
     incarnation: u64,
     flush: Flush,
-    leaves_nothing: bool,
+    (leaves_nothing, earlier): (bool, bool),
     why: &Why<'_>,
 ) -> anyhow::Result<()> {
     let run_out = plat.flush_tries.run_out(id, incarnation, Instant::now());
     if flush == Flush::Confirmed {
         plat.flush_tries.forget(id);
     }
-    let Why::Idle { held } = why else {
-        return Ok(());
-    };
-    // Told so since it began to fall asleep.
-    if !plat.sleeps.may_run_on(id) {
+    let unconfirmed =
+        flush == Flush::NotConfirmed && vm_identity::split_vm_id(id).1 != VmRole::Mail;
+    // It must stop, or was told so since it began to fall asleep.
+    if matches!(why, Why::MustStop) || !plat.sleeps.may_run_on(id) {
+        if unconfirmed {
+            tracing::warn!(project = %id, leaves_nothing, "the VM must stop, though it never confirmed a flush");
+        }
         return Ok(());
     }
-    if flush == Flush::NotConfirmed && vm_identity::split_vm_id(id).1 != VmRole::Mail {
+    if earlier && let Err(why) = earlier_moves::facts(plat, id).may_sleep() {
+        anyhow::bail!("not to be stopped yet after all: {why}");
+    }
+    let Why::Idle { held } = why else {
+        if unconfirmed {
+            tracing::warn!(project = %id, leaves_nothing, "the VM is replaced, though it never confirmed a flush");
+        }
+        return Ok(());
+    };
+    if unconfirmed {
         let (tries, running) = (&mut plat.flush_tries, &plat.vm_incarnations);
         tries.failed(id, incarnation, Instant::now(), |id, of| {
             running.is_current(id, of)
@@ -153,9 +169,9 @@ pub(crate) async fn hibernate_project(
     shipper: &LogShipper,
     why: Why<'_>,
 ) {
-    let idle = matches!(why, Why::Idle { .. });
+    let must = matches!(why, Why::MustStop);
     fall_asleep(vm, platform, routing, shipper, why).await;
-    if idle {
+    if !must {
         platform.lock().await.sleeps.end(vm.id());
     }
 }
@@ -192,6 +208,13 @@ async fn fall_asleep(
                 info!(project = %project_id, %why, "idle, but not stopped yet");
                 return;
             }
+            let Some(calls) = plat.sleeps.begin(project_id) else {
+                return;
+            };
+            Some(calls)
+        }
+        // `None` once the server is ending: then the next one sees to it.
+        Why::Replaced => {
             let Some(calls) = plat.sleeps.begin(project_id) else {
                 return;
             };
@@ -272,26 +295,31 @@ async fn fall_asleep(
             Some(disk) => disk.is_stuck().await,
             None => false,
         };
-    // Final flush of the agent's buffer, and of the guest's dirty pages to its disk, before we pause
-    // it. At once and bounded, so that a wedged agent (that passed the probe but then stalls) can't
-    // block shutdown.
+    // Final fetch of the agent's log buffer, then a flush of the guest's dirty pages to its disk, before we
+    // pause it. Nothing comes between the flush and the end, as a busy guest writes on meanwhile. Both are
+    // bounded, so that a wedged agent (that passed the probe but then stalls) can't block shutdown.
+    let began = tokio::time::Instant::now();
     let never = Calls::default();
-    let heard = calls.as_ref().unwrap_or(&never);
+    // Visitors don't keep one that is replaced: they get the next.
+    let heard = match &why {
+        Why::Idle { .. } => calls.as_ref().unwrap_or(&never),
+        Why::MustStop | Why::Replaced => &never,
+    };
     // Nobody waits for an idle one's: whoever wants it calls the sleep off.
     let sync_wait = match calls.is_none() && !no_snapshot {
         true => LAST_WORDS,
         false => LAST_SYNC,
     };
     let last_words = async {
-        let logs = tokio::time::timeout(LAST_WORDS, shipper.ship(project_id, &agent_ip));
-        tokio::join!(logs, sync_agent(&agent_ip, sync_wait)).1
+        let _ = tokio::time::timeout(LAST_WORDS, shipper.ship(project_id, &agent_ip)).await;
+        sync_agent(&agent_ip, sync_wait).await
     };
     let (unconfirmed, sleeps) = tokio::select! {
         biased;
         () = heard.wanted() => (true, Err(anyhow::anyhow!("wanted again"))),
         flush = last_words => {
             let plat = &mut *platform.lock().await;
-            let sleeps = after_flush(plat, project_id, incarnation, flush, no_snapshot, &why);
+            let sleeps = after_flush(plat, project_id, incarnation, flush, (no_snapshot, earlier), &why);
             (flush == Flush::NotConfirmed, sleeps)
         }
     };
@@ -319,7 +347,7 @@ async fn fall_asleep(
     let taken = match &calls {
         Some(_) => take.await,
         // Bounded so one bad VM can't stall the drain of the rest.
-        None => tokio::time::timeout(MUST_STOP_WITHIN, take)
+        None => tokio::time::timeout_at(began + LAST_WORDS + MUST_STOP_WITHIN, take)
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("not done within {MUST_STOP_WITHIN:?}"))),
     };
@@ -327,9 +355,7 @@ async fn fall_asleep(
         Ok(on_disk) => on_disk,
         Err(e) => {
             // A hung one would keep whoever waits for this waiting, for nothing.
-            if let Some(calls) = &calls
-                && !e.is::<Hung>()
-            {
+            if calls.is_some() && !e.is::<Hung>() {
                 let up = GetUp {
                     vm,
                     platform,
@@ -338,7 +364,7 @@ async fn fall_asleep(
                     record,
                     agent_ip: &agent_ip,
                     generation,
-                    calls,
+                    calls: heard,
                     disk: disk.as_ref(),
                 };
                 match up.resume(&fc).await {

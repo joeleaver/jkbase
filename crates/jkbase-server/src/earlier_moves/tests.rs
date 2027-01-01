@@ -1,6 +1,7 @@
 //! Moves on a host whose Firecracker is a script, which starts only with the switch on.
 
 use super::*;
+use crate::hibernate::hibernate_if_free;
 use crate::vm_test_host::{Host, until};
 use jkbase_control::api::EarlierVmsOnHost;
 
@@ -132,6 +133,32 @@ async fn what_may_not_move_is_refused_untouched() {
     drop(plat);
     assert!(!guest.was_asked(SYNC));
     assert_eq!(h.starts(), 1);
+}
+
+/// The operator was told that it is let be, so it is, though it was on its way out.
+#[tokio::test]
+async fn a_deferral_during_the_last_flush_counts() {
+    for (id, idle) in [("moves-idle-put-off", true), ("moves-put-off", false)] {
+        let h = Host::new();
+        let guest = earlier(&h, id).await;
+        let (m, p) = (mover(&h), h.planes.clone());
+        let stopping = tokio::spawn(async move {
+            if idle {
+                let why = Why::Idle { held: &|_| false };
+                let (platform, routing) = (&p.platform, &p.routing);
+                hibernate_if_free(id, platform, routing, &p.shipper, why).await;
+            } else {
+                refusal(m.replace(id, By::End).await);
+            }
+        });
+        until("the flush", async || guest.was_asked(SYNC)).await;
+        let (store, now) = (h.plat().await.store.clone(), timestamp());
+        store.set_earlier_deferral(id, now + 600, now).unwrap();
+        guest.let_go();
+        stopping.await.unwrap();
+        h.assert_up(id).await;
+        assert_eq!(h.starts(), 1, "{id}");
+    }
 }
 
 /// Restored once after the end: it has its hour, whatever the server does meanwhile, and the term goes

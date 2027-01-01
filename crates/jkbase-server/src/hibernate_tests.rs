@@ -225,23 +225,28 @@ async fn a_stuck_guest_does_not_stall_another_project() {
     }
 }
 
-/// The guest is asked to write its pages to the disk. One that never answers, to that and to the log
-/// fetch, costs the bound once.
+/// The guest is asked to write its pages to the disk, last of all. One that never answers, to that and to
+/// the log fetch before it, costs each bound once.
 #[tokio::test]
 async fn a_guest_that_does_not_answer_the_sync_still_hibernates() {
+    const LOGS: &str = "/_jkbase/logs";
+    const SYNC: &str = "/_jkbase/sync";
     let h = Host::new();
     let _reaper = h.run_vm(A).await.dies_when_killed();
-    let guest = h.guest(A, &["/_jkbase/sync", "/_jkbase/logs"]).await;
+    let guest = h.guest(A, &[SYNC, LOGS]).await;
     // Tokio's clock, which counts what is skipped.
     let began = tokio::time::Instant::now();
     let asleep = h.hibernating(A).await;
-    until("asked for both", async || {
-        guest.was_asked("/_jkbase/sync") && guest.was_asked("/_jkbase/logs")
-    })
-    .await;
-    skip(LAST_WORDS - Duration::from_millis(100)).await;
+    for (asked, later) in [(LOGS, Some(SYNC)), (SYNC, None)] {
+        until(asked, async || guest.was_asked(asked)).await;
+        assert!(
+            !later.is_some_and(|l| guest.was_asked(l)),
+            "it writes on after its flush"
+        );
+        skip(LAST_WORDS - Duration::from_millis(100)).await;
+    }
     assert!(asleep.await.unwrap());
-    assert!(began.elapsed() < LAST_WORDS + Duration::from_secs(2));
+    assert!(began.elapsed() < 2 * LAST_WORDS + Duration::from_secs(2));
     h.assert_settled(A).await;
     assert!(h.has_snapshot(A).await);
 }

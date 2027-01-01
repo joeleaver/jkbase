@@ -213,7 +213,16 @@ impl Mover {
         let asked = by == By::Operator;
         warn!(project = %id, asked, "replacing a VM of an earlier release: it is flushed, stopped and started again");
         let (routing, shipper) = (&self.planes.routing, &self.planes.shipper);
-        hibernate_project(&vm, platform, routing, shipper, Why::MustStop).await;
+        let why = match by {
+            By::End => Why::Replaced,
+            By::Operator => Why::MustStop,
+        };
+        hibernate_project(&vm, platform, routing, shipper, why).await;
+        if platform.lock().await.vms.contains_key(id) {
+            return Err(NotMoved::Refused(
+                "it runs on: deferred meanwhile, or the server is stopping".into(),
+            ));
+        }
         // Nobody has used the next one yet.
         self.activity.write().await.remove(id);
         let woken = wake_locked(self.planes.clone(), vm, Some(generation)).await;
