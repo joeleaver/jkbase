@@ -1,7 +1,8 @@
-//! P0-MBX-1 for as long as a mail VM runs: somebody may flush the host's tables under it.
+//! P0-MBX-1 for as long as a mail VM runs: somebody may flush the host's tables under it. P0-TAP with it
+//! ([`none_ownerless`]); each start asks for itself besides.
 
 use crate::platform::{PlatformState, VmLifecycle};
-use crate::tap::{assert_mail_fence, run_cmd};
+use crate::tap::{assert_mail_fence, none_ownerless, run_cmd};
 use crate::vm_identity::{VmRole, split_vm_id};
 use crate::vm_lock::VmGuard;
 use anyhow::Result;
@@ -36,6 +37,9 @@ pub(crate) async fn run(platform: Arc<Mutex<PlatformState>>) {
     loop {
         tokio::time::sleep(EVERY).await;
         round(&platform, &HostTaps).await;
+        if let Err(e) = none_ownerless().await {
+            error!(error = %format!("{e:#}"), "a slot's TAP has no owner");
+        }
     }
 }
 

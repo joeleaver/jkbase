@@ -418,6 +418,16 @@ pub(super) const CDN_USAGE: TableDefinition<&str, &[u8]> = TableDefinition::new(
 /// Zone id, 20 digits → what is still to be purged there ([`super::CdnPurges`]).
 pub(super) const CDN_PURGES: TableDefinition<&str, &[u8]> = TableDefinition::new("cdn_purges");
 
+/// [`super::Store::earlier_vms_since`] under one key, for VMs that an earlier release started.
+pub(super) const EARLIER_VMS_SINCE: TableDefinition<&str, u64> =
+    TableDefinition::new("earlier_vms_since");
+/// project → until when the operator lets its VMs of that kind be ([`super::EarlierDeferral`]).
+pub(super) const EARLIER_VM_DEFERRALS: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("earlier_vm_deferrals");
+/// VM id → until when one may run that was restored after the others' time was over, unix seconds.
+pub(super) const EARLIER_VM_TERMS: TableDefinition<&str, u64> =
+    TableDefinition::new("earlier_vm_terms");
+
 /// Every `&str → &[u8]` table. [`super::Store::open`] creates them all and
 /// [`super::Store::snapshot_to`] copies them all: a table missing here is neither made nor
 /// known, so a copy that holds one is marked and no restore takes it.
@@ -529,6 +539,7 @@ pub(super) const BYTES_TABLES: &[TableDefinition<&str, &[u8]>] = &[
     CDN_BUDGETS,
     CDN_USAGE,
     CDN_PURGES,
+    EARLIER_VM_DEFERRALS,
 ];
 
 /// Every `&str → u64` table (see [`BYTES_TABLES`]).
@@ -540,4 +551,6 @@ pub(super) const U64_TABLES: &[TableDefinition<&str, u64>] = &[
     INDEX_BACKUP_CONFIRMED,
     BACKUP_TAIL_SEEN,
     CDN_ZONE_OF_PROJECT,
+    EARLIER_VMS_SINCE,
+    EARLIER_VM_TERMS,
 ];

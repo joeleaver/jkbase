@@ -1,10 +1,8 @@
 //! A jail's limits, and whether a process is in it as asked.
 
 use super::Jail;
-use super::ram::{self, RamFiles};
+use super::ram::{self, Ram, RamFiles};
 use anyhow::{Context, Result, ensure};
-use std::sync::Arc;
-use tokio::sync::Mutex;
 
 impl Jail {
     pub(super) fn limits(&self) -> [(&'static str, String); 4] {
@@ -19,6 +17,7 @@ impl Jail {
     /// P0-JAIL-3: what the kernel says, not what we asked for.
     pub(super) fn verify(&self, pid: u32) -> Result<()> {
         self.verify_process(pid)?;
+        crate::own_sockets::verify(pid)?;
         self.verify_limits()
     }
 
@@ -72,7 +71,7 @@ impl Jail {
         }
         self.verify_limits()?;
         let files = files.filter(|_| self.config.ram_snapshots);
-        self.ram = files.map(|f| Arc::new(Mutex::new(f)));
+        self.ram = files.map(Ram::new);
         Ok(())
     }
 }

@@ -10,10 +10,10 @@ use crate::handoff;
 use crate::mail_vm;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::routes::drop_routes;
+use crate::vm_end::end_vm;
 use crate::vm_identity::{VmRole, split_vm_id};
 use crate::vm_lock::VmGuard;
-use crate::vm_retire::{release_hold, take_handle};
-use crate::vm_runtime::reap_firecracker;
+use crate::vm_retire::take_handle;
 use jkbase_common::vm_paths;
 use jkbase_orch::vm::VmInstance;
 use jkbase_substrate::{FenceToken, Lease, SubstrateError};
@@ -265,23 +265,15 @@ pub(crate) async fn self_fence_project(
     Fenced::Settled
 }
 
-/// The end of a fenced VM: once it is dead, let go of the disk, for the survivor's attach.
+/// The end of a fenced VM: once it is proven dead, let go of the disk, for the survivor's attach.
 async fn clean_up_fenced(
     platform: Arc<Mutex<PlatformState>>,
     vm: VmGuard,
     handle: Option<VmInstance>,
 ) {
-    let id = vm.id();
-    if let Some(mut handle) = handle
-        && let Err(e) = handle.stop().await
-    {
-        tracing::error!(project = %id, error = %e, "self-fence: Firecracker not confirmed dead");
+    if let Err(e) = end_vm(&platform, &vm, handle).await {
+        tracing::error!(project = %vm.id(), error = %format!("{e:#}"), "self-fence: the disk stays attached");
     }
-    // One without a handle, too.
-    if let Err(e) = reap_firecracker(id).await {
-        tracing::error!(project = %id, error = %e, "self-fence: reaping failed");
-    }
-    release_hold(&platform, &vm).await;
 }
 
 #[cfg(test)]

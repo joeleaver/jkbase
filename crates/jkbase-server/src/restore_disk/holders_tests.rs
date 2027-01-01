@@ -2,6 +2,7 @@
 //! made or asked for.
 
 use super::*;
+use crate::vm_launch::earlier::tests::stand_in;
 use std::os::unix::fs::symlink;
 
 struct Host {
@@ -31,6 +32,11 @@ impl Host {
         let d = self.at(&format!("proc/{pid}"));
         std::fs::create_dir_all(d.join("fd")).unwrap();
         std::fs::write(d.join("cmdline"), args.join("\0") + "\0").unwrap();
+        // Of the earlier kind, by its ids and its cgroup.
+        for file in ["status", "cgroup"] {
+            let own = std::fs::read(format!("/proc/self/{file}")).unwrap();
+            std::fs::write(d.join(file), own).unwrap();
+        }
     }
 
     /// The VM `vm` of the data directory `data`, as Firecracker is started for it.
@@ -44,13 +50,16 @@ impl Host {
         );
     }
 
-    /// A process in the mail jail of `project`, whose root is `root`.
-    fn jailed(&self, pid: u32, project: &str, root: &str) {
-        let leaf = self.at(&format!("data/cgroup/jkbase-mail/{project}"));
+    /// A process in the jail of `project` below `parent`, whose root is `root`.
+    fn jailed(&self, pid: u32, parent: &str, project: &str, root: &str) {
+        let leaf = self.at(&format!("data/cgroup/{parent}/{project}"));
         std::fs::create_dir_all(&leaf).unwrap();
         std::fs::create_dir_all(self.at(root)).unwrap();
         std::fs::write(leaf.join("cgroup.procs"), format!("{pid}\n")).unwrap();
-        self.process(pid, &["firecracker", "--id", project]);
+        let sock = format!("run/{project}/firecracker.sock");
+        self.process(pid, &["firecracker", "--id", project, "--api-sock", &sock]);
+        let cgroup = format!("0::/{parent}/{project}\n");
+        std::fs::write(self.at(&format!("proc/{pid}/cgroup")), cgroup).unwrap();
         symlink(self.at(root), self.at(&format!("proc/{pid}/root"))).unwrap();
     }
 
@@ -71,17 +80,24 @@ fn a_vm_is_known_by_its_whole_id_and_role() {
     ] {
         h.vm(pid, "data", vm);
     }
-    h.jailed(15, "a", "data/mail/jail/fc-1/a/root");
-    h.jailed(16, "ab", "data/mail/jail/fc-1/ab/root");
+    h.jailed(15, "jkbase-mail", "a", "data/mail/jail/fc-1/a/root");
+    h.jailed(16, "jkbase-mail", "ab", "data/mail/jail/fc-1/ab/root");
+    h.jailed(17, "jkbase-app", "c", "data/jail/app/fc-1/c/root");
+    h.jailed(18, "jkbase-db", "c", "data/jail/db/fc-1/c/root");
     for (vm, pid) in [
         ("a", 10),
         ("ab", 11),
         ("a.db", 12),
         ("a.mail", 15),
         ("ab.mail", 16),
+        ("c", 17),
+        ("c.db", 18),
     ] {
         assert_eq!(h.of(vm).unwrap(), [pid], "{vm}");
     }
+    // One of each kind, as a crash may leave them.
+    h.vm(19, "data", "c");
+    assert_eq!(h.of("c").unwrap(), [17, 19]);
     for none in ["b", "b.db", "b.mail", "ab.db", "ba.mail"] {
         assert!(h.of(none).unwrap().is_empty(), "{none}");
     }
@@ -99,14 +115,17 @@ fn one_that_only_looks_like_it_is_refused() {
     assert_eq!(h.of("a").unwrap(), [10]);
     let sock = h.at("data/run/a/firecracker.sock");
     let sock = sock.to_str().unwrap();
-    for args in [
-        &["tail", sock][..],
-        &["x", "--api-sock"],
-        &["x", "--api-sock", "data/run/a/firecracker.sock"],
+    // Where a relative one is can't be told. The others have no such socket, and no reap ends them.
+    for (args, refused) in [
+        (&["tail", sock][..], false),
+        (&["x", "--api-sock"], false),
+        (&["x", "--api-sock", "data/run/a/firecracker.sock"], true),
     ] {
         h.process(11, args);
-        let args = args.join(" ");
-        assert_eq!(h.of("a").is_err(), args.contains("/a/"), "{args}");
+        match h.of("a") {
+            Ok(own) => assert!(!refused && own == [10], "{args:?}: {own:?}"),
+            Err(e) => assert!(refused, "{args:?}: {e}"),
+        }
     }
     // The same directory by another name is the same VM.
     symlink(h.at("data"), h.at("link")).unwrap();
@@ -115,7 +134,7 @@ fn one_that_only_looks_like_it_is_refused() {
     assert_eq!(h.of("a").unwrap(), [10]);
 
     // A jail's cgroup is the same for every data directory.
-    h.jailed(12, "b", "elsewhere/mail/jail/fc-1/b/root");
+    h.jailed(12, "jkbase-mail", "b", "elsewhere/mail/jail/fc-1/b/root");
     std::fs::create_dir_all(h.at("data/mail/jail/fc-1/b/root")).unwrap();
     let e = h.of("b.mail").unwrap_err().to_string();
     assert!(e.contains("process 12"), "{e}");
@@ -167,21 +186,14 @@ async fn only_the_vm_ends() {
     let dir = tempfile::tempdir().unwrap();
     let m = Machine::new(dir.path());
     let id = format!("free{}", std::process::id());
-    let start = |vm: &str| {
-        let run = dir.path().join("run").join(vm);
-        std::fs::create_dir_all(&run).unwrap();
-        // It waits for a line that never comes.
-        std::process::Command::new("bash")
-            .args(["-c", "read -r", "firecracker", "--api-sock"])
-            .arg(run.join("firecracker.sock"))
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap()
-    };
+    let run = dir.path().join("run");
+    for vm in [&id, &format!("{id}.db"), &format!("{id}0")] {
+        std::fs::create_dir_all(run.join(vm)).unwrap();
+    }
     let (mut own, mut db, mut longer) = (
-        start(&id),
-        start(&format!("{id}.db")),
-        start(&format!("{id}0")),
+        stand_in(&run, &id).await,
+        stand_in(&run, &format!("{id}.db")).await,
+        stand_in(&run, &format!("{id}0")).await,
     );
     let is = |c: &std::process::Child| BTreeSet::from([c.id()]);
     // Until it is what it was started as.

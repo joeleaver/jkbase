@@ -26,7 +26,6 @@ use crate::tap::{teardown_mail_slot, teardown_tap};
 use crate::vm_identity;
 use crate::vm_launch::Launcher;
 use crate::vm_lock::VmGuard;
-use crate::vm_runtime::reap_firecracker;
 use anyhow::{Context, Result};
 use jkbase_control::store::{Store, VmAllocation};
 use std::collections::HashMap;
@@ -135,7 +134,6 @@ pub(crate) async fn cleanup_orphans(platform: &Arc<Mutex<PlatformState>>) {
             // (mail attestation, `jkbase_control::mail::attest`) counts on no frame from this
             // guest arriving after the slot is handed out. A Firecracker or TAP that won't go
             // keeps the slot for the next start.
-            // A mail VM's silence says nothing either: its jail does.
             if let Err(e) = free_orphan(&plat, alloc).await {
                 warn!(project = %alloc.project_id, tap = %alloc.tap_device, error = %e,
                       "orphaned allocation's VM or TAP won't go; keeping its slot");
@@ -144,33 +142,31 @@ pub(crate) async fn cleanup_orphans(platform: &Arc<Mutex<PlatformState>>) {
     }
 }
 
-/// End what is left of the VM of `alloc`, then give up its slot, under the VM's lock.
+/// Give up the slot of `alloc` under the VM's lock, if nothing of its VM is left.
 async fn free_orphan(plat: &PlatformState, alloc: &VmAllocation) -> Result<()> {
     let id = &alloc.project_id;
-    let _vm = match vm_identity::split_vm_id(id).1 {
+    let _vm = gone(plat, id).await?;
+    match vm_identity::split_vm_id(id).1 {
         vm_identity::VmRole::App | vm_identity::VmRole::Db => {
-            let vm = plat.vm_locks.try_lock(id).context("it is busy")?;
-            let reaped = reap_firecracker(id).await;
-            reaped.map_err(|e| anyhow::anyhow!("firecracker: {e}"))?;
-            teardown_tap(&alloc.tap_device).await?;
-            vm
+            teardown_tap(&alloc.tap_device).await?
         }
-        vm_identity::VmRole::Mail => {
-            let vm = gone(plat, id)?;
-            teardown_mail_slot(&alloc.tap_device).await?;
-            vm
-        }
-    };
+        vm_identity::VmRole::Mail => teardown_mail_slot(&alloc.tap_device).await?,
+    }
     plat.store.remove_vm_allocation(id)?;
     Ok(())
 }
 
-/// The lock of the mail VM `id`, if nothing of it is left. Re-adoption has begun to reap each, and has
-/// its lock till that is settled: not waited for here, under the platform's.
-fn gone(plat: &PlatformState, id: &str) -> Result<VmGuard> {
+/// The lock of the VM `id`, if nothing of it is left. Re-adoption has begun to reap each, and has its
+/// lock till that is settled. Here only an end that comes at once is waited for, as the platform's lock
+/// is held.
+async fn gone(plat: &PlatformState, id: &str) -> Result<VmGuard> {
     let vm = plat.vm_locks.try_lock(id);
     let vm = vm.context("it is still being reaped")?;
-    Launcher::of(plat).jail_is_clear(id)?;
+    let launcher = Launcher::of(plat);
+    launcher.jail_is_clear(id)?;
+    let reaped = tokio::time::timeout(Duration::from_secs(1), launcher.reap(id)).await;
+    let reaped = reaped.context("it is slow to die")?;
+    reaped.map_err(|e| anyhow::anyhow!("firecracker: {e}"))?;
     Ok(vm)
 }
 
@@ -181,6 +177,7 @@ mod onbox;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vm_launch::earlier::tests::stand_in;
     use jkbase_control::store::{Project, ProjectState, SnapshotMeta};
 
     struct Fx {
@@ -203,36 +200,43 @@ mod tests {
 
     /// Its reaper may be at it for half a minute; the lock isn't held for that, nor the slot freed.
     #[tokio::test(start_paused = true)]
-    async fn an_orphaned_mail_vm_that_hangs_holds_up_no_start() {
-        let f = fx();
-        let mut slot = alloc("gone.mail", "");
-        slot.ip = "127.0.0.9".into(); // nobody listens there
-        f.store.save_vm_allocation(&slot).unwrap();
-        let leaf = f.data.join("cgroup/jkbase-mail/gone/held");
-        std::fs::create_dir_all(leaf).unwrap();
-        let plat = PlatformState::for_test(&f.data, f.store.clone());
-        let begun = tokio::time::Instant::now();
-        cleanup_orphans(&Arc::new(Mutex::new(plat))).await;
-        assert!(begun.elapsed() < Duration::from_secs(5));
-        assert!(f.store.get_vm_allocation("gone.mail").unwrap().is_some());
+    async fn an_orphan_that_hangs_holds_up_no_start() {
+        for (id, leaf) in HELD {
+            let f = fx();
+            let mut slot = alloc(id, "");
+            slot.ip = "127.0.0.9".into(); // nobody listens there
+            f.store.save_vm_allocation(&slot).unwrap();
+            std::fs::create_dir_all(f.data.join(leaf)).unwrap();
+            let plat = PlatformState::for_test(&f.data, f.store.clone());
+            let begun = tokio::time::Instant::now();
+            cleanup_orphans(&Arc::new(Mutex::new(plat))).await;
+            assert!(begun.elapsed() < Duration::from_secs(5), "{id}");
+            assert!(f.store.get_vm_allocation(id).unwrap().is_some(), "{id}");
+        }
     }
 
+    /// A VM of each role, and what in the tests' cgroup tree makes its jail one that won't go.
+    const HELD: [(&str, &str); 3] = [
+        ("gone", "cgroup/jkbase-app/gone/held"),
+        ("gone.db", "cgroup/jkbase-db/gone/held"),
+        ("gone.mail", "cgroup/jkbase-mail/gone/held"),
+    ];
+
     /// Its jail may be gone, but whoever ends it isn't done: the slot is theirs to use till then.
-    #[test]
-    fn a_busy_mail_vms_slot_isnt_freed_under_it() {
-        let f = fx();
-        let plat = PlatformState::for_test(&f.data, f.store.clone());
-        let ending = plat.vm_locks.try_lock("gone.mail").unwrap();
-        assert!(gone(&plat, "gone.mail").is_err());
-        drop(ending);
-        let held = gone(&plat, "gone.mail").unwrap();
-        assert!(
-            plat.vm_locks.try_lock("gone.mail").is_none(),
-            "till it is freed"
-        );
-        drop(held);
-        std::fs::create_dir_all(f.data.join("cgroup/jkbase-mail/gone/held")).unwrap();
-        assert!(gone(&plat, "gone.mail").is_err());
+    #[tokio::test]
+    async fn a_busy_vms_slot_isnt_freed_under_it() {
+        for (id, leaf) in HELD {
+            let f = fx();
+            let plat = PlatformState::for_test(&f.data, f.store.clone());
+            let ending = plat.vm_locks.try_lock(id).unwrap();
+            assert!(gone(&plat, id).await.is_err());
+            drop(ending);
+            let held = gone(&plat, id).await.unwrap();
+            assert!(plat.vm_locks.try_lock(id).is_none(), "till it is freed");
+            drop(held);
+            std::fs::create_dir_all(f.data.join(leaf)).unwrap();
+            assert!(gone(&plat, id).await.is_err());
+        }
     }
 
     /// Whoever has the VM may be using its slot.
@@ -263,18 +267,15 @@ mod tests {
         slot.ip = "127.0.0.9".into(); // nobody listens there
         slot.tap_device = "jkbor9".into();
         f.store.save_vm_allocation(&slot).unwrap();
-        let sock = f.data.join("run/orphan-reap-test/firecracker.sock");
-        let name = format!("vmm --api-sock {}", sock.display());
-        let mut vmm = tokio::process::Command::new("bash")
-            .args(["-c", "exec -a \"$0\" sleep 60", &name])
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+        let mut vmm = stand_in(&f.data.join("run"), "orphan-reap-test").await;
         let plat = PlatformState::for_test(&f.data, f.store.clone());
         cleanup_orphans(&Arc::new(Mutex::new(plat))).await;
         assert!(f.store.list_vm_allocations().unwrap().is_empty());
-        let ended = tokio::time::timeout(Duration::from_secs(1), vmm.wait()).await;
-        assert!(ended.is_ok(), "it still runs");
+        // Killed by now, if at all: before the slot went.
+        let ended = vmm.try_wait().unwrap();
+        vmm.kill().unwrap();
+        vmm.wait().unwrap();
+        assert!(ended.is_some(), "it still runs");
     }
 
     fn alloc(id: &str, host: &str) -> VmAllocation {
@@ -327,7 +328,9 @@ mod tests {
                 vcpu_count: 1,
                 mem_size_mib: 1024,
                 base_rootfs_hash: None,
+                rootfs_hash_v2: None,
                 deployment_version: Some(1),
+                unconfirmed: false,
             })
             .unwrap();
     }

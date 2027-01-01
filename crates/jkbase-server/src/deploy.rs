@@ -9,23 +9,24 @@ use crate::db_vm::boot_db_vm;
 use crate::deploy_gate::{deploy_refusal, record_deployed_tier};
 use crate::deploy_slots::NewSlots;
 use crate::l4_ports::read_l4_port_decls;
-use crate::platform::{RUNTIME_CGROUP_PARENT, VmLifecycle, unix_now};
+use crate::platform::{VmLifecycle, unix_now};
 use crate::project_facts::{
     deployment_db_rules_enabled, deployment_has_database, deployment_has_volumes,
     deployment_is_dedicated,
 };
 use crate::routes::register_routes;
 use crate::tap::setup_tap;
+use crate::vm_end::{boot_failed, end_vm};
 use crate::vm_launch::Launcher;
 use crate::vm_lock::VmGuard;
-use crate::vm_retire::{release_hold, take_handle};
+use crate::vm_retire::take_handle;
 use crate::vm_runtime::{started, write_handoff_record};
 use crate::{layer_plan, vm_identity};
 use anyhow::{Context, Result};
 use jkbase_orch::vm::VmConfig;
 use jkbase_proxy::Gap;
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 use tracing::{info, warn};
 
@@ -106,7 +107,7 @@ pub(crate) async fn handle_deploy(
     let old_vm = take_handle(&mut plat, vm_guard);
     let old_ip = plat.store.get_vm_allocation(project_id).ok().flatten();
     drop(plat);
-    if let Some(mut old_vm) = old_vm {
+    if old_vm.is_some() {
         info!(project = %project_id, "syncing and stopping old VM for redeploy");
         if let Some(alloc) = old_ip {
             sync_agent(&alloc.ip, LAST_SYNC).await;
@@ -114,9 +115,9 @@ pub(crate) async fn handle_deploy(
             let last_logs = planes.shipper.ship(project_id, &alloc.ip);
             let _ = tokio::time::timeout(LAST_LOGS, last_logs).await;
         }
-        let _ = old_vm.stop().await;
     }
-    release_hold(platform, vm_guard).await;
+    // Nothing boots over one that isn't proven dead.
+    end_vm(platform, vm_guard, old_vm).await?;
 
     let plat = platform.lock().await;
     // Read what the slow build + fence + boot need, then DROP the platform lock: the
@@ -300,7 +301,8 @@ pub(crate) async fn handle_deploy(
     }
     drop(plat);
 
-    setup_tap(&alloc.tap_device, vm_identity::VmRole::App).await?;
+    let role = vm_identity::VmRole::App;
+    setup_tap(&alloc.tap_device, role, launcher.starts_as(role)).await?;
 
     // Build the per-project metadata image (device map + manifests + static sites)
     // and resolve the erofs layer blobs to attach. Replaces the flat content image:
@@ -373,7 +375,7 @@ pub(crate) async fn handle_deploy(
     // a cancelled future) releases the lease instead of bricking the project.
     let disk_guard = if has_disk {
         let disk_mib = data_disk_mib(&data_dir, project_id, !dedicated, &disk_budget).await;
-        Some(fence_data_disk(&dd, &ls, &hid, project_id, disk_mib).await?)
+        Some(fence_data_disk(&dd, &ls, &hid, project_id, disk_mib, &launcher).await?)
     } else {
         None
     };
@@ -396,17 +398,15 @@ pub(crate) async fn handle_deploy(
         guest_ip: Some(alloc.ip.clone()),
         gateway_ip: Some("172.16.0.1".to_string()),
         vsock_cid: None,
-        runtime_cgroup_parent: Some(PathBuf::from(RUNTIME_CGROUP_PARENT)),
+        runtime_cgroup_parent: None,
     };
     // If start fails, release the fenced disk + lease AWAITED (not via the Drop
     // backstop) so an immediate re-deploy/re-wake can't race a fire-and-forget cleanup
     // and fail transiently with LeaseHeld/RwoUnsafe.
-    let mut vm = match started(&launcher, project_id, launcher.start(project_id, &config)).await {
+    let vm = match started(&launcher, project_id, launcher.start(project_id, &config)).await {
         Ok(vm) => vm,
         Err(e) => {
-            if let Some(g) = disk_guard {
-                g.release().await;
-            }
+            boot_failed(platform, &launcher, project_id, None, disk_guard).await;
             return Err(e);
         }
     };
@@ -427,8 +427,7 @@ pub(crate) async fn handle_deploy(
             && let Err(e) = dd.set_writer_pid(project_id, guard.token(), pid).await
         {
             drop(plat);
-            let _ = vm.stop().await;
-            guard.release().await;
+            boot_failed(platform, &launcher, project_id, Some(vm), Some(guard)).await;
             return Err(anyhow::anyhow!("commit set_writer_pid {project_id}: {e}"));
         }
         let dev = guard.loop_dev().to_string_lossy().into_owned();

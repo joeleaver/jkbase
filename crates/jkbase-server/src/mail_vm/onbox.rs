@@ -133,9 +133,7 @@ async fn server() {
         .unwrap();
     crate::disk_recovery::settle(&plat).await;
     // The website of `off.rs` runs in a VM of its own.
-    let (routing, domains) = (&keeper.routing, &keeper.domains);
-    crate::adoption::adopt_or_reap_runtime_vms(&plat, routing, domains).await;
-    super::adopt::adopt_or_reap(&plat, &keeper.routing, &keeper.domains).await;
+    crate::adoption::adopt_or_reap(&plat, &keeper.routing, &keeper.domains).await;
     let mut backups = rehearsal::server::Backups::start(&keeper, &store, &data).await;
     tokio::spawn(super::fence_loop::run(plat.clone()));
     tokio::spawn(super::keeper::run(keeper.clone()));

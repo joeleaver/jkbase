@@ -1,13 +1,14 @@
-//! While a mail VM can't be proven dead, nothing it may still write to is let go. A project id no
-//! jail can have stands in for a jail that won't clear: looking for it is an error.
+//! While a VM, of whatever role, can't be proven dead, nothing it may still write to is let go. A project
+//! id no jail can have stands in for a jail that won't clear: looking for it is an error.
 
 use super::*;
 use crate::data_disk::fence_data_disk;
 use crate::platform::VmLifecycle;
 use crate::self_fence::self_fence_project;
 use crate::teardown::force_stop_and_cleanup;
-use crate::vm_launch::frees_disk;
-use crate::vm_runtime::reap_firecracker;
+use crate::vm_end::{CUT_OFF, clear_earlier};
+use crate::vm_launch::Launcher;
+use crate::vm_lock::VmGuard;
 use crate::wake::wake_project;
 use jkbase_orch::vm::VmInstance;
 use jkbase_substrate::{
@@ -17,8 +18,11 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
+use tokio::sync::Mutex;
 
-const UNPROVEN: &str = "no_jail.mail";
+const UNPROVEN: &str = "odd_name.mail";
+const UNPROVEN_APP: &str = "odd_name";
+const UNPROVEN_DB: &str = "odd_name.db";
 const GONE: &str = "never-ran.mail";
 const APP: &str = "mbx-unproven-app";
 
@@ -137,9 +141,7 @@ impl Host {
         let ttl = crate::ha_lease::DISK_LEASE_TTL;
         let token = plat.lease.acquire(id, &host, ttl).await.unwrap();
         plat.disk_tokens.insert(id.into(), token.clone());
-        if split_vm_id(id).1 == VmRole::Mail {
-            self.disk.pinned.lock().unwrap().insert(id.into());
-        }
+        self.disk.pinned.lock().unwrap().insert(id.into());
         token
     }
     pub(super) async fn held(&self, id: &str) -> bool {
@@ -164,11 +166,13 @@ impl Host {
 #[tokio::test]
 async fn a_forced_stop_keeps_the_disk() {
     let h = host();
-    h.holds(UNPROVEN).await;
-    let vm = vm_of(&h.platform, UNPROVEN).await;
-    force_stop_and_cleanup(&vm, &h.platform, None).await;
-    assert!(h.held(UNPROVEN).await);
-    assert_eq!(h.detached(), 0);
+    for id in [UNPROVEN, UNPROVEN_APP, UNPROVEN_DB] {
+        h.holds(id).await;
+        let vm = vm_of(&h.platform, id).await;
+        force_stop_and_cleanup(&vm, &h.platform, None).await;
+        assert!(h.held(id).await, "{id}");
+        assert_eq!(h.detached(), 0);
+    }
 
     for id in [GONE, APP] {
         h.holds(id).await;
@@ -184,14 +188,14 @@ async fn a_forced_stop_keeps_the_disk() {
 async fn a_dropped_boot_keeps_the_disk() {
     let h = host();
     let launcher = Launcher::of(&*h.platform.lock().await);
-    for (id, detached) in [(UNPROVEN, 0), (GONE, 1)] {
+    for (id, detached) in [(UNPROVEN, 0), (UNPROVEN_APP, 0), (GONE, 1), (APP, 2)] {
         let token = h.holds(id).await;
         let (disk, lease) = {
             let plat = h.platform.lock().await;
             (plat.data_disk.clone(), plat.lease.clone())
         };
-        let mut guard = crate::data_disk::DiskLeaseGuard::for_test(disk, lease, id, token);
-        guard.reap_first(launcher.clone());
+        let guard =
+            crate::data_disk::DiskLeaseGuard::for_test(disk, lease, id, token, launcher.clone());
         // It detaches in a task of its own, with no lock: there the pin may be closed with it.
         h.disk.pinned.lock().unwrap().clear();
         drop(guard);
@@ -220,7 +224,13 @@ async fn an_aborted_wake_keeps_a_disk_that_isnt_written_out() {
         let mut plat = h.platform.lock().await;
         plat.disk_tokens.clear();
         let (disk, lease) = (plat.data_disk.clone(), plat.lease.clone());
-        let guard = crate::data_disk::DiskLeaseGuard::for_test(disk, lease, GONE, token);
+        let guard = crate::data_disk::DiskLeaseGuard::for_test(
+            disk,
+            lease,
+            GONE,
+            token,
+            Launcher::of(&plat),
+        );
         crate::wake_commit::abort_wake(plat, GONE, vm, Some(guard), &run).await;
         reaper.join().unwrap().unwrap();
         assert_eq!(
@@ -240,7 +250,7 @@ async fn an_aborted_wake_keeps_a_disk_that_isnt_written_out() {
 #[tokio::test]
 async fn a_lost_lease_doesnt_detach_the_disk() {
     let h = host();
-    for (id, detached) in [(UNPROVEN, 0), (GONE, 1), (APP, 2)] {
+    for (id, detached) in [(UNPROVEN, 0), (UNPROVEN_DB, 0), (GONE, 1), (APP, 2)] {
         let token = h.holds(id).await;
         self_fence_project(&h.platform, &Default::default(), id, &token).await;
         h.settled(id).await;
@@ -318,7 +328,8 @@ async fn one_that_may_still_run_is_cut_off() {
         if way == "no jails" {
             std::fs::create_dir_all(h.dir.path().join("mail")).unwrap();
             std::fs::write(h.dir.path().join("mail/jail"), b"no directory").unwrap();
-            adopt::adopt_or_reap(&h.platform, &Default::default(), &Default::default()).await;
+            crate::adoption::adopt_or_reap(&h.platform, &Default::default(), &Default::default())
+                .await;
         }
         let cut = CUT_OFF.lock().unwrap();
         assert!(cut.contains(&tap(UNPROVEN)), "{way}");
@@ -333,21 +344,13 @@ async fn a_disk_in_use_isnt_taken() {
     let h = host();
     let plat = h.platform.lock().await;
     let (lease, host) = (plat.lease.clone(), plat.host_id.clone());
-    let disk = plat.data_disk.clone();
+    let (disk, launcher) = (plat.data_disk.clone(), Launcher::of(&plat));
     assert!(
-        fence_data_disk(&disk, &lease, &host, GONE, 1)
+        fence_data_disk(&disk, &lease, &host, GONE, 1, &launcher)
             .await
             .is_err()
     );
     assert_eq!(h.disk.attached.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn a_search_by_command_line_is_no_proof() {
-    assert!(reap_firecracker(GONE).await.is_err());
-    let failed = || Err(anyhow::anyhow!("still there"));
-    assert!(!frees_disk(GONE, &failed()) && frees_disk(GONE, &Ok(())));
-    assert!(frees_disk("shop", &failed()) && frees_disk("shop.db", &failed()));
 }
 
 /// Without mailboxes there is no mail VM to start, whoever asks.

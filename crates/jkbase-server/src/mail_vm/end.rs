@@ -1,25 +1,20 @@
-//! The one way a running mail VM ends. Its death has to be proven, and that may never come: a
-//! Firecracker in the middle of an I/O that hangs survives its SIGKILL until the disk answers. So
-//! **nobody waits for it under the platform lock**, which every wake and deploy of the host needs:
-//! only under the VM's own ([`crate::vm_lock`]), which keeps every other operation on it out.
-//!
-//! It is killed and reaped, [`Launcher::reap`]'s limit at most, and cut off if that gives no proof. Then
-//! its disk is written out ([`super::prove_over`]), which can hang too. Disk and slot are let go only
-//! after both; else the next start asks for them first ([`super::clear_earlier`]), and the disk's token
-//! stays, so that its lease is renewed meanwhile.
+//! The one way a running mail VM ends, and what becomes of it then ([`Then`]). Its death has to be
+//! proven ([`crate::vm_end`]), and that may never come. So **nobody waits for it under the platform
+//! lock**, which every wake and deploy of the host needs: only under the VM's own
+//! ([`crate::vm_lock`]), which keeps every other operation on it out.
 //!
 //! Whoever ends one does it in a task that isn't dropped. A server that crashes anywhere here leaves
-//! a jail without a hand-off record, which the next one reaps ([`super::adopt`]); after a panic the
+//! a jail without a hand-off record, which the next one reaps ([`crate::adoption`]); after a panic the
 //! next holder of the lock begins anew.
 
-use super::prove_over;
 use crate::handoff;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::tap::teardown_tap;
 use crate::teardown::free_vm;
+use crate::vm_end::{free_disk, prove_over};
 use crate::vm_launch::Launcher;
 use crate::vm_lock::VmGuard;
-use crate::vm_retire::{take_handle, take_hold};
+use crate::vm_retire::take_handle;
 use anyhow::{Context, Result, anyhow};
 use jkbase_common::vm_paths;
 use jkbase_orch::vm::VmInstance;
@@ -93,10 +88,9 @@ pub(super) async fn end(
     }
 }
 
-/// The VM is proven over: its disk is let go, with or without a lease still on it.
-pub(super) async fn free_disk(platform: &Mutex<PlatformState>, vm: &VmGuard) -> Result<()> {
-    let hold = take_hold(&mut *platform.lock().await, vm);
-    hold.release_or_detach().await
+/// One that the server's start doesn't take over ([`crate::adoption`]).
+pub(crate) async fn down(platform: &Mutex<PlatformState>, vm: &VmGuard) -> Result<()> {
+    end(platform, vm, None, Then::Down).await
 }
 
 /// [`crate::teardown::force_stop_and_cleanup`] of a mail VM: asleep, without a snapshot.

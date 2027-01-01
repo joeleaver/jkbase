@@ -15,6 +15,28 @@ use anyhow::{Context, Result, bail};
 use std::ffi::OsString;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::OnceLock;
+use tokio::process::Command;
+
+/// What the host must have in place for a jail of this uid: an error refuses the launch.
+pub type HostCheck = fn(u32) -> Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+static HOST_CHECK: OnceLock<HostCheck> = OnceLock::new();
+
+/// Have `check` pass before each launch of a jailer by this process, whichever VM it is for; the first
+/// one given stays. It is the host's and not a VM's, so it isn't in [`JailerConfig`], where a launch
+/// could leave it out. Without one (an example, a test) there is nothing to wait for.
+pub fn check_host_before_launch(check: HostCheck) {
+    let _ = HOST_CHECK.set(check);
+}
+
+/// Ask that check now, for a jail of this uid.
+pub async fn host_is_ready(uid: u32) -> Result<()> {
+    match HOST_CHECK.get() {
+        Some(check) => check(uid).await.context("the host isn't ready for a jail"),
+        None => Ok(()),
+    }
+}
 
 /// Everything needed to build the jailer argv for one build VM. Pure data — no
 /// I/O happens in here.
@@ -42,10 +64,20 @@ pub struct JailerConfig {
 }
 
 impl JailerConfig {
+    /// The jailer, ready to be spawned. The only way to get it, so that none starts before the host's
+    /// check passed or without P0-JAIL-6 ([`crate::own_sockets`]).
+    pub(crate) async fn command(&self, layout: &JailerLayout) -> Result<Command> {
+        host_is_ready(self.uid).await?;
+        let mut cmd = Command::new(&self.jailer_bin);
+        cmd.args(self.argv(layout));
+        crate::own_sockets::refuse_to(&mut cmd);
+        Ok(cmd)
+    }
+
     /// The ordered jailer arguments (excluding the jailer binary itself, which
     /// is the program passed to `Command::new`). Everything after `--` is
     /// forwarded to firecracker.
-    pub fn argv(&self, layout: &JailerLayout) -> Vec<OsString> {
+    pub(crate) fn argv(&self, layout: &JailerLayout) -> Vec<OsString> {
         // VERIFY(build/jailer): v1.15.1 still defaults cgroup-version to 1, so
         // requesting "2" explicitly (below) is mandatory.
         let mut a: Vec<OsString> = vec![

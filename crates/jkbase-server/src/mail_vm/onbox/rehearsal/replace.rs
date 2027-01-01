@@ -151,7 +151,7 @@ pub(super) fn under_its_vm<'a>(
     // Its VM is gone, and what was only that VM's. Its network device is the slot's, and the next start's.
     assert!(!Path::new(&format!("/proc/{its}/fd/0")).exists(), "it runs");
     assert!(!Path::new(LEAF).with_file_name(BLOG).exists(), "its cgroup");
-    let jails = jkbase_common::vm_paths::mail_jails(data);
+    let jails = jkbase_common::vm_paths::jails(data, crate::vm_identity::VmRole::Mail);
     for release in std::fs::read_dir(jails).unwrap().flatten() {
         assert!(!release.path().join(BLOG).exists(), "its chroot");
     }

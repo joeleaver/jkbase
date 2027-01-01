@@ -57,6 +57,20 @@ fn cpu_usec(leaf: &Path) -> Result<u64> {
         .map_err(Into::into)
 }
 
+/// P0-JAIL-6: the filter on the VMM's own sockets and, once its guest runs, Firecracker's. This program
+/// runs behind none.
+fn filtered(vm: &VmInstance) -> Result<()> {
+    let pid = vm.pid().context("no pid")?;
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
+    let count = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Seccomp_filters:"));
+    let count: u32 = count.context("no count of filters")?.trim().parse()?;
+    println!("seccomp filters: {count}");
+    ensure!(count >= 2, "not both filters are on");
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
@@ -138,7 +152,7 @@ async fn by_way_of_ram(vm: &mut VmInstance, leaf: &Path, to: &Path, sleep: bool)
     ensure!(limit(leaf, "memory.max")? == usual, "it stays raised");
     ensure!(std::fs::metadata(to.join("mem"))?.len() == 128 << 20);
     if sleep {
-        vm.end_paused().await?;
+        vm.end_paused(None, 128).await?;
     }
     Ok(())
 }
@@ -191,6 +205,7 @@ async fn smoke(assets: &Path, work: &Path, parent: &Path) -> Result<()> {
         "it has capabilities"
     );
     ensure!(status.contains("Seccomp:\t2"), "it has no seccomp filter");
+    filtered(&vm)?;
     let root = std::fs::read_link(format!("/proc/{pid}/root"))?;
     ensure!(root == Path::new("/"), "unexpected root {}", root.display());
     ensure!(
@@ -276,7 +291,7 @@ async fn smoke(assets: &Path, work: &Path, parent: &Path) -> Result<()> {
     let mut vm = adopt(&first, started)?;
     by_way_of_ram(&mut vm, &leaf, &work.join("called-off"), false).await?;
     println!("snapshotted into RAM, and went on");
-    vm.hibernate(&snap).await?;
+    vm.hibernate(&snap, 128).await?;
     ensure!(!leaf.exists(), "the cgroup is still there");
     ensure!(!chroot.exists(), "the chroot is still there");
     println!("adopted, then asleep");
@@ -290,6 +305,7 @@ async fn smoke(assets: &Path, work: &Path, parent: &Path) -> Result<()> {
     let mut vm =
         VmInstance::restore_jailed("smoke", &config(&other), &second, &runtime, &state, &mem)
             .await?;
+    filtered(&vm)?;
     let before = cpu_usec(&leaf)?;
     tokio::time::sleep(Duration::from_secs(3)).await;
     let after = cpu_usec(&leaf)?;
@@ -300,7 +316,7 @@ async fn smoke(assets: &Path, work: &Path, parent: &Path) -> Result<()> {
         "awake on {other} as uid {}, cpu {before} -> {}",
         UIDS[1], after
     );
-    vm.hibernate(&snap).await?;
+    vm.hibernate(&snap, 128).await?;
     let mut vm =
         VmInstance::restore_jailed("smoke", &config(&other), &second, &runtime, &state, &mem)
             .await?;

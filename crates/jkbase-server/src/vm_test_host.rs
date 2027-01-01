@@ -7,6 +7,7 @@ use crate::ha_lease::DISK_LEASE_TTL;
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::routes::{drop_routes, route_of};
+use crate::vm_identity::{split_vm_id, vm_size_for};
 use crate::vm_lock::lock_vm;
 use crate::vm_ops::{deploy, drop_dedicated_db, teardown};
 use crate::wake::wake_project;
@@ -96,6 +97,7 @@ pub(crate) struct Guest {
     /// Requests whose path contains one of these wait for [`Guest::let_go`].
     held: Vec<&'static str>,
     pub(crate) go: Semaphore,
+    mem: u64,
     /// Firecracker refuses to start the guest.
     pub(crate) broken: AtomicBool,
     asked: std::sync::Mutex<Vec<String>>,
@@ -142,7 +144,7 @@ impl Guest {
             false => "200 OK",
         };
         if line.contains("/snapshot/create") {
-            write_snapshot(&head);
+            write_snapshot(&head, self.mem);
         }
         let answer = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\n\r\n");
         let _ = conn.write_all(answer.as_bytes()).await;
@@ -150,12 +152,23 @@ impl Guest {
     }
 }
 
-/// The files that `asked` names, as Firecracker leaves them: an empty one is no snapshot.
-fn write_snapshot(asked: &str) {
+/// The memory of a guest `id`, in bytes.
+pub(crate) fn guest_mem(id: &str) -> u64 {
+    u64::from(vm_size_for(split_vm_id(id).1).mem_size_mib) << 20
+}
+
+/// The files that `asked` names, as Firecracker leaves them: an empty one is no snapshot, and on the
+/// disk the memory is as long as the guest's. What goes into RAM is read, so there it is a byte.
+fn write_snapshot(asked: &str, guest_mem: u64) {
     let (_, body) = asked.split_once("\r\n\r\n").unwrap();
     let body: serde_json::Value = serde_json::from_str(body).unwrap();
     for file in ["snapshot_path", "mem_file_path"] {
-        std::fs::write(body[file].as_str().unwrap(), b"s").unwrap();
+        let path = body[file].as_str().unwrap();
+        std::fs::write(path, b"s").unwrap();
+        if file == "mem_file_path" && !path.starts_with("/proc/") {
+            let mem = std::fs::File::options().write(true).open(path).unwrap();
+            mem.set_len(guest_mem).unwrap();
+        }
     }
 }
 
@@ -254,6 +267,7 @@ impl Host {
         plat.disk_tokens.insert(id.into(), token.unwrap());
         let vm = VmInstance::adopt(id, &run, child.id(), started, None);
         plat.vms.insert(id.into(), vm);
+        plat.sleeps.earlier_in_test = Some(false);
         plat.vm_states.insert(id.into(), VmLifecycle::Running);
         plat.vm_incarnations.commit(id);
         if !id.ends_with(".db") {
@@ -277,6 +291,7 @@ impl Host {
         let guest = Arc::new(Guest {
             held: held.to_vec(),
             go: Semaphore::new(0),
+            mem: guest_mem(id),
             broken: AtomicBool::new(false),
             asked: Default::default(),
             agent: std::sync::Mutex::new(Some(agent)),
@@ -363,9 +378,16 @@ impl Host {
         if !held.contains(&ATTACH) {
             disk.go.add_permits(1000);
         }
-        // Waits to be killed, under a command line like the real one's.
+        // Waits to be killed, with the real one's arguments as its own and no child that could outlive
+        // it: a pipe it holds open itself never says anything.
         let fc = self.dir.path().join("fc");
-        let script = "#!/bin/bash\necho >> \"$0.starts\"\nexec -a \"firecracker $*\" sleep 600\n";
+        let script = "#!/bin/bash\necho >> \"$0.starts\"\nread -rt 600 <> \"$0.pipe\"\n";
+        let pipe = std::ffi::CString::new(format!("{}.pipe", fc.display())).unwrap();
+        // The host's VMs share it.
+        if !fc.exists() {
+            // SAFETY: a valid path that outlives the call.
+            assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        }
         std::fs::write(&fc, script).unwrap();
         std::fs::set_permissions(&fc, PermissionsExt::from_mode(0o755)).unwrap();
         let mut plat = self.plat().await;
@@ -373,6 +395,9 @@ impl Host {
             plat.store.create_project(&project(base)).unwrap();
         }
         plat.firecracker_bin = fc;
+        // What stands in for a Firecracker starts only this way.
+        plat.earlier_launch = true;
+        plat.sleeps.earlier_in_test = Some(false);
         plat.data_disk = disk.clone();
         plat.vm_states.insert(id.into(), VmLifecycle::Hibernated);
         (guest, disk)

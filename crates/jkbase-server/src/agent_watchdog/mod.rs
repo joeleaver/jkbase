@@ -16,10 +16,10 @@ pub(crate) mod probe;
 #[cfg(test)]
 mod tests;
 
-use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle};
+use crate::platform::{PlatformState, VmLifecycle};
 use crate::vm_identity;
+use crate::vm_launch::Launcher;
 use decide::{Tracker, Verdict};
-use jkbase_common::vm_paths;
 use jkbase_control::api::{AppState, restart_unresponsive};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -47,6 +47,7 @@ struct Target {
     ip: String,
     incarnation: u64,
     fc_pid: Option<u32>,
+    cgroup: PathBuf,
     console_log: PathBuf,
 }
 
@@ -73,7 +74,7 @@ struct Production {
 
 impl Host for Production {
     async fn running(&self) -> Vec<Target> {
-        running_targets(&self.platform, &self.data_dir).await
+        running_targets(&self.platform).await
     }
 
     async fn probe(&self, t: &Target) -> probe::ProbeOutcome {
@@ -178,20 +179,23 @@ async fn watchdog_loop(host: &impl Host) {
 }
 
 /// Every Running VM the watchdog may restart that has an allocated IP.
-async fn running_targets(platform: &Arc<Mutex<PlatformState>>, data_dir: &std::path::Path) -> Vec<Target> {
+async fn running_targets(platform: &Arc<Mutex<PlatformState>>) -> Vec<Target> {
     let plat = platform.lock().await;
+    let launcher = Launcher::of(&plat);
     plat.vm_states
         .iter()
         .filter(|(id, s)| **s == VmLifecycle::Running && vm_identity::restarted_by_watchdog(vm_identity::split_vm_id(id).1))
         .filter_map(|(id, _)| {
             let incarnation = plat.vm_incarnations.current(id)?;
             let ip = plat.store.get_vm_allocation(id).ok().flatten()?.ip;
+            let vm = plat.vms.get(id)?;
             Some(Target {
                 id: id.clone(),
                 ip,
                 incarnation,
-                fc_pid: plat.vms.get(id).and_then(|vm| vm.pid()),
-                console_log: vm_paths::run(data_dir, id).join(id).join("console.log"),
+                fc_pid: vm.pid(),
+                cgroup: launcher.cgroup_of(id, vm),
+                console_log: vm.log_path().into(),
             })
         })
         .collect()
@@ -202,7 +206,7 @@ async fn report(dir: &std::path::Path, t: &Target, probes: &[String]) {
         id: &t.id,
         ip: &t.ip,
         fc_pid: t.fc_pid,
-        cgroup: PathBuf::from(RUNTIME_CGROUP_PARENT).join(&t.id),
+        cgroup: t.cgroup.clone(),
         console_log: t.console_log.clone(),
         probes,
     };

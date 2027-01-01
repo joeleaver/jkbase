@@ -48,11 +48,12 @@ impl Host {
 
 /// Whether a Firecracker of `id` is there.
 fn runs(id: &str) -> bool {
-    let pattern = crate::vm_identity::fc_sock_pkill_pattern(id);
-    let found = std::process::Command::new("pgrep")
-        .args(["-f", &pattern])
-        .output();
-    !found.unwrap().stdout.is_empty()
+    count(id) > 0
+}
+
+fn count(id: &str) -> usize {
+    let proc = std::path::Path::new("/proc");
+    crate::vm_launch::earlier::running(proc, id).unwrap().len()
 }
 
 #[tokio::test]
@@ -201,15 +202,12 @@ async fn a_failed_boot_throttles_those_behind_it() {
     let (first, _guest, disk) = h.waking(id, ATTACH).await;
     let behind = tokio::spawn(h.wake(id));
     tokio::time::sleep(SOON).await;
-    std::fs::remove_dir_all(h.dir.path().join("run").join(id)).unwrap();
-    std::fs::write(h.dir.path().join("run").join(id), "in the way").unwrap();
+    std::fs::remove_file(h.dir.path().join("fc")).unwrap();
     disk.go.add_permits(1000);
     let e = first.await.unwrap().unwrap_err();
     assert!(matches!(e, WakeError::Unavailable(_)), "{e:?}");
     let e = behind.await.unwrap().unwrap_err();
     assert!(matches!(e, WakeError::RateLimited(_)), "{e:?}");
-    std::fs::remove_file(h.dir.path().join("run").join(id)).unwrap();
-    std::fs::create_dir(h.dir.path().join("run").join(id)).unwrap();
     h.assert_down(id).await;
 }
 
@@ -262,11 +260,7 @@ async fn what_a_panic_left_is_cleared_by_the_next_visitor() {
     h.wake(id).await.unwrap();
     h.assert_up(id).await;
     assert_eq!(h.starts(), 2);
-    let pattern = crate::vm_identity::fc_sock_pkill_pattern(id);
-    let out = std::process::Command::new("pgrep")
-        .args(["-fc", &pattern])
-        .output();
-    assert_eq!(out.unwrap().stdout, b"1\n", "two Firecrackers on one disk");
+    assert_eq!(count(id), 1, "two Firecrackers on one disk");
 }
 
 /// The snapshot a shutdown has just written isn't used up by a VM that dies with the server.

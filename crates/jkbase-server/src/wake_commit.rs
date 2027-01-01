@@ -1,10 +1,11 @@
 //! The end of a wake: the checks that decide whether a booted VM may be committed to Running, and
 //! [`abort_wake`], which throws one away when it may not.
 
-use crate::data_disk::{DiskLeaseGuard, close_pin};
+use crate::data_disk::DiskLeaseGuard;
 use crate::handoff;
 use crate::platform::PlatformState;
-use crate::vm_launch::frees_disk;
+use crate::vm_end::boot_failed;
+use crate::vm_launch::Launcher;
 use anyhow::Result;
 use jkbase_control::store::{ProjectState, Store};
 use jkbase_orch::vm::VmInstance;
@@ -61,34 +62,20 @@ pub(crate) fn persist_active(
 /// **`Waking` is left as it is**, for the wake to end ([`crate::wake_vm::no_longer_waking`]) once this
 /// returns, throttled like any failed one (so traffic at a deleted project can't drive serial boots).
 /// However long the stop takes, the wake keeps the VM's lock, so that no other begins before it is over:
-/// it would use the same TAP and disk. For a mail VM whose end can't be proven, "over" is that its disk
-/// is held for the next start's reap.
+/// it would use the same TAP and disk. For a VM whose end can't be proven, "over" is that its disk is
+/// held for the next start, which asks for the proof again.
 pub(crate) async fn abort_wake(
     plat: tokio::sync::MutexGuard<'_, PlatformState>,
     project_id: &str,
-    mut vm: VmInstance,
+    vm: VmInstance,
     disk_guard: Option<DiskLeaseGuard>,
     runtime_dir: &Path,
 ) {
-    let (disk, vm_ends) = (plat.data_disk.clone(), plat.vm_ends.clone());
+    let (launcher, vm_ends) = (Launcher::of(&plat), plat.vm_ends.clone());
     let platform = tokio::sync::MutexGuard::mutex(&plat);
     drop(plat);
-    let stopped = vm.stop().await; // synchronous-to-death before detaching the disk it maps
+    boot_failed(platform, &launcher, project_id, Some(vm), disk_guard).await;
     vm_ends.over(project_id);
-    if let Some(g) = disk_guard {
-        let dead = frees_disk(project_id, &stopped);
-        if dead && close_pin(&disk, project_id).await.is_ok() {
-            g.release().await; // detach + lease release inline; disarms so Drop no-ops
-        } else {
-            let mut plat = platform.lock().await;
-            plat.disk_tokens.insert(project_id.to_string(), g.hold());
-            let store = plat.store.clone();
-            drop(plat);
-            if !dead {
-                crate::mail_vm::cut_off(&store, project_id).await;
-            }
-        }
-    }
     handoff::remove(runtime_dir, project_id);
 }
 
@@ -147,13 +134,15 @@ mod tests {
                 vcpu_count: 1,
                 mem_size_mib: 1024,
                 base_rootfs_hash: Some(hash.clone()),
+                rootfs_hash_v2: None,
                 deployment_version: Some(3),
+                unconfirmed: false,
             })
             .unwrap();
         let plan = take_restore_plan(&store, "p", &snapshot_root, Some(3), &cas, false).unwrap();
         assert_eq!(
-            (plan.restore_hash.as_deref(), plan.outcome),
-            (Some(hash.as_str()), "restored")
+            (plan.restore.map(|r| r.rootfs_hash), plan.outcome),
+            (Some(hash), "restored")
         );
 
         // The "restored VM": a real process standing in for its Firecracker, adopted by pid so
@@ -188,7 +177,7 @@ mod tests {
         let next =
             take_restore_plan(&plat.store, "p", &snapshot_root, Some(3), &cas, false).unwrap();
         assert_eq!(
-            (next.restore_hash, next.outcome),
+            (next.restore, next.outcome),
             (None, "coldboot_fresh"),
             "the next wake must cold-boot"
         );

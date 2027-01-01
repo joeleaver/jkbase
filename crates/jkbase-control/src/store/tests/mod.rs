@@ -25,6 +25,7 @@ mod mail_disk_copy;
 mod disk_billed;
 mod domain_claims;
 mod domains;
+mod earlier_vms;
 mod hosts;
 mod l4_ports;
 mod mail;

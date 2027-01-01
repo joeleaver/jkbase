@@ -5,7 +5,7 @@ use crate::data_disk::DisksByRole;
 use crate::disk_moves::onbox::real_vm::{look, make, silence::jailed_firecracker_in};
 use crate::disk_recovery::loop_of;
 use crate::tap::slot_identity;
-use crate::vm_launch::{Launcher, mail_uid};
+use crate::vm_launch::{Kind, Launcher, jail_uid};
 use jkbase_control::store::Store;
 use jkbase_orch::vm::{VmConfig, VmInstance, snapshot::files_in};
 use std::cell::Cell;
@@ -270,7 +270,7 @@ impl Jailed {
     }
 
     pub fn uid(&self) -> u32 {
-        mail_uid(&slot_identity(OCTET).0).unwrap()
+        jail_uid(VmRole::Mail, &slot_identity(OCTET).0).unwrap()
     }
 
     pub fn platform(&self) -> &Platform {
@@ -291,7 +291,8 @@ impl Jailed {
             let (host, locks) = (plat.host_id.clone(), plat.vm_locks.clone());
             drop(plat);
             let _lock = locks.lock(&id, SOON).await.unwrap();
-            let guard = fence_data_disk(&disks, &lease, &host, &id, (LEN / MB) as u64);
+            let mib = (LEN / MB) as u64;
+            let guard = fence_data_disk(&disks, &lease, &host, &id, mib, &self.launcher);
             let guard = guard.await.unwrap();
             let config = VmConfig {
                 firecracker_bin: jailed_firecracker_in(&self.dir),
@@ -313,7 +314,9 @@ impl Jailed {
                 None => self.launcher.start(&id, &config).await,
                 Some(dir) => {
                     let (snap, mem) = files_in(dir);
-                    self.launcher.restore(&id, &config, &snap, &mem).await
+                    self.launcher
+                        .restore(&id, &config, Kind::Current, &snap, &mem)
+                        .await
                 }
             };
             let vm = vm.unwrap();

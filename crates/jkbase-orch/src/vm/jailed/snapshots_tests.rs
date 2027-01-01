@@ -28,10 +28,8 @@ impl World {
             std::fs::write(jail.layout.cgroup_dir.join(limit), "").unwrap();
         }
         if ram {
-            jail.ram = Some(Arc::new(Mutex::new(files_in(
-                dir.path(),
-                MEMORY.len() as u64 + BESIDES_GUEST,
-            ))));
+            let files = files_in(dir.path(), MEMORY.len() as u64 + BESIDES_GUEST);
+            jail.ram = Some(Ram::new(files));
         }
         let socket = dir.path().join("s");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();

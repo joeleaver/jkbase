@@ -19,11 +19,12 @@ use crate::handoff::{self, HandoffRecord};
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::routes::route_hosts;
 use crate::vm_identity;
+use crate::vm_launch::Kind;
 use crate::vm_lock::VmGuard;
 use anyhow::{Context, Result, bail};
 use jkbase_common::vm_paths;
 use jkbase_orch::vm::VmInstance;
-use jkbase_orch::vm::snapshot::{Hung, Room, WriteFailed};
+use jkbase_orch::vm::snapshot::{ByFirecracker, Hung, Room, WriteFailed};
 use jkbase_substrate::SubstrateError;
 use jkbase_substrate::disk_copy::Doubt;
 use std::collections::HashMap;
@@ -104,6 +105,25 @@ struct Going {
     must_stop: bool,
 }
 
+/// Where the room in host RAM for a snapshot comes from.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Rooms {
+    /// Instead of the host's: whether there is any.
+    #[cfg(test)]
+    in_test: Option<bool>,
+}
+
+impl Rooms {
+    /// Room for the snapshot of a VM with `mem_mib`, if there is.
+    fn reserve(self, mem_mib: u32) -> Option<Room> {
+        #[cfg(test)]
+        if let Some(room) = self.in_test {
+            return room.then(Room::unchecked);
+        }
+        Room::reserve(mem_mib)
+    }
+}
+
 /// The sleeps in progress that can be called off.
 #[derive(Default)]
 pub(crate) struct Sleeps {
@@ -111,9 +131,11 @@ pub(crate) struct Sleeps {
     closed: bool,
     /// Also of the VMs that must stop, whose sleep can't be called off and isn't in `going`.
     pub(crate) writing: Writing,
-    /// Instead of the host's: whether there is room for a snapshot in RAM.
+    pub(crate) rooms: Rooms,
+    /// Instead of the VM's own: whether it is of the earlier kind. What stands in for a Firecracker can't
+    /// say.
     #[cfg(test)]
-    room_in_test: Option<bool>,
+    pub(crate) earlier_in_test: Option<bool>,
     /// Instead of the disk's own: the copy every sleep finds on it.
     #[cfg(test)]
     pub(crate) copied_in_test: Option<Arc<dyn crate::disk_sleep::Copied>>,
@@ -138,13 +160,13 @@ impl Sleeps {
         self.going.remove(id);
     }
 
-    /// Room in host RAM for the snapshot of a VM with `mem_mib`, if there is.
-    pub(crate) fn room(&self, mem_mib: u32) -> Option<Room> {
+    /// Whether `vm` is one that an earlier release started, or that was started as it did.
+    pub(crate) fn is_of_earlier_kind(&self, vm: &VmInstance) -> bool {
         #[cfg(test)]
-        if let Some(room) = self.room_in_test {
-            return room.then(Room::unchecked);
+        if let Some(earlier) = self.earlier_in_test {
+            return earlier;
         }
-        Room::reserve(mem_mib)
+        Kind::of(vm) == Kind::Earlier
     }
 
     /// The VM `id` is wanted. Nothing happens if it isn't falling asleep, or no longer has a choice.
@@ -167,7 +189,7 @@ impl Sleeps {
         true
     }
 
-    fn may_run_on(&self, id: &str) -> bool {
+    pub(crate) fn may_run_on(&self, id: &str) -> bool {
         self.going.get(id).is_some_and(|g| !g.must_stop)
     }
 }
@@ -313,16 +335,21 @@ fn flush(doubt: Option<&Doubt>, drives: &dyn Fn() -> Result<()>) -> Result<bool>
 /// after an error, also when it was called off, perhaps still running. The error [`Hung`] means that
 /// it isn't to be resumed, only stopped.
 ///
+/// RAM for it, as much as a guest of `mem_mib` takes, is asked of `rooms` only when Firecracker is about to
+/// write: the pause and the disk may take long, and nobody else could have it meanwhile.
+///
 /// `writer` is kept until nobody here writes any more, however this ends. Firecracker may still write
 /// into `dir` after an error: the caller keeps one until the VM is resumed or dead.
+///
+/// Returns what the VM's end still has to look at, if Firecracker wrote the snapshot to the disk itself.
 pub(crate) async fn take_snapshot(
     vm: &VmInstance,
     dir: &Path,
-    room: Option<Room>,
+    (rooms, mem_mib): (Rooms, u32),
     calls: &Calls,
     disk: Option<&Sleeper>,
     writer: Writer,
-) -> Result<()> {
+) -> Result<Option<ByFirecracker>> {
     calls.check()?;
     tokio::fs::create_dir_all(dir).await?;
     let staged = calls
@@ -334,20 +361,22 @@ pub(crate) async fn take_snapshot(
                 disk.switch(vm, calls).await?;
                 calls.check()?;
             }
-            // A jailed one can't open a file of ours.
-            let Some(room) = room.filter(|_| !vm.is_jailed()) else {
-                if !vm.is_jailed() {
-                    warn!(project = %vm.id, "too little free memory to snapshot into; writing to the disk");
+            let in_ram = vm.takes_ram_snapshot();
+            let room = in_ram.then(|| rooms.reserve(mem_mib)).flatten();
+            let Some(room) = room else {
+                // A mail VM's jail never has RAM for it.
+                if in_ram || vm_identity::split_vm_id(&vm.id).1 != vm_identity::VmRole::Mail {
+                    warn!(project = %vm.id, in_ram, "no free memory to snapshot into; writing to the disk");
                 }
-                vm.snapshot_into_dir(dir).await?;
-                return Ok(None);
+                return vm.snapshot_into_dir(dir).await.map(Err);
             };
-            vm.snapshot_into_ram(room).await.map(Some)
+            vm.snapshot_into_ram(room).await.map(Ok)
         })
         .await?;
     calls.check()?;
-    let Some(staged) = staged else {
-        return Ok(());
+    let staged = match staged {
+        Ok(staged) => staged,
+        Err(on_disk) => return Ok(Some(on_disk)),
     };
     let (_guard, stop) = StopOnDrop::new();
     let to = dir.to_path_buf();
@@ -368,7 +397,7 @@ pub(crate) async fn take_snapshot(
     tokio::select! {
         biased;
         () = calls.off.cancelled() => bail!("wanted again"),
-        r = calls.within_grace(copied) => r,
+        r = calls.within_grace(copied) => r.map(|()| None),
     }
 }
 

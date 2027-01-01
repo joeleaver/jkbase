@@ -235,7 +235,9 @@ impl New {
             vcpu_count: 1,
             mem_size_mib: 256,
             base_rootfs_hash: None,
+            rootfs_hash_v2: None,
             deployment_version: None,
+            unconfirmed: false,
         };
         self.control().save_snapshot_meta(&meta).unwrap();
         dir

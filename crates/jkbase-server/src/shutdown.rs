@@ -87,8 +87,8 @@ pub(crate) async fn shutdown_signal(
     // the next process to re-adopt — the zero-bounce goal. Phase 2 ALSO keeps the data plane up:
     // the systemd-owned :80/:443 sockets stay open (new connections queue for the successor) while
     // this process GRACEFULLY DRAINS in-flight HTTP. We must still exit WITHOUT running VmInstance
-    // destructors (Drop/kill_on_drop would SIGKILL every survivor); the survivors live in the
-    // jkbase-runtime cgroup, untouched by KillMode=mixed. A real shutdown (no fresh flag) falls
+    // destructors (Drop/kill_on_drop would SIGKILL every survivor); the survivors live in
+    // cgroups of their own, untouched by KillMode=mixed. A real shutdown (no fresh flag) falls
     // through and drains/hibernates as before.
     let data_dir = { platform.lock().await.data_dir.clone() };
     let upgrade = upgrade_in_progress(&data_dir);
@@ -135,7 +135,7 @@ pub(crate) async fn shutdown_signal(
         // SIGTERM no matter what any drain is doing — axum's graceful shutdown has NO internal
         // timeout, so a hostile tenant holding an authenticated `api.` request open could otherwise
         // stall to TimeoutStopSec (a LONGER gap than Phase 1). exit(0) skips destructors, sparing
-        // the jkbase-runtime FCs.
+        // the runtime VMs.
         tokio::spawn(async move {
             tokio::time::sleep_until(sigterm_at + DRAIN_GRACE).await;
             tracing::warn!("upgrade drain grace elapsed — exiting (cutting any remaining streams)");
@@ -180,7 +180,7 @@ pub(crate) async fn shutdown_signal(
         return;
     }
     // Out of time, or a VM was busy. The VMs never started keep their hand-off records and run on in
-    // the jkbase-runtime cgroup (KillMode=mixed spares it), so the next start re-adopts them as after
+    // cgroups of their own (KillMode=mixed spares it), so the next start re-adopts them as after
     // an upgrade; a host going down takes them with it, as systemd's SIGKILL would have. A hibernation
     // still in flight has already dropped its hand-off record (hibernate.rs R4), so the next start
     // reaps its paused FC and it cold-boots: no snapshot meta was published, so nothing
@@ -192,6 +192,9 @@ pub(crate) async fn shutdown_signal(
         unsettled = outcome.unsettled,
         "shutdown hibernation out of time or a VM busy; leaving the rest running for re-adoption"
     );
+    for id in &outcome.left_running {
+        tracing::warn!(project = %id, "VM left running by the stop");
+    }
     // One of those may be on its way off a copy's live device: not left paused in the middle of it.
     crate::disk_moves::no_more_pauses().await;
     std::process::exit(0);

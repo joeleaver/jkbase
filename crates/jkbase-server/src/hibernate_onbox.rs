@@ -6,7 +6,7 @@ use crate::ha_lease::DISK_LEASE_TTL;
 use crate::platform::Incarnations;
 use crate::rootfs_cas;
 use crate::tap::teardown_tap;
-use crate::vm_runtime::reap_firecracker;
+use crate::vm_launch::Launcher;
 use crate::wake::wake_project;
 use jkbase_common::config::PlatformEgress;
 use jkbase_control::logstore::LogStore;
@@ -132,9 +132,12 @@ async fn db_vm_redeploy_during_hibernate_onbox() {
         vm_locks: Default::default(),
         mail_steps: Default::default(),
         own_traffic: Default::default(),
+        earlier_launch: false,
+        earlier_since: Some(0),
         fc_stopping: HashMap::new(),
         closing: false,
         sleeps: Default::default(),
+        flush_tries: Default::default(),
         deploying: Default::default(),
         vm_ends: Default::default(),
         vm_rootfs_hashes: HashMap::new(),
@@ -166,12 +169,10 @@ async fn db_vm_redeploy_during_hibernate_onbox() {
         jwks: None,
     };
 
+    let launcher = Launcher::of(&*platform.lock().await);
     let fc_count = || {
-        let out = std::process::Command::new("pgrep")
-            .args(["-f", &vm_identity::fc_sock_pkill_pattern(&db_id)])
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout).lines().count()
+        let earlier = launcher.earlier_running(&db_id).unwrap();
+        earlier.len() + launcher.jail_processes(&db_id).unwrap().len()
     };
     let img = data_dir.join("data-disks").join(format!("{db_id}.img"));
     let loop_count = || {
@@ -446,7 +447,10 @@ async fn db_vm_redeploy_during_hibernate_onbox() {
         if let Some(mut vm) = plat.vms.remove(&db_id) {
             let _ = vm.stop().await;
         }
-        reap_firecracker(&db_id).await.expect("reap the test DB VM");
+        Launcher::of(&plat)
+            .reap(&db_id)
+            .await
+            .expect("reap the test DB VM");
         if let Some(t) = plat.disk_tokens.remove(&db_id) {
             let (dd, ls) = (plat.data_disk.clone(), plat.lease.clone());
             release_data_disk(&dd, &ls, &db_id, t).await;

@@ -17,6 +17,7 @@ pub mod deployment_tree;
 pub mod disk_backup;
 #[cfg(unix)]
 pub mod disk_limits;
+pub mod earlier_vms;
 pub mod egress;
 pub mod l4_transit;
 pub mod layers;

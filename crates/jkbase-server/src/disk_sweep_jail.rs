@@ -18,7 +18,7 @@ use tracing::error;
 
 /// The steps of [`put_path_right`]. A trait for the tests, which have no devices.
 pub(crate) trait Jail {
-    /// Whether there is, or may be, a node at all: not for a VM that is never jailed.
+    /// Whether there is, or may be, a node at all.
     fn is_jailed(&self) -> bool;
     /// The loop of its disk that the VM is on. `None` if it has none open, or isn't known.
     fn on(&mut self) -> Result<Option<PathBuf>>;
@@ -80,7 +80,8 @@ pub(crate) struct JailOf<'a> {
 
 impl Jail for JailOf<'_> {
     fn is_jailed(&self) -> bool {
-        Launcher::is_jailed(self.id)
+        // Without a VM there may still be a jail of one.
+        self.running.is_none_or(|r| r.drive.is_jailed())
     }
 
     fn on(&mut self) -> Result<Option<PathBuf>> {
@@ -201,7 +202,7 @@ mod tests {
         let mut j = Said::new(Some("B"), "");
         j.jailed = false;
         assert_eq!(put_path_right(&mut j).unwrap(), None);
-        assert!(j.did.is_empty(), "an app's VM has no node");
+        assert!(j.did.is_empty(), "there is no node");
     }
 
     #[test]
@@ -237,7 +238,7 @@ mod tests {
         let mut j = Said::new(None, "");
         j.jailed = false;
         only_live(&mut j, live).unwrap();
-        assert!(j.did.is_empty(), "an app's VM has no node");
+        assert!(j.did.is_empty(), "there is no node");
     }
 
     /// Of a jail as it is on disk, whose VM isn't known here: no node is left in it under any release, or
@@ -246,7 +247,8 @@ mod tests {
     async fn a_node_in_a_jail_without_a_vm_goes_or_stops_the_sweep() {
         let h = crate::vm_test_host::Host::new();
         let plat = h.plat().await;
-        let jails = jkbase_common::vm_paths::mail_jails(&plat.data_dir);
+        let jails =
+            jkbase_common::vm_paths::jails(&plat.data_dir, crate::vm_identity::VmRole::Mail);
         let node = |release: &str| jails.join(release).join("shop/root/drives/data");
         let sweep = |id: &str| {
             put_path_right(&mut JailOf {

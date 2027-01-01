@@ -223,12 +223,13 @@ fn a_sleeping_app_is_copied_restarted_and_deleted() {
         rt.block_on(async {
             let platform = server(&dir);
             let c = DiskCopier::of(&platform).await.unwrap();
-            let (disks, lease, locks) = {
+            let (disks, lease, locks, launcher) = {
                 let plat = platform.lock().await;
                 (
                     plat.data_disk.clone(),
                     plat.lease.clone(),
                     plat.vm_locks.clone(),
+                    crate::vm_launch::Launcher::of(&plat),
                 )
             };
             // Nobody comes: as it was, and known to be.
@@ -245,7 +246,7 @@ fn a_sleeping_app_is_copied_restarted_and_deleted() {
             let f = c.freeze(&id).await.unwrap();
             let lock = locks.lock(&id, SOON).await.unwrap();
             let begun = Instant::now();
-            let boots = fence_data_disk(&disks, &lease, "test-host", &id, 8);
+            let boots = fence_data_disk(&disks, &lease, "test-host", &id, 8, &launcher);
             let guard = boots.await.unwrap();
             assert!(begun.elapsed() < Duration::from_secs(1), "it waited");
             let vm = File::options().write(true).open(guard.device()).unwrap();

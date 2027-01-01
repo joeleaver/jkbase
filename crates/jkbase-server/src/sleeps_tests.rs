@@ -17,6 +17,9 @@ mod stand_in;
 #[path = "disk_sleep_tests.rs"]
 mod copied_disk;
 
+#[path = "sleeps_ends_tests.rs"]
+mod ends;
+
 const SOON: Duration = Duration::from_secs(8);
 /// To [`skip`] once somebody waits. The kill that follows is a real one, by the real clock.
 const MOST_GRACE: Duration = GRACE.saturating_sub(Duration::from_millis(100));
@@ -136,17 +139,43 @@ async fn a_visitor_ends_a_slow_sleep() {
 #[tokio::test]
 async fn an_undisturbed_sleep_leaves_a_whole_snapshot_and_no_vm() {
     let vm = Vm::running("sleeps-whole", Makes::Small).await;
+    let ran = vm_rootfs(&vm).await;
     assert!(vm.sleep(false).await.unwrap());
     vm.assert_stopped().await;
     assert!(!vm.resumed());
     let plat = vm.platform.lock().await;
     assert!(plat.sleeps.going.is_empty());
     let meta = plat.store.get_snapshot_meta(vm.id).unwrap().unwrap();
+    assert_eq!(meta.rootfs_hash_v2, Some(ran));
+    assert_eq!(meta.base_rootfs_hash, None);
     assert_eq!(std::fs::read(&meta.snapshot_path).unwrap(), b"s");
     let mem = std::fs::read(&meta.mem_file_path).unwrap();
     assert_eq!(mem.len(), 8 << 20);
     let used = (0..).zip(mem).filter(|(_, b)| *b != 0).map(|(at, _)| at);
     assert_eq!(used.collect::<Vec<u64>>(), USED);
+}
+
+/// The rootfs `vm` is said to run on.
+async fn vm_rootfs(vm: &Vm) -> String {
+    let hash = "a".repeat(64);
+    let mut plat = vm.platform.lock().await;
+    plat.vm_rootfs_hashes.insert(vm.id.into(), hash.clone());
+    hash
+}
+
+/// Its files are written out, it is stopped, and the next start is a cold one.
+#[tokio::test]
+async fn a_vm_of_an_earlier_start_is_flushed_and_leaves_no_snapshot() {
+    for (id, must_stop) in [("sleeps-earlier", false), ("sleeps-earlier.db", true)] {
+        let vm = Vm::running(id, Makes::Small).await;
+        vm.platform.lock().await.sleeps.earlier_in_test = None;
+        assert!(vm.sleep(must_stop).await.unwrap());
+        vm.assert_stopped().await;
+        assert_eq!(vm.asked("GET /_jkbase/sync"), 1, "{id}");
+        assert_eq!(vm.asked("PUT /snapshot/create"), 0, "{id}");
+        let plat = vm.platform.lock().await;
+        assert!(plat.store.get_snapshot_meta(id).unwrap().is_none(), "{id}");
+    }
 }
 
 /// A mail VM's disk is written out before it is let go, with the platform free for everybody else.
@@ -425,7 +454,7 @@ async fn nobody_waits_long_for_a_firecracker_that_doesnt_answer() {
     ];
     let waited_for = cases.map(|(id, makes, room, must_stop)| async move {
         let vm = Vm::running(id, makes).await;
-        vm.platform.lock().await.sleeps.room_in_test = Some(room);
+        vm.platform.lock().await.sleeps.rooms.in_test = Some(room);
         let sleep = vm.sleep(false);
         vm.asked_for(match makes {
             Makes::Hangs => "PUT /snapshot/create",

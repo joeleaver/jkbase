@@ -1,6 +1,6 @@
 //! Per-running-VM **re-adoption record** (`run/<id>/handoff.json`) — the host-written state
 //! that lets a NEW `jkbase-server` re-adopt a tenant Firecracker that SURVIVED the previous
-//! process's exit (it lives in the `jkbase-runtime` cgroup, so `systemctl restart` did not
+//! process's exit (it lives in a cgroup of its own, so `systemctl restart` did not
 //! reap it) instead of draining → cold-restoring it. See `docs/vm-readoption-design.md` §3.
 //!
 //! Written at commit-to-Running (deploy + wake), **atomically** (temp + fsync + rename,

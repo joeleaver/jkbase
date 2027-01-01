@@ -114,19 +114,30 @@ async fn agent_protocol_version_at(addr: &str) -> Option<u32> {
 }
 
 /// Ask the agent to flush the guest's dirty pages before its VM is stopped or put to sleep.
-/// Best-effort and bounded: callers hold the VM's lock across it, and a wedged agent whose accept
+/// Bounded: callers hold the VM's lock across it, and a wedged agent whose accept
 /// backlog is full leaves the connect's SYN unanswered, for the kernel's ~2 min of SYN retries.
-pub(crate) async fn sync_agent(ip: &str, budget: Duration) {
+pub(crate) async fn sync_agent(ip: &str, budget: Duration) -> Flush {
     sync_agent_at(&agent_addr(ip), budget).await
 }
 
-async fn sync_agent_at(addr: &str, budget: Duration) {
+/// What the agent said to a flush. Whoever only stops the VM goes on either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Flush {
+    /// It answered in time that it is done.
+    Confirmed,
+    /// What the guest wrote last may be in its memory alone.
+    NotConfirmed,
+}
+
+async fn sync_agent_at(addr: &str, budget: Duration) -> Flush {
     let send = agent_call(addr, hyper::Method::GET, "/_jkbase/sync");
-    if tokio::time::timeout(budget, send).await.is_err() {
-        tracing::warn!(
-            addr,
-            "agent did not answer the sync in time; going on without it"
-        );
+    match tokio::time::timeout(budget, send).await {
+        Ok(Some(answer)) if answer.status().is_success() => Flush::Confirmed,
+        answer => {
+            let status = answer.ok().flatten().map(|a| a.status());
+            tracing::warn!(addr, ?status, "the agent didn't confirm the sync in time");
+            Flush::NotConfirmed
+        }
     }
 }
 
@@ -268,7 +279,8 @@ pub(crate) mod tests {
         let (addr, seen) = recording_agent().await;
         assert!(agent_alive_at(&addr).await);
         assert_eq!(agent_protocol_version_at(&addr).await, Some(1));
-        sync_agent_at(&addr, Duration::from_secs(5)).await;
+        let flushed = sync_agent_at(&addr, Duration::from_secs(5)).await;
+        assert_eq!(flushed, Flush::Confirmed);
         resync_clock_agent_at(&addr).await;
         assert_host_shaped(
             &seen.lock().unwrap(),
@@ -279,5 +291,35 @@ pub(crate) mod tests {
                 "/_jkbase/resync-clock",
             ],
         );
+    }
+
+    /// An agent that says no, one that hangs up, one that never answers, and none at all.
+    #[tokio::test]
+    async fn only_a_success_in_time_confirms_a_flush() {
+        for answer in [
+            Some("HTTP/1.1 204 No Content\r\n\r\n"),
+            Some("HTTP/1.1 500 Oops\r\ncontent-length: 0\r\n\r\n"),
+            Some("HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n"),
+            Some(""),
+            None,
+        ] {
+            let agent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = agent.local_addr().unwrap().to_string();
+            tokio::spawn(async move {
+                let (mut conn, _) = agent.accept().await.unwrap();
+                match answer {
+                    Some(a) => conn.write_all(a.as_bytes()).await.unwrap(),
+                    None => std::future::pending().await,
+                }
+            });
+            let want = match answer {
+                Some(a) if a.contains(" 204 ") => Flush::Confirmed,
+                _ => Flush::NotConfirmed,
+            };
+            let flushed = sync_agent_at(&addr, Duration::from_millis(500)).await;
+            assert_eq!(flushed, want, "{answer:?}");
+        }
+        let gone = sync_agent_at("127.0.0.1:1", Duration::from_secs(5)).await;
+        assert_eq!(gone, Flush::NotConfirmed);
     }
 }

@@ -31,8 +31,16 @@ pub struct SnapshotMeta {
     /// alongside the old, so this pins the restore to the bytes its guest RAM expects. `None`
     /// for legacy records written before content-addressing — the wake path treats those as
     /// non-restorable (fail open to cold boot).
+    ///
+    /// Also `None` where `rootfs_hash_v2` says it: a server from before that field then finds an
+    /// unstamped record and boots cold.
     #[serde(default)]
     pub base_rootfs_hash: Option<String>,
+    /// The same hash, of an app's or a database's snapshot since this field exists. The state file names
+    /// the drives as the VM's launch did, so only a launch that gives them the same names can load it. A
+    /// mail VM's names never changed: its hash stays in the field above.
+    #[serde(default)]
+    pub rootfs_hash_v2: Option<String>,
     /// `project.current_version` at hibernate. The metadata image (`content-images/{id}.ext4`,
     /// carrying secrets + routes), the app layer, and the baselayers are ALL rebuilt/repinned
     /// per deploy and snapshot-baked by fixed path — so a single equality check vs the project's
@@ -40,11 +48,22 @@ pub struct SnapshotMeta {
     /// boot (which re-injects current secrets) and clears the stale snapshot. `None` = legacy.
     #[serde(default)]
     pub deployment_version: Option<u64>,
-    // NB: the two fields above are `#[serde(default)] Option` and the SNAPSHOTS table is encoded
+    /// The guest didn't confirm that it wrote its files out before this was taken. What it had not
+    /// written is only in here, and is lost if the next start is a cold one.
+    #[serde(default)]
+    pub unconfirmed: bool,
+    // NB: the fields above are `#[serde(default)]` and the SNAPSHOTS table is encoded
     // with serde_json (self-describing, no `deny_unknown_fields`) — so a legacy record reads back
     // as `None` AND an older binary ignores these unknown keys on rollback. That back/forward
     // compatibility is load-bearing: switching this table to bincode/postcard would silently
     // reintroduce the brick (a trailing Option EOFs on legacy reads).
+}
+
+impl SnapshotMeta {
+    /// Every rootfs this record may need to be restored, in whichever field.
+    pub fn rootfs_hashes(&self) -> impl Iterator<Item = &str> {
+        (self.base_rootfs_hash.as_deref().into_iter()).chain(self.rootfs_hash_v2.as_deref())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -326,6 +345,7 @@ impl Store {
             project_owners::remove_in(&txn, &project)?;
             db_incarnation::forget_in(&txn, id)?;
             db_restores::forget_in(&txn, id)?;
+            earlier_vms::forget_in(&txn, id)?;
         }
         txn.open_table(SERVED_DEPLOYMENTS)?.remove(id)?;
         txn.commit()?;

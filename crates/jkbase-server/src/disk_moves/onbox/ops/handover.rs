@@ -74,7 +74,7 @@ fn a_server() {
     lab.rt.block_on(async {
         if p.platform.lock().await.vms.is_empty() {
             disk_recovery::settle(&p.platform).await;
-            crate::adoption::adopt_or_reap_runtime_vms(&p.platform, &p.routing, &p.domains).await;
+            crate::adoption::adopt_or_reap(&p.platform, &p.routing, &p.domains).await;
         }
         tokio::spawn(disk_sweep::run(p.platform.clone()));
     });

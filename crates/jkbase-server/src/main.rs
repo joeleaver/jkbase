@@ -34,12 +34,15 @@ mod disk_sleep;
 mod disk_sweep;
 mod disk_sweep_jail;
 mod dns_forwarder;
+mod earlier_moves;
 mod files_limits;
+mod flush_tries;
 mod ha_lease;
 mod ha_placement;
 mod handoff;
 mod hibernate;
 mod idle;
+mod jail_uids;
 mod keep_warm;
 mod l4_ports;
 mod l4_runtime;
@@ -72,6 +75,7 @@ mod snapshot_single_use;
 mod socket_activation;
 mod tap;
 mod teardown;
+mod vm_end;
 mod vm_identity;
 mod vm_launch;
 mod vm_lock;
@@ -80,11 +84,13 @@ mod vm_retire;
 mod vm_runtime;
 #[cfg(test)]
 mod vm_test_host;
+mod vmm_fence;
 mod wake;
+mod wake_boot;
 mod wake_commit;
 mod wake_vm;
 
-use crate::adoption::adopt_or_reap_runtime_vms;
+use crate::adoption::adopt_or_reap;
 use crate::boot_reconcile::{
     backfill_domains, reconcile_baselayers_on_boot, reconcile_orphans_on_boot,
 };
@@ -219,6 +225,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
 
     let store = Store::open(&db_path)?;
     boot::needs::enforce(&store, &data_dir)?;
+    vmm_fence::start().await; // before anything below can start or adopt a VM
     store.cdn_use_mark(&data_dir.join(CDN_MARK_FILE), jkbase_control::auth::timestamp())?;
     // Off-host backups and the slow tier's provider copies, if configured: checked now so a bad
     // config stops the boot early.
@@ -316,12 +323,15 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
         fc_stopping: HashMap::new(),
         closing: false,
         sleeps: Default::default(),
+        flush_tries: Default::default(),
         deploying: Default::default(),
         vm_ends: vm_ends.clone(),
         store: store.clone(),
         firecracker_bin: args
             .fc_dir
             .join("release-v1.15.1-x86_64/firecracker-v1.15.1-x86_64"),
+        earlier_launch: args.earlier_launch,
+        earlier_since: earlier_moves::since(&store),
         kernel_path: guest_kernel.clone(),
         base_rootfs_path,
         base_rootfs_hash,
@@ -460,15 +470,18 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
     let proxy_routes = routing_table.clone();
 
     // VM re-adoption §6b: BEFORE the proxy serves and BEFORE any wake-capable loop, verify every
-    // runtime Firecracker that survived the prior process, re-adopt the live ones (re-fence the
+    // Firecracker that survived the prior process, re-adopt the live ones (re-fence the
     // disk at a fresh epoch WITHOUT detaching, rebuild vms/vm_states/routing) and reap the rest.
     // Replaces the old blunt `pkill -9 firecracker` that would have SIGKILLed every survivor. Must
     // precede the reconcilers below so they see the adopted Running state (they are survivor-aware).
     // First of all, as a server killed during a disk copy leaves its VM paused or on the copy's device.
     // For any other VM that does nothing.
     disk_recovery::settle(&platform).await;
-    adopt_or_reap_runtime_vms(&platform, &routing_table, &domain_map).await;
-    mail_vm::adopt::adopt_or_reap(&platform, &routing_table, &domain_map).await;
+    adopt_or_reap(&platform, &routing_table, &domain_map).await;
+    // P0-TAP: what the last server left idle. Each start asks again.
+    if let Err(e) = tap::none_ownerless().await {
+        tracing::error!(error = %format!("{e:#}"), "a slot's TAP has no owner; no VM is launched until it has gone");
+    }
     tokio::spawn(disk_sweep::run(platform.clone()));
     // Every VM is known now, and what is left of copies is the sweep's.
     let offered = disk_copier::serve(db_backup_ctx.offsite.as_ref(), &platform).await;
@@ -564,13 +577,13 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
     // id stays tombstoned — unregistrable — until it does. After the reconcilers + adoption above,
     // so the teardown sees the settled platform state.
     tokio::spawn(jkbase_control::api::server_names_loop(state.clone()));
-    boot::loops::spawn_project_delete_retry_loop(state);
+    boot::loops::spawn_project_delete_retry_loop(state.clone());
 
     if let Some(edge) = &static_edge {
         boot::static_copies::start(edge, &data_dir, &store);
     }
 
-    boot::loops::spawn_loops(
+    let earlier = boot::loops::spawn_loops(
         &args,
         &planes,
         &activity_tracker,
@@ -586,6 +599,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
             storage_downloads,
         },
     );
+    let _ = state.earlier_vms.set(Arc::new(earlier)); // set nowhere else
 
     boot::egress_proxies::spawn_egress_proxies(&args, &data_dir, public_any_proxy, build_peers);
 

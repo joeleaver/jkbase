@@ -5,7 +5,6 @@ use crate::data_disk::release_data_disk;
 use crate::handoff;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::teardown::force_stop_and_cleanup;
-use crate::vm_identity::{VmRole, split_vm_id};
 use crate::vm_lock::VmGuard;
 use jkbase_common::vm_paths;
 use jkbase_orch::vm::VmInstance;
@@ -14,7 +13,8 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 /// End what an operation that panicked left of the VM: nobody else has it while its lock is held. A VM
-/// that runs, or sleeps holding nothing, is left alone.
+/// that runs, or sleeps, is left alone: a disk kept after that is held on purpose until the VM is proven
+/// dead, which its next boot asks for.
 pub(crate) async fn clear_leftover(platform: &Mutex<PlatformState>, vm: &VmGuard) {
     let id = vm.id();
     let handle = {
@@ -24,14 +24,7 @@ pub(crate) async fn clear_leftover(platform: &Mutex<PlatformState>, vm: &VmGuard
         let whole = match plat.vm_states.get(id) {
             Some(VmLifecycle::Running) => plat.vms.contains_key(id),
             Some(VmLifecycle::Waking | VmLifecycle::Hibernating) => false,
-            None | Some(VmLifecycle::Hibernated) => {
-                let kept = match split_vm_id(id).1 {
-                    VmRole::App | VmRole::Db => plat.disk_tokens.contains_key(id),
-                    // Its disk is held on purpose until it is proven dead, which its next boot asks for.
-                    VmRole::Mail => false,
-                };
-                !plat.vms.contains_key(id) && !kept
-            }
+            None | Some(VmLifecycle::Hibernated) => !plat.vms.contains_key(id),
         };
         if whole {
             return;
@@ -95,16 +88,4 @@ impl Hold {
         }
         Ok(())
     }
-}
-
-/// Let go of what a stopped VM held, for the next one to take. Unconditional: a failed `stop` or a
-/// missing handle must not leave the lease held, or the next boot fails on it. (Attaching refuses a
-/// disk that is still in use.) The visits it was handed end here, before the next one starts.
-pub(crate) async fn release_hold(platform: &Mutex<PlatformState>, vm: &VmGuard) {
-    let hold = {
-        let mut plat = platform.lock().await;
-        plat.vm_ends.over(vm.id());
-        take_hold(&mut plat, vm)
-    };
-    hold.release().await;
 }

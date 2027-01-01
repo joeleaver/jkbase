@@ -19,7 +19,7 @@ use crate::agent_watchdog::diagnostics::cpu_usage_usec;
 use crate::disk_sweep::waits_for_a_disk;
 use crate::mail_vm::watch::is_down;
 use crate::metering::OwnTraffic;
-use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle, unix_now};
+use crate::platform::{PlatformState, VmLifecycle, unix_now};
 use crate::vm_identity::{VmRole, split_vm_id};
 use crate::vm_launch::Launcher;
 use jkbase_control::store::{PlaneState, Store};
@@ -198,10 +198,7 @@ impl World for Vms {
             let plat = self.plat().await.ok_or(NotNow::Changes)?;
             let incarnation = at_rest(&plat, id).ok_or(NotNow::Changes)?;
             let vm = plat.vms.get(id).ok_or(NotNow::Changes)?;
-            let cgroup = match split_vm_id(id).1 {
-                VmRole::App | VmRole::Db => PathBuf::from(RUNTIME_CGROUP_PARENT).join(id),
-                VmRole::Mail => Launcher::of(&plat).jail_cgroup(id),
-            };
+            let cgroup = Launcher::of(&plat).cgroup_of(id, vm);
             Vm {
                 id: id.into(),
                 incarnation,

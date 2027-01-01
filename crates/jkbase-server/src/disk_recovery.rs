@@ -14,15 +14,14 @@ use crate::adoption::{proc_alive_at, proc_starttime, socket_peer_pid};
 use crate::disk_health::ledger;
 use crate::disk_moves::{MARKS, doubt, forget_the_gone};
 use crate::ha_lease::DISK_LEASE_TTL;
+use crate::handoff;
 use crate::platform::{PlatformState, unix_now};
 use crate::vm_identity::{VmRole, vm_id};
 use crate::vm_launch::Launcher;
 use crate::vm_lock::VmGuard;
-use crate::{handoff, rootfs_cas};
 use anyhow::{Context, Result, bail};
 use futures_util::future::join_all;
 use jkbase_common::vm_paths;
-use jkbase_orch::jailer::API_SOCKET;
 use jkbase_orch::pause::{self, Api};
 use jkbase_substrate::DataDiskProvider;
 use jkbase_substrate::disk_copy::Copies;
@@ -142,31 +141,23 @@ struct LeftVm {
     socks: Vec<PathBuf>,
 }
 
-/// Those of `ids`. A jailed Firecracker has no host path in its command line, so the record says which
-/// process it is, and its socket is in one of the jails it may be in. The VMM can put another's socket
-/// there: only one that `pid` itself answers at is used.
+/// Those of `ids`. The record says which process it is ([`settle_vm`] asks whether it still is), as a
+/// command line says nothing certain. Its socket is in one of the jails it may be in, or beside the record.
+/// The VMM can put another's socket in its jail: only one that `pid` itself answers at is used.
 fn left_running(launcher: &Launcher, runtime_dir: &Path, ids: &[String]) -> Vec<LeftVm> {
-    let listed = rootfs_cas::list_runtime_firecrackers(runtime_dir);
-    let plain = listed.into_iter().filter_map(|(pid, sock)| {
-        let id = sock.parent()?.file_name()?.to_string_lossy().into_owned();
-        let socks = vec![sock];
-        ids.contains(&id).then_some(LeftVm { id, pid, socks })
-    });
-    let jailed = ids.iter().filter(|id| Launcher::is_jailed(id));
-    let jailed = jailed.filter_map(|id| {
+    let left = ids.iter().filter_map(|id| {
         let pid = handoff::read_strict(runtime_dir, id)?.fc_pid;
-        let roots = match launcher.chroot_roots(id) {
-            Ok(roots) => roots,
+        let mut socks = vec![runtime_dir.join(id).join("firecracker.sock")];
+        match launcher.sockets(id) {
+            Ok(jailed) => socks.extend(jailed),
             Err(e) => {
-                error!(vm = %id, error = %e, "whether the server before left this VM paused can't be told");
-                return None;
+                error!(vm = %id, error = %format!("{e:#}"), "whether the server before left this VM paused in a jail can't be told");
             }
-        };
-        let socks = roots.iter().map(|r| r.join(API_SOCKET)).collect();
+        }
         let id = id.clone();
         Some(LeftVm { id, pid, socks })
     });
-    plain.chain(jailed).collect()
+    left.collect()
 }
 
 /// `work`, which blocks, on one VM. Not waited for beyond `wait`.

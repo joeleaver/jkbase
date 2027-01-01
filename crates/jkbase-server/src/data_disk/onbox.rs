@@ -140,9 +140,12 @@ async fn boot_waits_for_the_disk_onbox() {
     let ls: Arc<dyn Lease> = Arc::new(FlockLease::open(work.join("leases"), "h").unwrap());
     let config = |dev| host.config(dev);
     let run = work.join("run");
+    let launcher = Launcher::without_server(work);
 
     let t = Instant::now();
-    let guard = fence_data_disk(&dd, &ls, "h", ID, 2048).await.unwrap();
+    let guard = fence_data_disk(&dd, &ls, "h", ID, 2048, &launcher)
+        .await
+        .unwrap();
     eprintln!("[let-go] first fence (with mkfs): {:?}", t.elapsed());
     let vm = VmInstance::start(ID, &config(guard.device()), &run)
         .await
@@ -155,7 +158,7 @@ async fn boot_waits_for_the_disk_onbox() {
     drop(guard);
     let t = Instant::now();
     let guard = loop {
-        match fence_data_disk(&dd, &ls, "h", ID, 2048).await {
+        match fence_data_disk(&dd, &ls, "h", ID, 2048, &launcher).await {
             Ok(g) => break g,
             Err(e) if format!("{e:#}").contains("lease") => {
                 tokio::time::sleep(Duration::from_millis(2)).await
@@ -239,10 +242,13 @@ async fn an_aborted_wake_onbox() {
     (plat.data_disk, plat.lease) = (dd.clone(), ls.clone());
     let platform = Arc::new(Mutex::new(plat));
     let run = work.join("run");
+    let launcher = Launcher::without_server(work);
 
     for id in ["aborted", "aborted.db"] {
         let img = disks.join(format!("{id}.img"));
-        let guard = fence_data_disk(&dd, &ls, "h", id, 2048).await.unwrap();
+        let guard = fence_data_disk(&dd, &ls, "h", id, 2048, &launcher)
+            .await
+            .unwrap();
         let vm = VmInstance::start(id, &host.config(guard.device()), &run)
             .await
             .unwrap();
@@ -264,7 +270,9 @@ async fn an_aborted_wake_onbox() {
         }
 
         // At once: neither lease nor loop is left.
-        let guard = fence_data_disk(&dd, &ls, "h", id, 2048).await.unwrap();
+        let guard = fence_data_disk(&dd, &ls, "h", id, 2048, &launcher)
+            .await
+            .unwrap();
         assert_eq!(loops(&img).len(), 1, "{id}");
         let mut vm = VmInstance::start(id, &host.config(guard.device()), &run)
             .await

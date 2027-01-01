@@ -425,6 +425,8 @@ pub struct AppState {
     pub mail_access: std::sync::OnceLock<Arc<dyn MailAccess>>,
     /// Set once whoever upgrades the mail servers is there. Not set ⇒ no upgrade can begin (503).
     pub mail_versions: std::sync::OnceLock<Arc<dyn MailVersions>>,
+    /// Set once the VMs of the server before are adopted. Not set ⇒ 503.
+    pub earlier_vms: std::sync::OnceLock<Arc<dyn EarlierVmsOnHost>>,
     /// Set once whoever does the steps after a restore is there. Not set ⇒ no queue is dropped (503).
     pub mail_restores: std::sync::OnceLock<Arc<dyn MailRestores>>,
     /// Who uses a disk's image; set at the start. Not set ⇒ no replaced mail disk is deleted (503).
@@ -514,6 +516,7 @@ impl AppState {
             mail_access: Default::default(),
             mail_versions: Default::default(),
             mail_restores: Default::default(),
+            earlier_vms: Default::default(),
             disk_users: Default::default(),
             disk_on_hold: Default::default(),
             mail_exports: Default::default(),

@@ -152,6 +152,31 @@ cd ~/jkbase
 It bakes the build CA into the images, from `/var/jkbase/build-ca/ca.crt` (made by
 `tools/gen-build-ca.sh`, or pass `--ca`). Without it, every language image except `dockerfile` is skipped.
 
+## The firewall rule for VM processes
+
+A VM's process makes no connections of its own: what its guest sends comes by the VM's network device. The server says
+so to the firewall too. The chain `JKJAILOUT`, first in `OUTPUT` of the table `mangle`, for IPv4 and IPv6, drops what
+processes with the uid of a jailed VM send: 90000, 200002–200254 and 210002–210254. **Give no user or service of the
+host one of these uids**, subordinate ids (`/etc/subuid`) of containers included. Ubuntu's range for the first user,
+100000–165535, has none of them; the one for the second, 165536–231071, does, so give that user another.
+
+The server puts the rules up when it starts, reads them back every 30 seconds and before it starts a VM in a jail, and
+puts back what is missing, also after a `ufw reload`. Other rules are left alone. If another program holds the
+firewall's lock it tries for up to 5 seconds. A server that can't put them up logs an error and runs, but starts no VM in
+a jail until it can. On a kernel without IPv6 (`ipv6.disable=1`) the IPv4 rules are enough.
+`sudo iptables -t mangle -vnL JKJAILOUT` shows them; the counts should be 0.
+
+They stay when the server stops, and do no harm to an earlier release. To remove them, stop the server first, or it puts
+them back:
+
+```bash
+for t in iptables ip6tables; do
+  sudo $t -w -t mangle -D OUTPUT -j JKJAILOUT
+  sudo $t -w -t mangle -F JKJAILOUT
+  sudo $t -w -t mangle -X JKJAILOUT
+done
+```
+
 ## Memory for builds
 
 All build VMs reserve their memory from one budget, `jkbase-server --build-mem-budget-mib` (default 18432, enough

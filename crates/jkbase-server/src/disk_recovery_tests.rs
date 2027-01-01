@@ -141,7 +141,7 @@ impl Drop for Fc {
     }
 }
 
-/// A jailed one has no path in its command line: its record and its jail say where it may be, and it is
+/// No command line is believed: a VM's record and its jail say where it may be, and it is
 /// asked only if it is the one that answers there.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_jailed_vm_is_found_by_its_record_and_asked_only_as_itself() {
@@ -157,9 +157,12 @@ async fn a_jailed_vm_is_found_by_its_record_and_asked_only_as_itself() {
         )
     };
     let me = std::process::id();
-    let jails = vm_paths::mail_jails(&dir);
+    let jails = vm_paths::jails(&dir, VmRole::Mail);
     let run = |release: &str| {
-        let sock = jails.join(release).join("shop/root").join(API_SOCKET);
+        let sock = jails
+            .join(release)
+            .join("shop/root")
+            .join(jkbase_orch::jailer::API_SOCKET);
         std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
         sock
     };
@@ -178,7 +181,8 @@ async fn a_jailed_vm_is_found_by_its_record_and_asked_only_as_itself() {
     assert_eq!((vm.id.as_str(), vm.pid), ("shop.mail", me));
     let mut socks = vm.socks.clone();
     socks.sort();
-    assert_eq!(socks, [old, sock.clone()]);
+    let beside = site.runtime_dir.join("shop.mail/firecracker.sock");
+    assert_eq!(socks, [old, sock.clone(), beside]);
 
     let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();

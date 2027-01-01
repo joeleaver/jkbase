@@ -15,6 +15,7 @@ whoever changes the code.
 | [mail-vm.md](mail-vm.md) | Run the VMs that hold mailboxes: limits, upgrades, restores |
 | [mailbox-client-ports.md](mailbox-client-ports.md) | Open or close the ports mail programs use |
 | [mail-layer.md](mail-layer.md), [mail-source.md](mail-source.md) | Bake the mail server layer; find the source of the mail server |
+| [vm-launch-operations.md](vm-launch-operations.md) | Replace the VMs an earlier release started, put that off, or go back to that release |
 | [static-edge-rollout.md](static-edge-rollout.md) | Serve static files without the VM, compressed; the off switches |
 | [files-address.md](files-address.md) | Switch the public files address on or off |
 | [cdn-operations.md](cdn-operations.md) | Set up the CDN, budgets, zones, what to do when it stops |

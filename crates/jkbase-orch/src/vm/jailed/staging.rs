@@ -1,6 +1,6 @@
 //! What a VM opens, put into its chroot before anything runs there.
 
-use super::ram::RamFiles;
+use super::ram::{Ram, RamFiles};
 use super::{Jail, KERNEL, SNAP_IN, SNAP_OUT, remove_if_there};
 use crate::jailer::{chown_to, stage_ro};
 use crate::vm::VmConfig;
@@ -9,8 +9,6 @@ use anyhow::{Context, Result, ensure};
 use std::fs::File;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use tokio::sync::Mutex;
 
 /// How a file's uid and gid are changed; the tests can't.
 pub(super) type Chown<'a> = &'a dyn Fn(&File, u32, u32) -> Result<()>;
@@ -80,7 +78,7 @@ impl Jail {
             // Before the jailer is spawned, which takes what is mounted by then along into the VMM's
             // own view of the files.
             let files = RamFiles::make(&root, self.config.uid, config.mem_size_mib)?;
-            self.ram = Some(Arc::new(Mutex::new(files)));
+            self.ram = Some(Ram::new(files));
         }
 
         Ok(VmConfig {

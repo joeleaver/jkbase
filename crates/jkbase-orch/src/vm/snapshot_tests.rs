@@ -100,11 +100,24 @@ fn guest_memory_is_the_large_writable_mappings() {
     );
 }
 
-/// On ourselves, as a process may always read its own memory.
+/// On a process that waits with a buffer as large as a guest. Not on ourselves: what other tests map and
+/// give back meanwhile can't be read.
 #[test]
 fn a_running_process_is_read_and_a_gone_one_refused() {
-    let _guest = vec![1u8; 80 << 20];
-    let pid = std::process::id();
+    let mut guest = std::process::Command::new("dd")
+        .args(["bs=80M", "count=1"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = guest.id();
+    let began = std::time::Instant::now();
+    let maps = || std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
+    while large_mappings(&maps(), MemoryReader::GUEST_MAPPING).is_empty() {
+        assert!(began.elapsed() < Duration::from_secs(20), "no buffer");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let starttime = proc_starttime(pid).unwrap();
     let go = AtomicBool::new(false);
     MemoryReader { pid, starttime }.read_in(&go).unwrap();
@@ -115,6 +128,9 @@ fn a_running_process_is_read_and_a_gone_one_refused() {
     assert!(reused.read_in(&go).is_err());
     let stop = AtomicBool::new(true);
     assert!(MemoryReader { pid, starttime }.read_in(&stop).is_err());
+    guest.kill().unwrap();
+    guest.wait().unwrap();
+    assert!(MemoryReader { pid, starttime }.read_in(&go).is_err());
 }
 
 /// A busy disk makes a snapshot slow, which is no reason to give the VM up; one that hangs is.
@@ -196,4 +212,31 @@ fn a_drive_over_a_loop_is_known_by_its_device_too() {
     assert_eq!(name(true, 8, 0), None);
     assert_eq!(name(true, 252, 4), None);
     assert_eq!(name(false, 252, 3), None);
+}
+
+/// Firecracker can write whatever it likes there until it is dead.
+#[test]
+fn what_firecracker_left_on_the_disk_has_to_be_as_long_as_a_whole_snapshot() {
+    for (state, mem, ok) in [
+        (1, 2 * MIB, true),
+        (BESIDES_GUEST, 2 * MIB, true),
+        (0, 2 * MIB, false),
+        (BESIDES_GUEST + 1, 2 * MIB, false),
+        (1, 0, false),
+        (1, 2 * MIB - 1, false),
+        (1, 2 * MIB + 1, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (state_path, mem_path) = files_in(dir.path());
+        for (path, len) in [(&state_path, state), (&mem_path, mem)] {
+            File::create(path).unwrap().set_len(len).unwrap();
+        }
+        let checked = ByFirecracker(dir.path().into()).check(2);
+        assert_eq!(checked.is_ok(), ok, "{state} {mem}: {checked:?}");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::rename(&mem_path, &elsewhere).unwrap();
+        assert!(ByFirecracker(dir.path().into()).check(2).is_err());
+        std::os::unix::fs::symlink(&elsewhere, &mem_path).unwrap();
+        assert!(ByFirecracker(dir.path().into()).check(2).is_err());
+    }
 }

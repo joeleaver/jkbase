@@ -31,7 +31,9 @@ use tracing::{info, warn};
 const QUIET: Duration = Duration::from_secs(600);
 /// How long a snapshot into RAM may take in all, whatever its files do: they are the VMM's, which could
 /// make them look busy for ever and keep the [`Room`] from others. The flush of the drives may be as slow
-/// as [`QUIET`] allows; what follows only fills RAM.
+/// as [`QUIET`] allows; what follows only fills RAM, from RAM. Longer would help no VM: it stands still
+/// meanwhile, an idle one's memory was read in and its drives flushed before the pause, and whoever waits
+/// for one gives up far sooner. What ends here costs its VM one cold boot.
 const INTO_RAM: Duration = QUIET.saturating_add(Duration::from_secs(300));
 /// Host RAM that snapshots leave alone.
 const RAM_KEPT: u64 = 2 << 30;
@@ -120,6 +122,26 @@ pub fn files_in(dir: &Path) -> (PathBuf, PathBuf) {
     (dir.join("snapshot"), dir.join("mem"))
 }
 
+/// A snapshot that Firecracker itself wrote into this directory. It can change the files for as long as
+/// it lives, so [`VmInstance::end_paused`] looks at them only after its death.
+#[derive(Debug)]
+#[must_use = "nobody has looked at it yet"]
+pub struct ByFirecracker(PathBuf);
+
+impl ByFirecracker {
+    /// The same as a copy from RAM is held to ([`Staged::copy_to`]).
+    fn check(&self, mem_mib: u32) -> Result<()> {
+        let (state, mem) = files_in(&self.0);
+        let len = |file: &Path| -> Result<u64> {
+            let m = std::fs::symlink_metadata(file)
+                .with_context(|| format!("look at {}", file.display()))?;
+            ensure!(m.is_file(), "{} is no file", file.display());
+            Ok(m.len())
+        };
+        Sizes::of_guest(u64::from(mem_mib) << 20).check(len(&state)?, len(&mem)?)
+    }
+}
+
 /// A whole snapshot in host RAM, gone with this value. If our process ends first: a jailed VM's at the
 /// VM's next adoption or end, any other's at once.
 #[derive(Debug)]
@@ -138,6 +160,23 @@ pub(super) struct Sizes {
     /// The guest's memory, to the byte.
     pub(super) mem: u64,
     pub(super) most_state: u64,
+}
+
+impl Sizes {
+    pub(super) fn of_guest(mem: u64) -> Self {
+        Sizes {
+            mem,
+            most_state: BESIDES_GUEST,
+        }
+    }
+
+    fn check(&self, state: u64, mem: u64) -> Result<()> {
+        ensure!(
+            mem == self.mem && state > 0 && state <= self.most_state,
+            "the snapshot isn't the VM's: {mem} bytes of memory and {state} of state"
+        );
+        Ok(())
+    }
 }
 
 /// What a snapshot in RAM keeps until it is gone.
@@ -201,10 +240,7 @@ impl Staged {
         // Emptied, or cut short, it would be the VM's end: the caller kills it for this one.
         ensure!(state > 0 && mem > 0, "the snapshot is empty");
         if let Some(whole) = self.sizes {
-            ensure!(
-                mem == whole.mem && state <= whole.most_state,
-                "the snapshot isn't the VM's: {mem} bytes of memory and {state} of state"
-            );
+            whole.check(state, mem)?;
         }
         let (state_path, mem_path) = files_in(dir);
         for (from, len, to) in [
@@ -419,6 +455,13 @@ impl VmInstance {
         self.jail.as_ref().is_none_or(|j| j.ram_is_free())
     }
 
+    /// The guest's memory as it was started with, where its jail can tell: what a role has may be another
+    /// by now than when a VM was started that this process adopted.
+    pub fn mem_mib(&self) -> Option<u32> {
+        let bytes = self.jail.as_ref()?.guest_mem()?;
+        u32::try_from(bytes >> 20).ok()
+    }
+
     /// Whether the VM can no longer be snapshotted, only run on or be stopped.
     ///
     /// Firecracker sends each vCPU a message for a pause, a save or a resume and reads one answer
@@ -504,12 +547,13 @@ impl VmInstance {
 
     /// The same straight into `dir`, for a host without the RAM. Until it is done the VM can't be
     /// resumed.
-    pub async fn snapshot_into_dir(&self, dir: &Path) -> Result<()> {
+    pub async fn snapshot_into_dir(&self, dir: &Path) -> Result<ByFirecracker> {
         if let Some(jail) = &self.jail {
             let (state, mem) = Jail::SNAPSHOT;
             let written = || blocks_of(jail.memory_file());
             self.snapshot(state, mem, written, None).await?;
-            return jail.keep_snapshot(dir);
+            jail.keep_snapshot(dir)?;
+            return Ok(ByFirecracker(dir.into()));
         }
         let (state, mem) = files_in(dir);
         let written = || blocks_of(&mem);
@@ -519,7 +563,8 @@ impl VmInstance {
             written,
             None,
         )
-        .await
+        .await?;
+        Ok(ByFirecracker(dir.into()))
     }
 
     /// `state` and `mem` as Firecracker sees them, `written` how much there is of the memory,
@@ -550,19 +595,26 @@ impl VmInstance {
         }
     }
 
-    /// Kill the paused VM, whose snapshot is complete. `Ok` only once it is dead: the snapshot must
-    /// not be used before.
-    pub async fn end_paused(&mut self) -> Result<()> {
+    /// Kill the paused VM, whose snapshot is complete. `Ok` only once it is dead and the snapshot, if
+    /// Firecracker wrote it to the disk itself, is as long as one of a guest with `mem_mib`: it must
+    /// not be used before, and never after an error.
+    pub async fn end_paused(&mut self, wrote: Option<ByFirecracker>, mem_mib: u32) -> Result<()> {
         info!(self.id, "snapshot created, killing process");
-        self.kill().await
+        self.kill().await?;
+        wrote.map_or(Ok(()), |snapshot| snapshot.check(mem_mib))
     }
 
-    /// Snapshot the VM into `snapshot_dir` and end it, in one go. Returns the snapshot's files.
-    pub async fn hibernate(&mut self, snapshot_dir: &Path) -> Result<(PathBuf, PathBuf)> {
+    /// Snapshot the VM, which has `mem_mib`, into `snapshot_dir` and end it, in one go. Returns the
+    /// snapshot's files.
+    pub async fn hibernate(
+        &mut self,
+        snapshot_dir: &Path,
+        mem_mib: u32,
+    ) -> Result<(PathBuf, PathBuf)> {
         tokio::fs::create_dir_all(snapshot_dir).await?;
         self.pause().await?;
-        self.snapshot_into_dir(snapshot_dir).await?;
-        self.end_paused().await?;
+        let wrote = self.snapshot_into_dir(snapshot_dir).await?;
+        self.end_paused(Some(wrote), mem_mib).await?;
         Ok(files_in(snapshot_dir))
     }
 }
