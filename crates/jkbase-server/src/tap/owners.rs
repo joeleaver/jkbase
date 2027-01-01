@@ -10,10 +10,14 @@ use crate::vm_launch::{Kind, earlier, jail_uid};
 use anyhow::{Context, Result, ensure};
 use std::path::Path;
 use std::time::Duration;
+use tokio::sync::Mutex;
 use tracing::{error, info};
 
 const NET: &str = "/sys/class/net";
-/// `ip tuntap add` names the owner only after the TAP is there.
+/// Held while a TAP is made, and from the last look at one without an owner to its removal: what is removed
+/// is never one that a start has made in its stead.
+pub(super) static MAKING: Mutex<()> = Mutex::const_new(());
+/// `ip tuntap add` names the owner only after the TAP is there. Another process may run it.
 const BEING_MADE: Duration = Duration::from_millis(50);
 const LOOKS: u32 = 6;
 
@@ -49,18 +53,23 @@ fn ownerless(net: &Path) -> Result<Vec<String>> {
         let Ok(tap) = entry?.file_name().into_string() else {
             continue;
         };
-        if tap_identity(&tap).is_none() || owner_in(net, &tap).is_some() {
-            continue;
-        }
-        // Can't be read while the link is down.
-        let carrier = std::fs::read_to_string(net.join(&tap).join("carrier"));
-        let in_use = carrier.is_ok_and(|c| c.trim() == "1");
-        // It may be gone by now.
-        if !in_use && net.join(&tap).exists() {
+        if tap_identity(&tap).is_some() && is_ownerless(net, &tap) {
             found.push(tap);
         }
     }
     Ok(found)
+}
+
+/// Whether `tap` is there, no VM is on it and it belongs to nobody.
+fn is_ownerless(net: &Path, tap: &str) -> bool {
+    if owner_in(net, tap).is_some() {
+        return false;
+    }
+    // Can't be read while the link is down.
+    let carrier = std::fs::read_to_string(net.join(tap).join("carrier"));
+    let in_use = carrier.is_ok_and(|c| c.trim() == "1");
+    // It may be gone by now.
+    !in_use && net.join(tap).exists()
 }
 
 /// Remove the slots' TAPs that no VM is on and that belong to nobody: the next start in the slot makes its
@@ -77,6 +86,10 @@ pub(crate) async fn none_ownerless() -> Result<()> {
         }
         // Seen twice, it isn't just being made.
         for tap in now.iter().filter(|tap| before.contains(*tap)) {
+            let _making = MAKING.lock().await;
+            if !is_ownerless(Path::new(NET), tap) {
+                continue;
+            }
             match teardown_tap(tap).await {
                 Ok(()) => info!(%tap, "a slot's TAP without an owner is removed"),
                 Err(e) => {

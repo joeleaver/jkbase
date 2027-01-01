@@ -26,8 +26,8 @@ pub(crate) struct WakeBoot<'a> {
     pub(crate) cas_dir: &'a Path,
     pub(crate) launcher: &'a Launcher,
     pub(crate) store: &'a Store,
-    /// What the VM's TAP was set up for.
-    pub(crate) tap_for: Kind,
+    /// What the VM's TAP is set up for. `None`: that failed, and it may be either.
+    pub(crate) tap_for: Option<Kind>,
 }
 
 /// A VM whose agent answers.
@@ -51,7 +51,7 @@ const RESTORED: &str = "restored";
 impl WakeBoot<'_> {
     /// An error means that no VM was booted, as far as it can be confirmed: the caller asks for the proof
     /// before it lets go of the disk.
-    pub(crate) async fn run(&self, plan: &RestorePlan) -> Result<Booted> {
+    pub(crate) async fn run(&mut self, plan: &RestorePlan) -> Result<Booted> {
         let booted = match (&plan.consumed, &plan.restore) {
             (Some(snapshot), Some(restore)) => match self.restore(snapshot, restore).await {
                 Ok(vm) => Booted {
@@ -86,17 +86,20 @@ impl WakeBoot<'_> {
     }
 
     /// Set the TAP up for `kind`, if it isn't.
-    async fn tap_for(&self, kind: Kind) -> Result<()> {
-        if kind == self.tap_for {
+    async fn tap_for(&mut self, kind: Kind) -> Result<()> {
+        if self.tap_for == Some(kind) {
             return Ok(());
         }
-        setup_tap(&self.slot.tap_device, split_vm_id(self.id).1, kind).await
+        self.tap_for = None;
+        setup_tap(&self.slot.tap_device, split_vm_id(self.id).1, kind).await?;
+        self.tap_for = Some(kind);
+        Ok(())
     }
 
     /// `Err`: the outcome of the cold boot that is to follow. The snapshot was consumed before, so later
     /// wakes cold-boot directly rather than repeating this ~10s+ cycle.
     async fn restore(
-        &self,
+        &mut self,
         snapshot: &ConsumedSnapshot,
         restore: &Restore,
     ) -> Result<VmInstance, &'static str> {
@@ -136,7 +139,7 @@ impl WakeBoot<'_> {
     }
 
     /// Boot the current rootfs.
-    async fn cold(&self, outcome: &'static str) -> Result<Booted> {
+    async fn cold(&mut self, outcome: &'static str) -> Result<Booted> {
         let (base, role) = split_vm_id(self.id);
         match role {
             VmRole::App | VmRole::Db => {}

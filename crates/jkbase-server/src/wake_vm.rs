@@ -333,7 +333,7 @@ async fn restore_or_boot(
     // Restored or cold, and its agent ready. What failed is over before its disk is let go, AWAITED (not
     // via the Drop backstop), so that a re-wake or redeploy can't race the cleanup and fail transiently
     // with LeaseHeld/RwoUnsafe.
-    let boot = WakeBoot {
+    let mut boot = WakeBoot {
         id: project_id,
         slot: &alloc,
         config: &config,
@@ -341,7 +341,7 @@ async fn restore_or_boot(
         cas_dir: &cas_dir,
         launcher: &launcher,
         store: &store,
-        tap_for: kind,
+        tap_for: Some(kind),
     };
     let booted = boot.run(&plan).await;
     // Only the restored VM knows the connections its sleep left open. (Nobody waits for this one by

@@ -83,7 +83,10 @@ pub(crate) async fn assert_mail_fence(tap: &str) -> Result<bool> {
 async fn make_tap(tap: &str, uid: u32) -> Result<()> {
     let uid = uid.to_string();
     let add = ["tuntap", "add", "dev", tap, "mode", "tap", "user", &uid];
-    run_cmd("ip", &add).await?;
+    {
+        let _making = owners::MAKING.lock().await;
+        run_cmd("ip", &add).await?;
+    }
     info!(%tap, %uid, "tap device created");
     Ok(())
 }
