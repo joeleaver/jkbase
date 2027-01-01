@@ -100,11 +100,24 @@ fn guest_memory_is_the_large_writable_mappings() {
     );
 }
 
-/// On ourselves, as a process may always read its own memory.
+/// On a process that waits with a buffer as large as a guest. Not on ourselves: what other tests map and
+/// give back meanwhile can't be read.
 #[test]
 fn a_running_process_is_read_and_a_gone_one_refused() {
-    let _guest = vec![1u8; 80 << 20];
-    let pid = std::process::id();
+    let mut guest = std::process::Command::new("dd")
+        .args(["bs=80M", "count=1"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = guest.id();
+    let began = std::time::Instant::now();
+    let maps = || std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
+    while large_mappings(&maps(), MemoryReader::GUEST_MAPPING).is_empty() {
+        assert!(began.elapsed() < Duration::from_secs(20), "no buffer");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let starttime = proc_starttime(pid).unwrap();
     let go = AtomicBool::new(false);
     MemoryReader { pid, starttime }.read_in(&go).unwrap();
@@ -115,6 +128,9 @@ fn a_running_process_is_read_and_a_gone_one_refused() {
     assert!(reused.read_in(&go).is_err());
     let stop = AtomicBool::new(true);
     assert!(MemoryReader { pid, starttime }.read_in(&stop).is_err());
+    guest.kill().unwrap();
+    guest.wait().unwrap();
+    assert!(MemoryReader { pid, starttime }.read_in(&go).is_err());
 }
 
 /// A busy disk makes a snapshot slow, which is no reason to give the VM up; one that hangs is.
