@@ -108,10 +108,10 @@ impl Facts {
 }
 
 /// Until when a VM may run that is restored now from a snapshot of the earlier kind, if it comes later
-/// than the others' end.
+/// than the others' end. Also where nobody knows when that is: it may turn out to be over.
 pub(crate) fn late_term(now: u64, since: Option<u64>) -> Option<u64> {
-    let end = since?.saturating_add(REPLACED_WITHIN);
-    (now >= end).then(|| now.saturating_add(LATE_TERM))
+    let late = since.is_none_or(|since| now >= since.saturating_add(REPLACED_WITHIN));
+    late.then(|| now.saturating_add(LATE_TERM))
 }
 
 #[cfg(test)]
@@ -163,7 +163,6 @@ mod tests {
         assert_eq!(f.may_sleep(), Err(LetBe::SinceUnknown));
         assert!(!f.must_move());
         assert_eq!(f.end(), None);
-        assert_eq!(late_term(u64::MAX, None), None);
     }
 
     #[test]
@@ -197,6 +196,8 @@ mod tests {
     #[test]
     fn one_restored_after_the_end_has_an_hour() {
         assert_eq!(late_term(END - 1, Some(START)), None);
+        // It may be past the end, and the store says so later.
+        assert_eq!(late_term(END, None), Some(END + LATE_TERM));
         let term = late_term(END, Some(START));
         assert_eq!(term, Some(END + LATE_TERM));
         let late = |now| Facts { term, ..at(now) };
