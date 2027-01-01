@@ -50,7 +50,7 @@ const SEAL_CAPTURED_TOOLCHAINS: &[&str] = &["rust", "trunk", "jkbuild-function",
 /// persisted LIVE, so any of them may already carry a compile-time plant that would run
 /// in the next fetch and then be captured forever; seal-captured builds start a fresh
 /// `{key}.sealcap.img` and delete the old one. Only keys no uncaptured toolchain builds
-/// with — a JS function's `node` key is shared with node servers, whose `node.img` stays.
+/// with: `node` is the node servers' key, so their `node.img` stays.
 const RETIRED_LIVE_CACHE_KEYS: &[&str] = &["rust", "trunk"];
 
 pub(super) fn is_seal_captured_toolchain(toolchain: &Path) -> bool {

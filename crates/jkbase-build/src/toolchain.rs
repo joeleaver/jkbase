@@ -41,14 +41,12 @@ pub(super) fn toolchain_candidates(kind_name: &str, language: Option<&str>) -> V
     candidates
 }
 
-/// Cheap host-side language sniff to pick the per-language BUILD IMAGE before the
-/// VM boots. The authoritative detect runs in-VM (jkbuild); this only chooses
-/// which toolchain image to boot, so it stays a shallow file check. An explicit
-/// `hint` (from jkbase.toml `language=`) always wins.
+/// Cheap host-side language sniff, before the VM boots: it picks the per-language BUILD IMAGE
+/// and is the language the in-VM builders (jkbuild) are told, so it stays a shallow file check.
+/// An explicit `hint` (from jkbase.toml `language=`) always wins.
 ///
-/// The answer also reaches the VM as the build's language, so it must be a name the builders of
-/// this `kind` take: a function's are `rust` and `javascript` only, whatever package manager or
-/// server runtime its `package.json` suggests (a function has neither).
+/// The guess must be a name the builders of this `kind` take: for a function that is `rust` or
+/// `javascript`, whatever package manager or server runtime its `package.json` suggests.
 pub fn detect_language(kind: TargetKind, source_path: &Path, hint: Option<&str>) -> Option<String> {
     if let Some(h) = hint.filter(|h| !h.is_empty()) {
         return Some(h.to_string());
