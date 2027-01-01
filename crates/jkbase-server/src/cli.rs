@@ -144,6 +144,12 @@ pub(crate) struct Args {
     #[arg(long, default_value = "300")]
     pub(crate) idle_timeout_secs: u64,
 
+    /// Start apps' and databases' VMs the way earlier releases did, for as long as it is given: if some
+    /// don't come up with this one. None of them is put to sleep with its RAM then: they boot at their
+    /// next request.
+    #[arg(long, env = "JKBASE_EARLIER_LAUNCH")]
+    pub(crate) earlier_launch: bool,
+
     /// Use the Let's Encrypt staging environment (untrusted certs; avoids prod rate limits)
     #[arg(long)]
     pub(crate) acme_staging: bool,

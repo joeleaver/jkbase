@@ -8,6 +8,8 @@ use super::*;
 use crate::platform::VmLifecycle;
 use crate::self_fence::self_fence_project;
 use crate::teardown::force_stop_and_cleanup;
+use crate::vm_end::clear_earlier;
+use crate::vm_launch::Launcher;
 use crate::vm_lock::VmLocks;
 use crate::vm_retire::take_running;
 use crate::wake::wake_project;
@@ -300,7 +302,7 @@ async fn a_start_goes_on_beside_one_that_hangs() {
     let blog = s.h.dir.path().join("mail/jail/firecracker/blog");
     std::fs::create_dir_all(blog.join("root")).unwrap();
     let begun = Instant::now();
-    adopt::adopt_or_reap(&s.h.platform, &Default::default(), &Default::default()).await;
+    crate::adoption::adopt_or_reap(&s.h.platform, &Default::default(), &Default::default()).await;
     assert!(begun.elapsed() < 10 * SECOND);
     assert!(!blog.exists(), "the other one is reaped");
     assert_eq!(s.h.state(ID).await, Some(VmLifecycle::Hibernating));

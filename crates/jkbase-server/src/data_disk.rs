@@ -3,11 +3,9 @@
 
 use crate::ha_lease::DISK_LEASE_TTL;
 use crate::platform::PlatformState;
-use crate::vm_identity::{VmRole, split_vm_id};
 use crate::vm_launch::Launcher;
 use crate::vm_lock::VmGuard;
 use crate::vm_ops::to_the_end;
-use crate::vm_runtime::reap_firecracker;
 use anyhow::{Context, Result};
 use jkbase_substrate::disk_copy::Copies;
 use jkbase_substrate::{DataDiskProvider, Ensured, FenceToken, Lease, SubstrateError};
@@ -24,9 +22,6 @@ pub(crate) use sizing::{DiskBudget, data_disk_mib};
 /// How long a boot waits for the disk lease: the attach of one that panicked may still be ending.
 const LEASE_WAIT: Duration = Duration::from_secs(5);
 const LEASE_POLL: Duration = Duration::from_millis(20);
-/// How long an attach waits before a stale Firecracker is looked for. The disk's last user normally lets
-/// go at once.
-const REAP_AFTER: Duration = Duration::from_millis(500);
 /// Between attempts to prove a cancelled boot's VM gone.
 const REAP_AGAIN: Duration = Duration::from_secs(10);
 
@@ -63,10 +58,9 @@ pub(crate) async fn migrate_legacy_data_disks(dir: &Path) -> Result<()> {
 
 /// RAII hold on a fenced data disk for a VM's **boot window**. [`fence_data_disk`]
 /// returns it ARMED (lease acquired + disk attached). If it is dropped before
-/// [`disarm`](DiskLeaseGuard::disarm) — i.e. the boot failed on any `?`
-/// (`VmInstance::start`/`restore_from_snapshot`/`wait_for_agent`) — it asynchronously
-/// detaches the disk + releases the lease, so a failed boot can NEVER leak the lease
-/// (a leak would brick the project with `LeaseHeld`/`RwoUnsafe` until the server
+/// [`disarm`](DiskLeaseGuard::disarm) — i.e. the boot was cut short — it asynchronously proves the VM
+/// of that boot dead, then detaches the disk + releases the lease, so a failed boot can NEVER leak the
+/// lease (a leak would brick the project with `LeaseHeld`/`RwoUnsafe` until the server
 /// restarts). On success the caller `disarm`s it and stores the token in `disk_tokens`
 /// for teardown-time release.
 pub(crate) struct DiskLeaseGuard {
@@ -78,8 +72,9 @@ pub(crate) struct DiskLeaseGuard {
     /// The fence grew an undersized disk (`[volumes].size` or `[database].size` raised). A snapshot of this VM
     /// still believes the old device size, so the caller must cold-boot, not restore.
     pub(crate) grown: bool,
-    /// Set for a mail VM: dropped, this proves the VM dead before it lets go.
-    reap_first: Option<Launcher>,
+    /// The boot's VM may be using the disk, and a dropped guard can't know whether it is gone: it reaps
+    /// it first, and keeps disk and lease until that is proven.
+    launcher: Launcher,
     armed: bool,
 }
 
@@ -107,6 +102,7 @@ impl DiskLeaseGuard {
         lease: Arc<dyn Lease>,
         id: &str,
         token: FenceToken,
+        launcher: Launcher,
     ) -> Self {
         Self {
             data_disk,
@@ -115,15 +111,9 @@ impl DiskLeaseGuard {
             token,
             device: PathBuf::new(),
             grown: false,
-            reap_first: None,
+            launcher,
             armed: true,
         }
-    }
-
-    /// From here on the VM `launcher` starts may be using the disk, and a dropped guard can't know
-    /// whether it is gone: it reaps first, and keeps disk and lease until that is proven.
-    pub(crate) fn reap_first(&mut self, launcher: Launcher) {
-        self.reap_first = Some(launcher);
     }
 
     /// Success path: stop auto-releasing and hand back the token to record in
@@ -183,14 +173,16 @@ impl Drop for DiskLeaseGuard {
             self.project_id.clone(),
             self.token.clone(),
         );
-        let reap_first = self.reap_first.take();
+        let launcher = self.launcher.clone();
         handle.spawn(async move {
-            if let Some(launcher) = reap_first {
-                // The lease keeps every other boot of it out meanwhile.
-                while let Err(e) = launcher.reap(&id).await {
-                    error!(vm = %id, error = %e, "data disk kept: its cancelled boot's VM may still be writing");
-                    tokio::time::sleep(REAP_AGAIN).await;
-                }
+            // The lease keeps every other boot of it out meanwhile.
+            while let Err(e) = launcher.reap(&id).await {
+                error!(vm = %id, error = %e, "data disk kept: its cancelled boot's VM may still be writing");
+                tokio::time::sleep(REAP_AGAIN).await;
+            }
+            // It says why itself.
+            while close_pin(&dd, &id).await.is_err() {
+                tokio::time::sleep(REAP_AGAIN).await;
             }
             release_data_disk(&dd, &ls, &id, tok).await;
         });
@@ -199,6 +191,9 @@ impl Drop for DiskLeaseGuard {
 
 /// Acquire the data-disk lease + attach the disk **read-write-once**, fencing any
 /// prior writer, and return an armed [`DiskLeaseGuard`]. After success the caller `disarm`s it.
+///
+/// Nothing of an earlier VM runs any more: [`crate::vm_end::clear_earlier`] came first. So whoever has the
+/// disk is no VM of ours, and nothing is killed for it.
 ///
 /// The caller holds the VM's lock and isn't dropped. Should it be after all (a panic), an attach begun
 /// runs to its end in a task that owns the armed guard, and the lease is released only then: there is
@@ -209,6 +204,7 @@ pub(crate) async fn fence_data_disk(
     host_id: &str,
     project_id: &str,
     disk_mib: u64,
+    launcher: &Launcher,
 ) -> Result<DiskLeaseGuard> {
     let asked = tokio::time::Instant::now();
     let token = loop {
@@ -235,7 +231,7 @@ pub(crate) async fn fence_data_disk(
         token,
         device: PathBuf::new(),
         grown: false,
-        reap_first: None,
+        launcher: launcher.clone(),
         armed: true,
     };
     let guard = tokio::spawn(async move {
@@ -269,7 +265,7 @@ async fn taken_over(
 }
 
 /// The attach waits until the disk's last user has let go, 10 s in all (LocalLoop's bound), then it is an
-/// error. A stale Firecracker is reaped within that time, not after it.
+/// error.
 pub(crate) async fn fence_attach(
     data_disk: &Arc<dyn DataDiskProvider>,
     project_id: &str,
@@ -284,35 +280,7 @@ pub(crate) async fn fence_attach(
         .ensure(project_id, disk_mib * 1024 * 1024)
         .await
         .map_err(|e| anyhow::anyhow!("ensure data disk {project_id}: {e}"))?;
-    let attach = data_disk.attach_rwo(project_id, token);
-    // A mail VM's jail was proven empty before this fence, so a user of its disk is one we don't know:
-    // there is nothing to reap.
-    let may_reap = match split_vm_id(project_id).1 {
-        VmRole::App | VmRole::Db => true,
-        VmRole::Mail => false,
-    };
-    tokio::pin!(attach);
-    let attached = match tokio::time::timeout(REAP_AFTER, &mut attach).await {
-        // Proven alive by its record: refused at once, so its reaping comes first.
-        Ok(Err(e @ SubstrateError::RwoUnsafe { .. })) if may_reap => {
-            warn!(project = %project_id, error = %e, "data disk held by a prior writer; reaping stale Firecracker and retrying attach");
-            if let Err(alive) = reap_firecracker(project_id).await {
-                anyhow::bail!("attach_rwo {project_id}: {e}; {alive}");
-            }
-            data_disk.attach_rwo(project_id, token).await
-        }
-        Ok(attached) => attached,
-        Err(_) if !may_reap => attach.await,
-        Err(_) => {
-            warn!(project = %project_id, "data disk still in use; reaping a stale Firecracker");
-            // Both to their end: a `pkill` left behind would hit the Firecracker started next.
-            let (attached, reaped) = tokio::join!(attach, reap_firecracker(project_id));
-            if let Err(e) = reaped {
-                warn!(project = %project_id, error = %e, "reaping the stale Firecracker failed");
-            }
-            attached
-        }
-    };
+    let attached = data_disk.attach_rwo(project_id, token).await;
     let device = attached.map_err(|e| {
         if matches!(e, SubstrateError::DiskInUse { .. }) {
             // For the operator: a later request tries again, but only a person can end a process that
@@ -324,19 +292,14 @@ pub(crate) async fn fence_attach(
     Ok((device.path, ensured))
 }
 
-/// The VM of `id` is proven dead: write out and close what a mail disk is still held by, which
+/// The VM of `id` is proven dead: write out and close what its disk is still held by, which
 /// [`release_data_disk`] would otherwise do under its caller's lock. `Err` = not done yet, or not all of
 /// it could be written: no snapshot of this VM is good, and the disk is kept until asked again.
 pub(crate) async fn close_pin(data_disk: &Arc<dyn DataDiskProvider>, id: &str) -> Result<()> {
-    match split_vm_id(id).1 {
-        VmRole::App | VmRole::Db => Ok(()), // held no longer than until their VM has it
-        VmRole::Mail => {
-            let closed = data_disk.close_pin(id).await;
-            // Logged here: that writes were lost is said once, and not every caller passes it on.
-            closed.inspect_err(|e| error!(vm = %id, error = %e, "mail disk not written out"))?;
-            Ok(())
-        }
-    }
+    let closed = data_disk.close_pin(id).await;
+    // Logged here: that writes were lost is said once, and not every caller passes it on.
+    closed.inspect_err(|e| error!(vm = %id, error = %e, "data disk not written out"))?;
+    Ok(())
 }
 
 /// Release a project's data disk: detach the device + release the lease so another
@@ -411,265 +374,4 @@ async fn end_copy(copies: &Copies, id: &str) {
 mod onbox;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use jkbase_substrate::{Backend, BlockDevice, Caps, FlockLease};
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    /// A disk whose attach takes a while, counting how many run and the most at once.
-    #[derive(Default)]
-    struct SlowDisk {
-        running: AtomicU32,
-        most: AtomicU32,
-        ended: AtomicU32,
-    }
-
-    impl Backend for SlowDisk {
-        fn backend_name(&self) -> &str {
-            "slow"
-        }
-        fn caps(&self) -> Caps {
-            Caps::NODE_LOCAL_RWO
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl DataDiskProvider for SlowDisk {
-        async fn ensure(&self, _: &str, _: u64) -> jkbase_substrate::Result<Ensured> {
-            Ok(Ensured::Unchanged)
-        }
-        async fn exists(&self, _: &str) -> jkbase_substrate::Result<bool> {
-            Ok(true)
-        }
-        async fn attach_rwo(
-            &self,
-            _: &str,
-            _: &FenceToken,
-        ) -> jkbase_substrate::Result<BlockDevice> {
-            let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
-            self.most.fetch_max(now, Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            self.running.fetch_sub(1, Ordering::SeqCst);
-            self.ended.fetch_add(1, Ordering::SeqCst);
-            Ok(BlockDevice {
-                path: "/dev/slow".into(),
-            })
-        }
-        async fn detach(&self, _: &str) -> jkbase_substrate::Result<()> {
-            Ok(())
-        }
-        async fn destroy(&self, _: &str) -> jkbase_substrate::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[tokio::test]
-    async fn a_dropped_boots_attach_ends_before_the_next_begins() {
-        let dir = tempfile::tempdir().unwrap();
-        let slow = Arc::new(SlowDisk::default());
-        let dd: Arc<dyn DataDiskProvider> = slow.clone();
-        let ls: Arc<dyn Lease> = Arc::new(FlockLease::open(dir.path(), "h").unwrap());
-        for _ in 0..20 {
-            let boot = fence_data_disk(&dd, &ls, "h", "p", 1);
-            assert!(
-                tokio::time::timeout(Duration::from_millis(10), boot)
-                    .await
-                    .is_err()
-            );
-        }
-        let guard = fence_data_disk(&dd, &ls, "h", "p", 1).await.unwrap();
-        assert_eq!(
-            slow.most.load(Ordering::SeqCst),
-            1,
-            "never two attaches at once"
-        );
-        // Begun attaches all ran to their end.
-        assert_eq!(slow.running.load(Ordering::SeqCst), 0);
-        assert!(slow.ended.load(Ordering::SeqCst) >= 2);
-        guard.release().await;
-    }
-
-    /// A disk somebody has: attaching waits its 10 s, or until the process `by` is gone.
-    struct BusyDisk {
-        by: Option<u32>,
-        asked: AtomicU32,
-    }
-
-    impl Backend for BusyDisk {
-        fn backend_name(&self) -> &str {
-            "busy"
-        }
-        fn caps(&self) -> Caps {
-            Caps::NODE_LOCAL_RWO
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl DataDiskProvider for BusyDisk {
-        async fn ensure(&self, _: &str, _: u64) -> jkbase_substrate::Result<Ensured> {
-            Ok(Ensured::Unchanged)
-        }
-        async fn exists(&self, _: &str) -> jkbase_substrate::Result<bool> {
-            Ok(true)
-        }
-        async fn attach_rwo(
-            &self,
-            id: &str,
-            _: &FenceToken,
-        ) -> jkbase_substrate::Result<BlockDevice> {
-            self.asked.fetch_add(1, Ordering::SeqCst);
-            for _ in 0..1000 {
-                if self
-                    .by
-                    .is_some_and(|pid| crate::adoption::proc_starttime(pid).is_none())
-                {
-                    return Ok(BlockDevice {
-                        path: "/dev/busy".into(),
-                    });
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            Err(SubstrateError::DiskInUse {
-                scope: id.into(),
-                by: "/dev/loop-busy".into(),
-                waited: Duration::from_secs(10),
-            })
-        }
-        async fn detach(&self, _: &str) -> jkbase_substrate::Result<()> {
-            Ok(())
-        }
-        async fn destroy(&self, _: &str) -> jkbase_substrate::Result<()> {
-            Ok(())
-        }
-    }
-
-    async fn attach_busy(id: &str, by: Option<u32>) -> (Result<PathBuf>, u32) {
-        let busy = Arc::new(BusyDisk {
-            by,
-            asked: AtomicU32::new(0),
-        });
-        let dd: Arc<dyn DataDiskProvider> = busy.clone();
-        let token = FenceToken {
-            scope: id.into(),
-            epoch: 1,
-            holder: "h".into(),
-            source_id: "s".into(),
-        };
-        let got = fence_attach(&dd, id, &token, 1).await;
-        (got.map(|d| d.0), busy.asked.load(Ordering::SeqCst))
-    }
-
-    /// By a paused clock: the real commands of the reaping have no time limit it could run past.
-    #[tokio::test(start_paused = true)]
-    async fn a_disk_that_stays_in_use_is_an_error_after_one_wait() {
-        let began = tokio::time::Instant::now();
-        let (got, asked) = attach_busy("disk-stays-busy", None).await;
-        assert!(got.is_err());
-        assert_eq!(asked, 1);
-        assert!(began.elapsed() < Duration::from_secs(14));
-    }
-
-    /// Within the one wait, not after it.
-    #[tokio::test]
-    async fn a_stale_firecracker_is_reaped_while_the_attach_waits() {
-        let mut stale = std::process::Command::new("bash")
-            .args([
-                "-c",
-                "exec -a \"fc /run/disk-stale/firecracker.sock\" sleep 60",
-            ])
-            .spawn()
-            .unwrap();
-        let pid = stale.id();
-        let reaper = std::thread::spawn(move || stale.wait());
-        let began = std::time::Instant::now();
-        let (got, asked) = attach_busy("disk-stale", Some(pid)).await;
-        assert_eq!(got.unwrap(), PathBuf::from("/dev/busy"));
-        assert_eq!(asked, 1);
-        assert!(began.elapsed() < Duration::from_secs(5));
-        reaper.join().unwrap().unwrap();
-    }
-
-    /// A lease on a disk that is slow for `takes`.
-    struct SlowLease(FlockLease, Duration);
-
-    impl Backend for SlowLease {
-        fn backend_name(&self) -> &str {
-            "slow"
-        }
-        fn caps(&self) -> Caps {
-            self.0.caps()
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl Lease for SlowLease {
-        async fn acquire(
-            &self,
-            scope: &str,
-            holder: &str,
-            ttl: Duration,
-        ) -> jkbase_substrate::Result<FenceToken> {
-            self.0.acquire(scope, holder, ttl).await
-        }
-        async fn renew(
-            &self,
-            token: &FenceToken,
-            ttl: Duration,
-        ) -> jkbase_substrate::Result<FenceToken> {
-            tokio::time::sleep(self.1).await;
-            self.0.renew(token, ttl).await
-        }
-        async fn release(&self, token: &FenceToken) -> jkbase_substrate::Result<()> {
-            self.0.release(token).await
-        }
-        async fn current(&self, scope: &str) -> jkbase_substrate::Result<Option<FenceToken>> {
-            self.0.current(scope).await
-        }
-    }
-
-    #[tokio::test]
-    async fn a_copys_lease_outlives_a_boot_dropped_while_it_renews() {
-        let dir = tempfile::tempdir().unwrap();
-        let open = || FlockLease::open(dir.path(), "h").unwrap();
-        let mut lease = SlowLease(open(), Duration::from_secs(60));
-        let held = lease.acquire("p", "h", DISK_LEASE_TTL).await.unwrap();
-        let copy = std::cell::RefCell::new(Some(held.clone()));
-        let boot = taken_over(&lease, &held, || copy.borrow_mut().take());
-        let dropped = tokio::time::timeout(Duration::from_millis(20), boot).await;
-        assert!(dropped.is_err());
-        assert!(copy.borrow().is_some(), "lost with the boot");
-        // The next boot has it from there.
-        lease.1 = Duration::ZERO;
-        let next = taken_over(&lease, &held, || copy.borrow_mut().take()).await;
-        assert!(next.is_some() && copy.borrow().is_none());
-        // One that is no longer good is taken from the copy all the same.
-        lease.release(&held).await.unwrap();
-        *copy.borrow_mut() = Some(held.clone());
-        let lost = taken_over(&lease, &held, || copy.borrow_mut().take()).await;
-        assert!(lost.is_none() && copy.borrow().is_none());
-    }
-
-    #[tokio::test]
-    async fn disk_lease_renewal_signals_loss_after_release() {
-        // The self-fence trigger (HA P2): while we hold the disk lease, renew succeeds;
-        // once it is lost (here: released ≈ superseded by a survivor / expired under a
-        // partition), renew fails — that Err is what drives self_fence_project.
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let leases = std::env::temp_dir().join(format!("jkbase-diskfence-{nanos}"));
-        let l = jkbase_substrate::FlockLease::open(leases.clone(), "host-a").unwrap();
-        let t = l.acquire("proj-x", "host-a", DISK_LEASE_TTL).await.unwrap();
-        assert!(
-            l.renew(&t, DISK_LEASE_TTL).await.is_ok(),
-            "held → renew succeeds (no fence)"
-        );
-        l.release(&t).await.unwrap();
-        assert!(
-            l.renew(&t, DISK_LEASE_TTL).await.is_err(),
-            "lost → renew fails → self-fence fires"
-        );
-        let _ = std::fs::remove_dir_all(&leases);
-    }
-}
+mod tests;

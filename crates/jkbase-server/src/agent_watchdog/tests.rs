@@ -58,6 +58,7 @@ impl Host for Fake {
                     .any(|(from, to)| (*from..*to).contains(&at))
             })
             .map(|(id, app)| Target {
+                cgroup: PathBuf::new(),
                 id: id.clone(),
                 ip: String::new(),
                 // Waking makes a new incarnation, as a restart does.

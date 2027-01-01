@@ -23,7 +23,7 @@
 //! guest ran, so a legacy record can't be told apart from a stale one.
 
 use crate::vm_identity::{VmRole, split_vm_id};
-use crate::wake::snapshot_restore_decision;
+use crate::wake::{Restore, snapshot_restore_decision};
 use anyhow::Result;
 use jkbase_control::store::{SnapshotMeta, Store};
 use std::path::{Path, PathBuf};
@@ -151,10 +151,10 @@ impl ConsumedSnapshot {
 }
 
 /// What a wake will boot: the consumed snapshot (if there was a record), and whether it is
-/// restorable (`restore_hash` = the rootfs blob it ran against) or why not (`outcome`).
+/// restorable (`restore`) or why not (`outcome`).
 pub(crate) struct RestorePlan {
     pub(crate) consumed: Option<ConsumedSnapshot>,
-    pub(crate) restore_hash: Option<String>,
+    pub(crate) restore: Option<Restore>,
     pub(crate) outcome: &'static str,
 }
 
@@ -180,15 +180,15 @@ pub(crate) fn take_restore_plan(
             root: root.to_path_buf(),
             meta,
         });
-    let (mut restore_hash, mut outcome) =
+    let (mut restore, mut outcome) =
         snapshot_restore_decision(consumed.as_ref().map(|c| &c.meta), current_version, cas_dir);
-    if disk_grown && restore_hash.is_some() {
-        restore_hash = None;
+    if disk_grown && restore.is_some() {
+        restore = None;
         outcome = "skipped_disk_grown";
     }
     Ok(RestorePlan {
         consumed,
-        restore_hash,
+        restore,
         outcome,
     })
 }

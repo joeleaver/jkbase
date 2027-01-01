@@ -374,6 +374,7 @@ impl Vm {
         plat.vm_states.insert(id.into(), VmLifecycle::Running);
         plat.vm_incarnations.commit(id);
         plat.sleeps.room_in_test = Some(true);
+        plat.sleeps.earlier_in_test = Some(false);
         let logs = dir.path().join("logs");
         let routing: jkbase_proxy::RoutingTable = Default::default();
         for key in [id.to_string(), jkbase_common::routing::vm_key(id)] {

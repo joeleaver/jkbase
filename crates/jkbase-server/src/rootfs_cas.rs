@@ -158,7 +158,7 @@ pub fn gc(cas_dir: &Path, keep: &HashSet<String>) -> Result<Vec<String>> {
 /// Enumerate every runtime `firecracker` process whose `--api-sock` lives under `runtime_dir`,
 /// returning `(pid, api_sock_path)` for each. These are FCs from a PRIOR incarnation — either
 /// genuine orphans (a non-graceful exit) or **survivors** the VM re-adoption pass will verify
-/// and adopt. The caller (`adopt_or_reap_runtime_vms`) decides per-FC; this only finds them.
+/// and adopt. The caller ([`crate::adoption`]) decides per-FC; this only finds them.
 ///
 /// Matched by the `--api-sock <runtime_dir>/...` argument — NEVER a `pkill -f firecracker`
 /// substring match (which could hit an unrelated process / a project whose id is a substring of

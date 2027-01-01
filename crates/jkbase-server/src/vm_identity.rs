@@ -115,33 +115,9 @@ pub fn vm_size_for(role: VmRole) -> VmSize {
     }
 }
 
-/// The ERE `pkill -f` pattern anchoring the Firecracker api-sock path segment for a rendered
-/// `vm_id` (`/{id}/firecracker\.sock`). The rendered id can contain a literal `.` (the DB `.db`
-/// suffix), which is an ERE metacharacter: left unescaped, `foo.db` would match
-/// `/fooadb/firecracker.sock` and SIGKILL a **different** tenant's Firecracker (cross-tenant
-/// kill). Every `.` in the id is escaped so the segment matches literally. (Base ids are
-/// `[a-z0-9-]` with no ERE metacharacters; the role suffix's `.` is the only one.)
-pub fn fc_sock_pkill_pattern(id: &str) -> String {
-    format!("/{}/firecracker\\.sock", id.replace('.', "\\."))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn pkill_pattern_escapes_the_db_dot() {
-        // App id: unchanged from the historical pattern.
-        assert_eq!(fc_sock_pkill_pattern("foo"), "/foo/firecracker\\.sock");
-        // DB id: the `.` is escaped so it can't wildcard-match a sibling tenant.
-        assert_eq!(
-            fc_sock_pkill_pattern("foo.db"),
-            "/foo\\.db/firecracker\\.sock"
-        );
-        // The escaped pattern must NOT be a regex that matches a different literal segment.
-        // `foo\.db` matches only `foo.db`, never `fooadb`.
-        assert!(!fc_sock_pkill_pattern("foo.db").contains("/foo.db/"));
-    }
 
     /// The answers per role, spelled out: a role given another's would fail here.
     #[test]

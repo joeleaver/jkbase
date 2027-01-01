@@ -6,7 +6,7 @@
 //! Firecracker without the platform lock. Only a self-fence doesn't wait for the VM's lock; that race
 //! is settled through the VM incarnation marker.
 
-use crate::agent_client::{agent_alive, sync_agent};
+use crate::agent_client::{Flush, agent_alive, sync_agent};
 use crate::data_disk::close_pin;
 use crate::deploy::LAST_SYNC;
 use crate::disk_sleep::Sleeper;
@@ -18,6 +18,7 @@ use crate::snapshot_single_use::{
     deployment_version, new_snapshot_dir, publish_snapshot, snapshots_root,
 };
 use crate::teardown::force_stop_and_cleanup;
+use crate::vm_identity::VmRole;
 use crate::vm_lock::VmGuard;
 use crate::vm_retire::{take_hold, take_running};
 use crate::{handoff, vm_identity};
@@ -57,7 +58,7 @@ const MUST_STOP_WITHIN: Duration = Duration::from_secs(60);
 async fn stop_for_good(vm: &mut VmInstance) {
     while let Err(e) = vm.stop().await {
         tracing::error!(project = %vm.id, error = format!("{e:#}"), "stopping the VM failed");
-        if !vm.alive() || vm_identity::split_vm_id(&vm.id).1 == vm_identity::VmRole::Mail {
+        if !vm.alive() || vm_identity::split_vm_id(&vm.id).1 == VmRole::Mail {
             return;
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -76,6 +77,15 @@ async fn end(
         disk.dead();
     }
     force_stop_and_cleanup(vm, platform, None).await;
+}
+
+/// The last thing a VM of [`Kind::Earlier`](crate::vm_launch::Kind::Earlier) is asked when it is to
+/// sleep, and **the one place that decides how long it is waited for**. It is stopped next, as no
+/// snapshot is ever made of one: the VM that starts after it, launched as all are, couldn't load it.
+async fn flush_earlier_kind(id: &str, agent_ip: &str) {
+    if sync_agent(agent_ip, LAST_SYNC).await == Flush::NotConfirmed {
+        tracing::warn!(project = %id, "stopping a VM of an earlier start, though its last flush isn't confirmed");
+    }
 }
 
 /// [`hibernate_project`] for the loops that serve every app: they don't wait for a VM another
@@ -214,13 +224,18 @@ async fn fall_asleep(
         }
     };
 
+    let earlier = {
+        let plat = platform.lock().await;
+        plat.sleeps.is_of_earlier_kind(&fc)
+    };
     // Never again a snapshot of this one, so it sleeps without: the next visitor boots it afresh.
     // Stopping a healthy VM is right here because the alternative is to keep an idle one in memory
     // for ever, and it comes when nobody uses the VM, its files written out. Somebody who wants it
     // by now still has it back.
     // The same for one that can't leave a copy's live device, as its guest is owed a write error: the
     // sync below still tells it.
-    let no_snapshot = fc.out_of_step()
+    let no_snapshot = earlier
+        || fc.out_of_step()
         || match &disk {
             Some(disk) => disk.is_stuck().await,
             None => false,
@@ -233,7 +248,13 @@ async fn fall_asleep(
     let sync_wait = if no_snapshot { LAST_SYNC } else { LAST_WORDS };
     let last_words = async {
         let logs = tokio::time::timeout(LAST_WORDS, shipper.ship(project_id, &agent_ip));
-        let _ = tokio::join!(logs, sync_agent(&agent_ip, sync_wait));
+        let flush = async {
+            match earlier {
+                true => flush_earlier_kind(project_id, &agent_ip).await,
+                false => drop(sync_agent(&agent_ip, sync_wait).await),
+            }
+        };
+        let _ = tokio::join!(logs, flush);
     };
     let unwanted = tokio::select! {
         biased;
@@ -241,7 +262,7 @@ async fn fall_asleep(
         () = last_words => true,
     };
     if no_snapshot && unwanted {
-        tracing::warn!(project = %project_id, "the VM can't be snapshotted any more; stopping it");
+        tracing::warn!(project = %project_id, earlier, "the VM isn't to be snapshotted any more; stopping it");
         end(vm, platform, fc, disk.as_ref()).await;
         return;
     }
@@ -258,7 +279,10 @@ async fn fall_asleep(
         )
     };
     let (snapshot, disk_of) = (&snapshot_dir, disk.as_ref());
-    let take = take_snapshot(&fc, snapshot, room, heard, disk_of, writer.clone());
+    let take = async {
+        anyhow::ensure!(!no_snapshot, "wanted again");
+        take_snapshot(&fc, snapshot, room, heard, disk_of, writer.clone()).await
+    };
     let taken = match &calls {
         Some(_) => take.await,
         // Bounded so one bad VM can't stall the drain of the rest.
@@ -341,7 +365,12 @@ async fn fall_asleep(
     // are rebuilt-in-place per deploy and snapshot-baked by fixed path). Either being absent on
     // the next wake ⇒ non-viable ⇒ fail open to a clean cold boot. Drop the per-VM hash now: the
     // VM is down.
-    let base_rootfs_hash = plat.vm_rootfs_hashes.remove(project_id);
+    let ran = plat.vm_rootfs_hashes.remove(project_id);
+    // Which field it is in says how the snapshot is restored: [`crate::wake::snapshot_restore_decision`].
+    let (base_rootfs_hash, rootfs_hash_v2) = match vm_identity::split_vm_id(project_id).1 {
+        VmRole::App | VmRole::Db => (None, ran),
+        VmRole::Mail => (ran, None),
+    };
     let (store, data_dir) = (plat.store.clone(), plat.data_dir.clone());
     drop(plat);
 
@@ -363,7 +392,7 @@ async fn fall_asleep(
         vcpu_count: size.vcpu_count,
         mem_size_mib: size.mem_size_mib,
         base_rootfs_hash,
-        rootfs_hash_v2: None,
+        rootfs_hash_v2,
         deployment_version,
     };
     // Past this point the FC is dead and its disk released, so a store error must not strand the

@@ -3,17 +3,18 @@
 use crate::agent_client::{sync_agent, wait_for_agent};
 use crate::data_disk::{DiskBudget, data_disk_mib, fence_data_disk};
 use crate::deploy::LAST_SYNC;
-use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle};
+use crate::platform::{PlatformState, VmLifecycle};
 use crate::tap::setup_tap;
+use crate::vm_end::{boot_failed, end_vm};
 use crate::vm_launch::Launcher;
 use crate::vm_lock::lock_vm;
 use crate::vm_ops::DEPLOY_WAIT;
-use crate::vm_retire::{clear_leftover, release_hold, take_handle};
+use crate::vm_retire::{clear_leftover, take_handle};
 use crate::vm_runtime::{started, write_handoff_record};
 use crate::{layer_plan, vm_identity};
 use anyhow::{Context, Result};
 use jkbase_orch::vm::VmConfig;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::info;
@@ -51,13 +52,11 @@ pub(crate) async fn boot_db_vm(
         let alloc = plat.store.get_vm_allocation(&db_id).ok().flatten();
         (take_handle(&mut plat, &db_guard), alloc)
     };
-    if let Some(mut old) = old {
-        if let Some(alloc) = old_alloc {
-            sync_agent(&alloc.ip, LAST_SYNC).await;
-        }
-        let _ = old.stop().await;
+    if let (Some(_), Some(alloc)) = (&old, old_alloc) {
+        sync_agent(&alloc.ip, LAST_SYNC).await;
     }
-    release_hold(platform, &db_guard).await;
+    // Nothing boots over one that isn't proven dead.
+    end_vm(platform, &db_guard, old).await?;
 
     // What the slow build + fence + boot need, read under one short platform lock.
     let (
@@ -96,7 +95,8 @@ pub(crate) async fn boot_db_vm(
     };
 
     let runtime_dir = data_dir.join("run");
-    setup_tap(&alloc.tap_device, vm_identity::VmRole::Db).await?;
+    let role = vm_identity::VmRole::Db;
+    setup_tap(&alloc.tap_device, role, launcher.starts_as(role)).await?;
 
     // Build the DB VM's OWN metadata image (DbOnly: rhypedb overlay + `_database.json`/`_database/`
     // only — no app servers/routes/sites) + resolve its layer blobs from the same live tree.
@@ -138,7 +138,7 @@ pub(crate) async fn boot_db_vm(
     // app VM's disk what `[volumes].size` asks for. The `.db`
     // scope is validator-legal (F1).
     let disk_mib = data_disk_mib(&data_dir, &db_id, true, &disk_budget).await;
-    let disk_guard = fence_data_disk(&dd, &ls, &hid, &db_id, disk_mib).await?;
+    let disk_guard = fence_data_disk(&dd, &ls, &hid, &db_id, disk_mib, &launcher).await?;
 
     let db_size = vm_identity::vm_size_for(vm_identity::VmRole::Db);
     let config = VmConfig {
@@ -155,14 +155,14 @@ pub(crate) async fn boot_db_vm(
         guest_ip: Some(alloc.ip.clone()),
         gateway_ip: Some("172.16.0.1".to_string()),
         vsock_cid: None,
-        runtime_cgroup_parent: Some(PathBuf::from(RUNTIME_CGROUP_PARENT)),
+        runtime_cgroup_parent: None,
     };
     // On start failure, release the fenced disk AWAITED (not via the Drop backstop) so an immediate
     // redeploy/re-wake can't race a fire-and-forget cleanup into a transient LeaseHeld/RwoUnsafe.
-    let mut vm = match started(&launcher, &db_id, launcher.start(&db_id, &config)).await {
+    let vm = match started(&launcher, &db_id, launcher.start(&db_id, &config)).await {
         Ok(vm) => vm,
         Err(e) => {
-            disk_guard.release().await;
+            boot_failed(platform, &launcher, &db_id, None, Some(disk_guard)).await;
             return Err(e);
         }
     };
@@ -176,8 +176,7 @@ pub(crate) async fn boot_db_vm(
             && let Err(e) = dd.set_writer_pid(&db_id, disk_guard.token(), pid).await
         {
             drop(plat);
-            let _ = vm.stop().await;
-            disk_guard.release().await;
+            boot_failed(platform, &launcher, &db_id, Some(vm), Some(disk_guard)).await;
             return Err(anyhow::anyhow!("commit set_writer_pid {db_id}: {e}"));
         }
         let dev = disk_guard.loop_dev().to_string_lossy().into_owned();

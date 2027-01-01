@@ -200,7 +200,7 @@ fn a_server_killed_at_any_step_leaves_a_vm_the_next_one_adopts() {
         rt,
     } = real;
     let site = site(&s.dir);
-    let pid = rootfs_cas::list_runtime_firecrackers(&site.runtime_dir)[0].0;
+    let pid = crate::rootfs_cas::list_runtime_firecrackers(&site.runtime_dir)[0].0;
     let starttime = crate::adoption::proc_starttime(pid).unwrap();
     let rec = record(&s.id, pid, starttime, &on);
     handoff::write(&site.runtime_dir, &s.id, &rec).unwrap();

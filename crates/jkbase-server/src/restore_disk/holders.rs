@@ -1,12 +1,12 @@
 //! Who has a disk on the machine this runs on ([`Holders`]). All of it is read from the kernel: no
 //! record of a server that is gone is believed. What can't be read is an error, not "nobody".
 
-use crate::vm_launch::Launcher;
+use crate::vm_launch::{Launcher, earlier};
 use crate::vm_runtime::exited;
 use anyhow::{Context, Result, anyhow, ensure};
 use async_trait::async_trait;
 use jkbase_common::vm_paths;
-use jkbase_common::vm_role::{VmRole, split_vm_id};
+use jkbase_common::vm_role::split_vm_id;
 use jkbase_offsite::restore_disk::free::{Holders, OpenElsewhere};
 use jkbase_substrate::disk_copy::Place;
 use jkbase_substrate::{loops_on_only, release_only};
@@ -41,14 +41,13 @@ impl Machine {
     /// The processes that are the VM `vm`. An error if one looks like it and isn't this data
     /// directory's: ending the VM would end that one too.
     fn processes(&self, vm: &str) -> Result<BTreeSet<u32>> {
-        match split_vm_id(vm).1 {
-            VmRole::App | VmRole::Db => self.by_socket(vm),
-            VmRole::Mail => self.in_jail(vm),
-        }
+        let mut all = self.in_jail(vm)?;
+        all.extend(self.by_socket(vm)?);
+        Ok(all)
     }
 
-    /// Those that [`Launcher::reap`] would kill, by the same part of their command line: `/<id>/` whole,
-    /// so never a longer id's or another role's.
+    /// Those of an earlier start that [`Launcher::reap`] would kill, told as it tells them ([`earlier`]):
+    /// by `/<id>/` whole in their command line, so never a longer id's or another role's.
     fn by_socket(&self, vm: &str) -> Result<BTreeSet<u32>> {
         let segment = format!("/{vm}/{SOCKET}");
         let dir = vm_paths::run(&self.data, vm).join(vm);
@@ -61,6 +60,9 @@ impl Machine {
             let line = String::from_utf8_lossy(&line);
             // As `pgrep` joins them.
             if !line.replace('\0', " ").contains(&segment) {
+                continue;
+            }
+            if !earlier::is_one(&self.proc, pid).map_err(|e| anyhow!(e))? {
                 continue;
             }
             let mut args = line.split('\0').skip_while(|a| *a != "--api-sock");
@@ -172,9 +174,7 @@ impl Holders for Machine {
                 _ => tokio::time::sleep(Duration::from_millis(100)).await,
             }
         }
-        if Launcher::is_jailed(vm) {
-            self.launcher.jail_is_clear(vm)?;
-        }
+        self.launcher.jail_is_clear(vm)?;
         let left = self.processes(vm)?;
         ensure!(left.is_empty(), "it still runs: {left:?}");
         Ok(())

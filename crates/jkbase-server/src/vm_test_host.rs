@@ -254,6 +254,7 @@ impl Host {
         plat.disk_tokens.insert(id.into(), token.unwrap());
         let vm = VmInstance::adopt(id, &run, child.id(), started, None);
         plat.vms.insert(id.into(), vm);
+        plat.sleeps.earlier_in_test = Some(false);
         plat.vm_states.insert(id.into(), VmLifecycle::Running);
         plat.vm_incarnations.commit(id);
         if !id.ends_with(".db") {
@@ -373,6 +374,9 @@ impl Host {
             plat.store.create_project(&project(base)).unwrap();
         }
         plat.firecracker_bin = fc;
+        // What stands in for a Firecracker starts only this way.
+        plat.earlier_launch = true;
+        plat.sleeps.earlier_in_test = Some(false);
         plat.data_disk = disk.clone();
         plat.vm_states.insert(id.into(), VmLifecycle::Hibernated);
         (guest, disk)

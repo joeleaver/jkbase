@@ -1,5 +1,6 @@
 //! The data disks of the mail VMs in a directory of their own ([`jkbase_common::vm_paths`]), behind
-//! the one [`DataDiskProvider`] everybody already uses: the id says which directory.
+//! the one [`DataDiskProvider`] everybody already uses: the id says which directory. A disk's loop stays
+//! pinned for as long as its VM may run, since it opens it by a name in its jail.
 
 use crate::vm_identity::{VmRole, split_vm_id};
 use async_trait::async_trait;
@@ -24,7 +25,7 @@ impl DisksByRole {
     pub(crate) fn named(data_dir: &Path, prefix: &'static str) -> Result<Self> {
         let side = |role, owns| side(data_dir, prefix, role, owns);
         Ok(Self {
-            tenant: side(VmRole::App, |id| !id.is_some_and(is_mail))?,
+            tenant: side(VmRole::App, |id| !id.is_some_and(is_mail))?.keeping_pins(),
             mail: side(VmRole::Mail, |id| id.is_some_and(is_mail))?.keeping_pins(),
         })
     }
@@ -141,15 +142,16 @@ mod tests {
         }
     }
 
-    /// Mail disks alone stay pinned. An id no disk can have is refused by both, not passed over.
+    /// An id no disk can have is refused by both sides, not passed over.
     #[tokio::test]
     async fn a_pins_end_is_passed_on() {
         let dir = tempfile::tempdir().unwrap();
         let disks = DisksByRole::open(dir.path()).unwrap();
-        assert!(disks.of("shop.mail").keeps_pins());
-        assert!(!disks.of("shop").keeps_pins());
-        assert!(disks.close_pin("../shop.mail").await.is_err());
-        disks.close_pin("shop.mail").await.unwrap();
+        for id in ["shop", "shop.db", "shop.mail"] {
+            assert!(disks.of(id).keeps_pins(), "{id}");
+            assert!(disks.close_pin(&format!("../{id}")).await.is_err());
+            disks.close_pin(id).await.unwrap();
+        }
     }
 
     /// Each side clears up what is its own, by device and by area, and between them nothing is left out.

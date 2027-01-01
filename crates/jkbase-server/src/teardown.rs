@@ -8,11 +8,12 @@ use crate::handoff;
 use crate::platform::{PlatformState, VmLifecycle, unix_now};
 use crate::routes::forget_project;
 use crate::tap::{teardown_mail_slot, teardown_tap};
+use crate::vm_end::{end_vm, prove_over};
 use crate::vm_identity::{VmRole, split_vm_id, vm_id};
+use crate::vm_launch::Launcher;
 use crate::vm_lock::{VmGuard, lock_vm};
 use crate::vm_ops::TEARDOWN_WAIT;
-use crate::vm_retire::{release_hold, take_handle};
-use crate::vm_runtime::reap_firecracker;
+use crate::vm_retire::take_handle;
 use anyhow::Result;
 use jkbase_common::vm_paths;
 use jkbase_control::api::DbDropOutcome;
@@ -67,23 +68,22 @@ pub(crate) async fn handle_teardown(vm: &VmGuard, planes: &Planes) -> Result<()>
 async fn reap_vm(vm: &VmGuard, platform: &Arc<Mutex<PlatformState>>) -> Result<Vec<String>> {
     let id = vm.id();
     let mut errors: Vec<String> = Vec::new();
-    let (handle, data_dir) = {
+    let (handle, launcher) = {
         let mut plat = platform.lock().await;
-        let handle = take_handle(&mut plat, vm);
-        (handle, plat.data_dir.clone())
+        // Before the kill: one that survives it must not be re-adopted on a later start.
+        handoff::remove(&vm_paths::run(&plat.data_dir, id), id);
+        (take_handle(&mut plat, vm), Launcher::of(&plat))
     };
     if let Some(mut handle) = handle {
         note(&mut errors, "vm stop", handle.stop().await);
     }
     // ANY Firecracker of this VM, including one a boot that panicked never recorded in `vms`.
-    if let Err(e) = reap_firecracker(id).await {
+    if let Err(e) = prove_over(platform, &launcher, id).await {
         errors.push(format!(
-            "firecracker: {e}; disk and allocation left for the retry"
+            "the VM {e}; disk and allocation left for the retry"
         ));
         anyhow::bail!("{}", errors.join("; "));
     }
-    // A Firecracker that somehow survived must not be re-adopted on a later start.
-    handoff::remove(&vm_paths::run(&data_dir, id), id);
     platform.lock().await.vm_ends.over(id);
     Ok(free_vm(vm, platform, errors).await)
 }
@@ -362,7 +362,8 @@ pub(crate) async fn remove_project_artifacts(
 /// End a hibernation that can't complete (wedged agent, failed or late snapshot, a VM fenced
 /// meanwhile): kill the VM and leave the project `Hibernated` without a snapshot, so that its next
 /// request cold-boots. The caller holds the VM's lock, has dropped its routes and hands over the VM's
-/// `handle`, if there was one. Best-effort: a step that fails doesn't strand the others.
+/// `handle`, if there was one. Best-effort: a step that fails doesn't strand the others. A VM that can't
+/// be proven dead keeps its disk, and that next boot asks for the proof again.
 pub(crate) async fn force_stop_and_cleanup(
     vm: &VmGuard,
     platform: &Mutex<PlatformState>,
@@ -374,16 +375,9 @@ pub(crate) async fn force_stop_and_cleanup(
         VmRole::Mail => return crate::mail_vm::force_stop(platform, vm, handle).await,
     }
     take_handle(&mut *platform.lock().await, vm);
-    if let Some(mut handle) = handle
-        && let Err(e) = handle.stop().await
-    {
-        tracing::error!(project = %id, error = %e, "force-stop: Firecracker not confirmed dead");
+    if let Err(e) = end_vm(platform, vm, handle).await {
+        tracing::error!(project = %id, error = %format!("{e:#}"), "force-stop: the VM isn't over");
     }
-    // ANY Firecracker of this VM, before its disk and TAP go: one without a handle, too.
-    if let Err(e) = reap_firecracker(id).await {
-        tracing::error!(project = %id, error = %e, "force-stop: reaping failed");
-    }
-    release_hold(platform, vm).await;
 
     // Without its TAP, startup's `cleanup_orphans` can't mistake a leaked process for a VM that is
     // reachable. A wake sets it up again.

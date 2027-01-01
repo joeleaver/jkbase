@@ -1,11 +1,11 @@
 //! The body of a wake, run under the VM's lock in a task of its own ([`crate::vm_ops::wake`]): restore
 //! the VM from its snapshot when that is viable, else cold-boot it, then commit it to Running.
 
-use crate::agent_client::{agent_answers, resync_clock_agent, sync_agent, wait_for_agent};
+use crate::agent_client::{agent_answers, sync_agent, wait_for_agent};
 use crate::boot::Planes;
 use crate::data_disk::{DiskBudget, data_disk_mib, fence_data_disk};
 use crate::deploy::LAST_SYNC;
-use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle};
+use crate::platform::{PlatformState, VmLifecycle};
 use crate::project_facts::{
     check_project_has_database, check_project_has_volumes, live_tree, project_is_dedicated,
 };
@@ -13,20 +13,22 @@ use crate::routes::{drop_routes, register_routes, route_of};
 use crate::snapshot_single_use::{deployment_version, snapshots_root, take_restore_plan};
 use crate::tap::setup_tap;
 use crate::teardown::force_stop_and_cleanup;
+use crate::vm_end::{boot_failed, clear_earlier};
 use crate::vm_identity::VmRole;
 use crate::vm_launch::Launcher;
 use crate::vm_lock::VmGuard;
 use crate::vm_ops::deploy_locked;
 use crate::vm_retire::{clear_leftover, take_handle};
-use crate::vm_runtime::{reap_firecracker, started, write_handoff_record};
+use crate::vm_runtime::write_handoff_record;
+use crate::wake::snapshot_restore_decision;
+use crate::wake_boot::{Booted, WakeBoot};
 use crate::wake_commit::{abort_wake, persist_active, still_this_incarnation};
 use crate::{layer_plan, vm_identity};
 use anyhow::{Context, Result};
 use jkbase_common::vm_paths;
 use jkbase_control::api::DeployCommit;
-use jkbase_control::store::{Store, VmAllocation};
-use jkbase_orch::vm::{VmConfig, VmInstance};
-use std::path::PathBuf;
+use jkbase_control::store::VmAllocation;
+use jkbase_orch::vm::VmConfig;
 use tracing::info;
 
 /// Boot the VM `vm` is the lock of, which its caller saw asleep. The lock is held to the end, by when the
@@ -126,7 +128,8 @@ async fn undo_cold_boot(vm: &VmGuard, planes: &Planes) {
         return;
     }
     // Once it has rested, the address may go to another project, so nothing may still speak from it.
-    let freed = match reap_firecracker(id).await {
+    let launcher = Launcher::of(&*planes.platform.lock().await);
+    let freed = match launcher.reap(id).await {
         Ok(()) => planes.platform.lock().await.store.remove_vm_allocation(id),
         Err(e) => Err(anyhow::anyhow!("firecracker: {e}")),
     };
@@ -238,7 +241,7 @@ async fn restore_or_boot(
         guest_ip: Some(alloc.ip.clone()),
         gateway_ip: Some("172.16.0.1".to_string()),
         vsock_cid: None,
-        runtime_cgroup_parent: Some(PathBuf::from(RUNTIME_CGROUP_PARENT)),
+        runtime_cgroup_parent: None,
     };
     let runtime_dir = vm_paths::run(&plat.data_dir, project_id);
     let launcher = Launcher::of(&plat);
@@ -258,11 +261,14 @@ async fn restore_or_boot(
     };
     drop(plat);
 
-    match vm_role {
-        VmRole::App | VmRole::Db => {}
-        VmRole::Mail => crate::mail_vm::clear_earlier(platform, &launcher, vm).await?,
-    }
-    setup_tap(&alloc.tap_device, vm_role).await?;
+    clear_earlier(platform, &launcher, vm).await?;
+    // A look only: the record is consumed, and decided on, once the disk is there.
+    let kind = {
+        let found = store.get_snapshot_meta(project_id).ok().flatten();
+        let (restore, _) = snapshot_restore_decision(found.as_ref(), current_version, &cas_dir);
+        restore.map_or(launcher.starts_as(vm_role), |r| r.kind)
+    };
+    setup_tap(&alloc.tap_device, vm_role, kind).await?;
 
     // Fence the data disk read-write-once BEFORE restore/boot, so the restored guest
     // — which would otherwise re-derive the RW data drive straight from the snapshot,
@@ -281,11 +287,7 @@ async fn restore_or_boot(
             Some(mib) => mib,
             None => data_disk_mib(&data_dir, project_id, holds_db, &disk_budget).await,
         };
-        let mut g = fence_data_disk(&dd, &ls, &hid, project_id, disk_mib).await?;
-        match vm_role {
-            VmRole::App | VmRole::Db => {}
-            VmRole::Mail => g.reap_first(launcher.clone()),
-        }
+        let g = fence_data_disk(&dd, &ls, &hid, project_id, disk_mib, &launcher).await?;
         config.data_disk_path = Some(g.device());
         Some(g)
     } else {
@@ -328,157 +330,33 @@ async fn restore_or_boot(
         }
     };
 
-    // Boot (restore-or-cold) + agent readiness, fenced by `disk_guard`. Returns the VM, the
-    // rootfs hash it ACTUALLY ran (stamped into the next snapshot), and a `wake_outcome` for
-    // observability. On Err we release the fenced disk + lease AWAITED (not via the Drop
-    // backstop) so a re-wake/re-deploy can't race a fire-and-forget cleanup and fail transiently
+    // Restored or cold, and its agent ready. What failed is over before its disk is let go, AWAITED (not
+    // via the Drop backstop), so that a re-wake or redeploy can't race the cleanup and fail transiently
     // with LeaseHeld/RwoUnsafe.
-    let boot: Result<(VmInstance, String, &'static str)> = async {
-        // Cold boot the CURRENT rootfs; shared by the non-viable path and the restore fallbacks.
-        // Reuses the already-held `disk_guard` (config.data_disk_path) — never re-fences — so a
-        // restore fallback can't self-deadlock against its own just-released lease.
-        async fn cold_boot(
-            project_id: &str,
-            config: &VmConfig,
-            launcher: &Launcher,
-            store: &Store,
-            agent_ip: &str,
-            current_hash: &str,
-            outcome: &'static str,
-        ) -> Result<(VmInstance, String, &'static str)> {
-            match vm_identity::split_vm_id(project_id) {
-                (_, VmRole::App | VmRole::Db) => {}
-                (base, VmRole::Mail) => store.mail_vm_starts_cold(base)?,
-            }
-            let mut vm = started(launcher, project_id, launcher.start(project_id, config)).await?;
-            // Synchronous-to-death on agent-wait failure, mirroring the restore arm's
-            // `restored.stop().await`: a bare `?` here would drop `vm` (SIGKILL via Drop, NOT
-            // awaited), so the caller's `disk_guard.release()` could `losetup -d` the data disk
-            // out from under a still-dying FC. `stop()` reaps the FC before we return Err.
-            if let Err(e) = wait_for_agent(agent_ip).await {
-                let _ = vm.stop().await;
-                return Err(e);
-            }
-            Ok((vm, current_hash.to_string(), outcome))
-        }
-
-        let (vm, ran_hash, outcome) = if let (Some(consumed), Some(hash)) =
-            (plan.consumed.as_ref(), plan.restore_hash.as_ref())
-        {
-            let snap_path = PathBuf::from(&consumed.meta().snapshot_path);
-            let mem_path = PathBuf::from(&consumed.meta().mem_file_path);
-            info!(project = %project_id, "restoring from snapshot");
-            let restore = launcher.restore(project_id, &config, &snap_path, &mem_path);
-            let restored = started(&launcher, project_id, restore).await;
-            // Loaded (Firecracker maps the mem file; unlinking it under the mapping is safe) or
-            // failed: either way the consumed files are inert now.
-            consumed.remove_files().await;
-            match restored {
-                Ok(mut restored) => match wait_for_agent(&alloc.ip).await {
-                    Ok(()) => (restored, hash.clone(), "restored"),
-                    Err(e) => {
-                        // Restore resumed the guest but its agent never came ready (corrupt/wedged
-                        // snapshot, or a tenant pinned hostile RAM before hibernate). Synchronously
-                        // REAP the restored FC (stop = SIGKILL + waitpid, so it releases the fenced
-                        // data loop BEFORE the cold boot reopens it — never two Firecrackers on one
-                        // RWO disk), then cold-boot the current rootfs reusing the held fence. The
-                        // snapshot was consumed before the restore, so later wakes cold-boot
-                        // directly rather than repeating this ~10s+ cycle.
-                        tracing::warn!(project = %project_id, error = %e, "restored VM agent not ready; reaping + cold booting");
-                        // The whole no-double-writer guarantee rests on FC1 being dead before the
-                        // cold boot reopens the fenced loop: if that isn't confirmed, fail the wake.
-                        restored.stop().await.context("reap the restored VM before a cold boot")?;
-                        cold_boot(
-                            project_id,
-                            &config,
-                            &launcher,
-                            &store,
-                            &alloc.ip,
-                            &current_rootfs_hash,
-                            "restore_ok_agent_fail_coldboot",
-                        )
-                        .await?
-                    }
-                },
-                Err(e) => {
-                    tracing::warn!(project = %project_id, error = %e, "snapshot restore failed, cold booting");
-                    // Its Firecracker may have resumed the guest: it must be dead before the cold boot
-                    // reopens the fenced disk, or the wake fails. Clean up its socket by EXACT path — never a
-                    // `pkill -f firecracker.*{id}` substring (which could reap a project whose id
-                    // contains this one).
-                    let dead = launcher.reap(project_id).await;
-                    dead.map_err(|e| anyhow::anyhow!("before a cold boot: {e}"))?;
-                    let failed_sock = runtime_dir.join(project_id).join("firecracker.sock");
-                    if failed_sock.exists() {
-                        let _ = tokio::fs::remove_file(&failed_sock).await;
-                    }
-                    cold_boot(
-                        project_id,
-                        &config,
-                        &launcher,
-                        &store,
-                        &alloc.ip,
-                        &current_rootfs_hash,
-                        "restore_failed_coldboot",
-                    )
-                    .await?
-                }
-            }
-        } else {
-            info!(project = %project_id, reason = plan.outcome, "cold booting (no viable snapshot)");
-            if let Some(consumed) = &plan.consumed {
-                consumed.remove_files().await;
-            }
-            cold_boot(
-                project_id,
-                &config,
-                &launcher,
-                &store,
-                &alloc.ip,
-                &current_rootfs_hash,
-                plan.outcome,
-            )
-            .await?
-        };
-
-        // A restored snapshot resumes with its wall clock frozen at snapshot time, so
-        // it lags by the whole hibernation; a cold boot's tsc clock is undisciplined.
-        // Nudge the agent to re-read its KVM PTP reference and step CLOCK_REALTIME now,
-        // so the first request after wake sees correct time instead of waiting for the
-        // agent's periodic discipline tick. Best-effort — never fail a wake on this.
-        resync_clock_agent(&alloc.ip).await;
-        Ok((vm, ran_hash, outcome))
-    }
-    .await;
+    let boot = WakeBoot {
+        id: project_id,
+        slot: &alloc,
+        config: &config,
+        rootfs_hash: &current_rootfs_hash,
+        cas_dir: &cas_dir,
+        launcher: &launcher,
+        store: &store,
+        tap_for: kind,
+    };
+    let booted = boot.run(&plan).await;
     // Only the restored VM knows the connections its sleep left open. (Nobody waits for this one by
     // address: it has no route yet.)
-    if !matches!(boot, Ok((_, _, "restored"))) {
+    if !booted.as_ref().is_ok_and(Booted::is_restored) {
         platform.lock().await.vm_ends.over(project_id);
     }
-    let (fc, ran_hash, outcome) = match boot {
-        Ok(t) => t,
+    let Booted {
+        vm: fc,
+        rootfs_hash: ran_hash,
+        outcome,
+    } = match booted {
+        Ok(booted) => booted,
         Err(e) => {
-            // A `stop` that failed left it alive.
-            let over = match vm_role {
-                VmRole::App | VmRole::Db => reap_firecracker(project_id).await,
-                VmRole::Mail => crate::mail_vm::prove_over(platform, &launcher, project_id).await,
-            };
-            if let Err(why) = &over {
-                tracing::error!(project = %project_id, error = %why, "wake failed, and its VM isn't over");
-            }
-            if let Some(g) = disk_guard {
-                let let_go = match vm_role {
-                    // All the same: attaching refuses one that is still in use.
-                    VmRole::App | VmRole::Db => true,
-                    VmRole::Mail => over.is_ok(),
-                };
-                if let_go {
-                    g.release().await;
-                } else {
-                    let mut p = platform.lock().await;
-                    p.disk_tokens.insert(project_id.to_string(), g.hold());
-                }
-            }
+            boot_failed(platform, &launcher, project_id, None, disk_guard).await;
             return Err(e);
         }
     };

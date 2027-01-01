@@ -23,7 +23,7 @@ use crate::platform::{Incarnations, PlatformState, VmLifecycle};
 use crate::rootfs_cas;
 use crate::tap::{run_cmd, teardown_tap};
 use crate::vm_identity;
-use crate::vm_runtime::reap_firecracker;
+use crate::vm_launch::Launcher;
 use crate::wake::wake_project;
 use jkbase_common::config::PlatformEgress;
 use jkbase_control::logstore::LogStore;
@@ -68,6 +68,7 @@ fn platform(env: &Env, store: Store) -> Arc<Mutex<PlatformState>> {
         vm_locks: Default::default(),
         mail_steps: Default::default(),
         own_traffic: Default::default(),
+        earlier_launch: false,
         fc_stopping: HashMap::new(),
         closing: false,
         sleeps: Default::default(),
@@ -323,7 +324,7 @@ async fn cleanup(platform: &Arc<Mutex<PlatformState>>, vm: &str) {
     if let Some(mut v) = plat.vms.remove(vm) {
         let _ = v.stop().await;
     }
-    let _ = reap_firecracker(vm).await;
+    let _ = Launcher::of(&plat).reap(vm).await;
     if let Some(t) = plat.disk_tokens.remove(vm) {
         let (dd, ls) = (plat.data_disk.clone(), plat.lease.clone());
         release_data_disk(&dd, &ls, vm, t).await;

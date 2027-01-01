@@ -13,7 +13,7 @@ use crate::log_shipper::LogShipper;
 use crate::platform::PlatformState;
 use crate::rootfs_cas;
 use crate::tap::{run_cmd, teardown_tap};
-use crate::vm_runtime::reap_firecracker;
+use crate::vm_launch::Launcher;
 use jkbase_control::api::DbQueryOp;
 use jkbase_control::logstore::LogStore;
 use jkbase_control::store::{
@@ -32,7 +32,7 @@ async fn forget_vm(platform: &Arc<Mutex<PlatformState>>, routing: &jkbase_proxy:
     if let Some(mut vm) = plat.vms.remove(PROJECT) {
         vm.stop().await.unwrap();
     }
-    let _ = reap_firecracker(PROJECT).await;
+    let _ = Launcher::of(&plat).reap(PROJECT).await;
     if let Some(token) = plat.disk_tokens.remove(PROJECT) {
         let (disk, lease) = (plat.data_disk.clone(), plat.lease.clone());
         crate::data_disk::release_data_disk(&disk, &lease, PROJECT, token).await;

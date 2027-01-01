@@ -7,7 +7,8 @@ use crate::boot_reconcile::project_can_wake;
 use crate::log_shipper::LogShipper;
 use crate::platform::PlatformState;
 use crate::project_facts::db_reach_target_vm;
-use crate::vm_identity::VmRole;
+use crate::vm_identity::{VmRole, split_vm_id};
+use crate::vm_launch::Kind;
 use crate::{mail_vm, rootfs_cas, vm_identity, vm_ops};
 use jkbase_control::store::{ProjectState, SnapshotMeta};
 use jkbase_proxy::{DomainMap, WakeError};
@@ -184,9 +185,30 @@ pub(crate) async fn wake_db_reach(
     })
 }
 
+/// A snapshot that can be restored, and only so.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Restore {
+    /// Of the VM it was taken of.
+    pub(crate) kind: Kind,
+    /// Which rootfs that ran: an immutable CAS blob.
+    pub(crate) rootfs_hash: String,
+}
+
+/// The rootfs stamp of a snapshot, and with it the kind of VM it was taken of. A snapshot names its
+/// files as its VM saw them, so it can be restored in no other way. `None`: it has no stamp.
+fn stamp_of(m: &SnapshotMeta) -> Option<(Kind, &str)> {
+    match (&m.rootfs_hash_v2, split_vm_id(&m.project_id).1) {
+        // Of an app's or a database's VM. An earlier release, which knows no such field, finds a record
+        // without a stamp, and boots cold.
+        (Some(hash), _) => Some((Kind::Current, hash)),
+        (None, VmRole::App | VmRole::Db) => Some((Kind::Earlier, m.base_rootfs_hash.as_deref()?)),
+        (None, VmRole::Mail) => Some((Kind::Current, m.base_rootfs_hash.as_deref()?)),
+    }
+}
+
 /// Decide whether a hibernation snapshot can be restored **byte-correct**, or whether the wake
-/// must fail OPEN to a clean cold boot from the current rootfs. Returns `(Some(hash)` to restore
-/// against that immutable CAS blob | `None` to cold-boot, a `wake_outcome` label`)`.
+/// must fail OPEN to a clean cold boot from the current rootfs. Returns `(Some` to restore it so
+/// | `None` to cold-boot, a `wake_outcome` label`)`.
 ///
 /// A restore is viable iff the snapshot stamps the rootfs it actually ran (present + valid-hex,
 /// its CAS blob still on disk) AND its deployment version still matches the project's current
@@ -197,21 +219,24 @@ pub(crate) fn snapshot_restore_decision(
     snap_meta: Option<&SnapshotMeta>,
     current_version: Option<u64>,
     cas_dir: &Path,
-) -> (Option<String>, &'static str) {
+) -> (Option<Restore>, &'static str) {
     let Some(m) = snap_meta else {
         return (None, "coldboot_fresh");
     };
     if !(Path::new(&m.snapshot_path).exists() && Path::new(&m.mem_file_path).exists()) {
         return (None, "skipped_snapshot_files_missing");
     }
-    match m.base_rootfs_hash.as_deref() {
+    match stamp_of(m) {
         None => (None, "skipped_legacy_unstamped"),
-        Some(h) if !rootfs_cas::is_sha256_hex(h) => (None, "skipped_bad_hash"),
-        Some(h) if !rootfs_cas::blob_path(cas_dir, h).is_file() => {
+        Some((_, h)) if !rootfs_cas::is_sha256_hex(h) => (None, "skipped_bad_hash"),
+        Some((_, h)) if !rootfs_cas::blob_path(cas_dir, h).is_file() => {
             (None, "skipped_rootfs_blob_missing")
         }
         Some(_) if m.deployment_version != current_version => (None, "skipped_version_drift"),
-        Some(h) => (Some(h.to_string()), "restored"),
+        Some((kind, h)) => {
+            let rootfs_hash = h.to_string();
+            (Some(Restore { kind, rootfs_hash }), "restored")
+        }
     }
 }
 
@@ -260,12 +285,33 @@ mod tests {
             snapshot_restore_decision(None, Some(3), &cas),
             (None, "coldboot_fresh")
         );
-        // Fully coherent → restore against the stamped blob.
-        let m = base(Some(good_hash.clone()), Some(3));
-        assert_eq!(
-            snapshot_restore_decision(Some(&m), Some(3), &cas),
-            (Some(good_hash.clone()), "restored")
-        );
+        // Fully coherent → restore against the stamped blob, as what it was taken of.
+        let (good, other) = (Some(good_hash.clone()), Some("c".repeat(64)));
+        for (id, base_hash, v2_hash, kind) in [
+            ("p", &good, &None, Some(Kind::Earlier)),
+            ("p", &None, &good, Some(Kind::Current)),
+            ("p.db", &good, &None, Some(Kind::Earlier)),
+            ("p.db", &None, &good, Some(Kind::Current)),
+            ("p.mail", &good, &None, Some(Kind::Current)),
+            // No release writes both. The newer counts, its blob or none.
+            ("p", &other, &good, Some(Kind::Current)),
+            ("p", &good, &other, None),
+            ("p", &None, &None, None),
+            ("p.mail", &None, &None, None),
+        ] {
+            let m = SnapshotMeta {
+                project_id: id.into(),
+                rootfs_hash_v2: v2_hash.clone(),
+                ..base(base_hash.clone(), Some(3))
+            };
+            let (restore, outcome) = snapshot_restore_decision(Some(&m), Some(3), &cas);
+            let want = kind.map(|kind| Restore {
+                kind,
+                rootfs_hash: good_hash.clone(),
+            });
+            assert_eq!(restore, want, "{id}, {base_hash:?}, {v2_hash:?}");
+            assert_eq!(outcome == "restored", kind.is_some());
+        }
         // Legacy unstamped → cold boot.
         let m = base(None, Some(3));
         assert_eq!(

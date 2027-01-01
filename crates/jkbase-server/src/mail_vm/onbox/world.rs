@@ -206,7 +206,7 @@ impl World {
     }
 
     pub(super) fn uid(&self, ip: &str) -> Option<u32> {
-        crate::vm_launch::mail_uid(&self.tap(ip)).ok()
+        crate::vm_launch::jail_uid(crate::vm_identity::VmRole::Mail, &self.tap(ip)).ok()
     }
 
     pub(super) fn tap_owner(&self, ip: &str) -> Option<u32> {
@@ -322,21 +322,26 @@ pub(super) fn clean(data: &Path) {
         data.join(OURS).exists(),
         "{data:?} is no run's of this test"
     );
-    // VMs first; the app VM of the probe is in no jail, but its command line names `data`.
+    // VMs first; one of the earlier kind by its command line, which names `data`.
     let _ = Command::new("pkill")
         .args(["-KILL", "-f"])
         .arg(format!("^{}/fc/firecracker", data.display()))
         .status();
-    let parent = Path::new("/sys/fs/cgroup/jkbase-mail");
-    let _ = std::fs::write(parent.join("cgroup.kill"), "1");
-    std::thread::sleep(Duration::from_secs(1));
-    for leaf in std::fs::read_dir(parent).into_iter().flatten().flatten() {
-        if leaf.path().is_dir() {
-            let _ = std::fs::remove_dir(leaf.path());
-        }
+    let parents = ["jkbase-mail", "jkbase-app", "jkbase-db"];
+    let parents = parents.map(|p| Path::new("/sys/fs/cgroup").join(p));
+    for parent in &parents {
+        let _ = std::fs::write(parent.join("cgroup.kill"), "1");
     }
-    if parent.exists() && std::fs::remove_dir(parent).is_err() {
-        println!("cleaning: {} stays", parent.display());
+    std::thread::sleep(Duration::from_secs(1));
+    for parent in &parents {
+        for leaf in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+            if leaf.path().is_dir() {
+                let _ = std::fs::remove_dir(leaf.path());
+            }
+        }
+        if parent.exists() && std::fs::remove_dir(parent).is_err() {
+            println!("cleaning: {} stays", parent.display());
+        }
     }
     // The website's VM of `off.rs`.
     for cgroup in ["jkbase-runtime/shop", "jkbase-runtime"] {

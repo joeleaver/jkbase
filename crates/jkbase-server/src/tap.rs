@@ -3,26 +3,31 @@
 //! guest cannot spoof another tenant's address.
 
 use crate::vm_identity::VmRole;
-use crate::vm_launch::mail_uid;
+use crate::vm_launch::{Kind, is_mail_uid, jail_uid};
 use anyhow::{Context, Result};
 use tracing::info;
 
 mod mail_fence;
 #[cfg(test)]
 mod mail_fence_onbox;
+mod owners;
+pub(crate) use owners::none_ownerless;
+use owners::{tap_owner, wanted};
 
-/// Bring up `tap_name` behind the fence for a VM of `role`. A TAP name is reused by whichever VM
-/// gets its slot next, so this must (re)assert everything a role's fence consists of.
-pub(crate) async fn setup_tap(tap_name: &str, role: VmRole) -> Result<()> {
+/// Bring up `tap_name` behind the fence for a VM of `role` that is started as `kind`. A TAP name is
+/// reused by whichever VM gets its slot next, so this must (re)assert everything a role's fence
+/// consists of, and whom the TAP belongs to ([`owners`]).
+pub(crate) async fn setup_tap(tap_name: &str, role: VmRole, kind: Kind) -> Result<()> {
     // A test's VM has none, as that takes root.
     #[cfg(test)]
     if tap_name.starts_with(crate::vm_test_host::NO_TAP) {
         return Ok(());
     }
+    let owner = wanted(tap_name, role, kind)?;
     match role {
         VmRole::App | VmRole::Db => {
             clear_of_mail(tap_name).await?;
-            fence_as_tenant(tap_name).await
+            fence_as_tenant(tap_name, owner).await
         }
         VmRole::Mail => fence_as_mail(tap_name).await,
     }
@@ -34,21 +39,10 @@ fn octet(tap: &str) -> Result<u8> {
     Ok(ip.rsplit('.').next().unwrap_or_default().parse()?)
 }
 
-/// The uid a TAP was made for, `None` if there is no such TAP or it was made for nobody.
-fn tap_owner(tap: &str) -> Option<u32> {
-    let owner = std::fs::read_to_string(format!("/sys/class/net/{tap}/owner")).ok()?;
-    parse_owner(&owner)
-}
-
-/// The kernel writes -1 for none.
-fn parse_owner(owner: &str) -> Option<u32> {
-    owner.trim().parse().ok()
-}
-
 /// What a mail VM left in this slot, removed before another role gets it. The TAP goes first, so
 /// that a mail VM that should be gone and isn't is cut off before its fence falls.
 async fn clear_of_mail(tap: &str) -> Result<()> {
-    let was_mail = tap_owner(tap).is_some();
+    let was_mail = tap_owner(tap).is_some_and(is_mail_uid);
     if was_mail {
         teardown_tap(tap).await?;
     }
@@ -67,12 +61,7 @@ pub(crate) async fn teardown_mail_slot(tap: &str) -> Result<()> {
 /// Firecracker runs as, and comes up only behind the whole fence.
 async fn fence_as_mail(tap: &str) -> Result<()> {
     teardown_tap(tap).await?;
-    let uid = mail_uid(tap)?.to_string();
-    run_cmd(
-        "ip",
-        &["tuntap", "add", "dev", tap, "mode", "tap", "user", &uid],
-    )
-    .await?;
+    make_tap(tap, jail_uid(VmRole::Mail, tap)?).await?;
     join_bridge(tap).await?;
     pin_source(tap).await?;
     assert_mail_fence(tap).await?;
@@ -82,7 +71,7 @@ async fn fence_as_mail(tap: &str) -> Result<()> {
 /// Make sure of the mail fence around `tap`, and that the TAP is the slot's mail VM's. `Ok(true)`
 /// if something of the fence was missing.
 pub(crate) async fn assert_mail_fence(tap: &str) -> Result<bool> {
-    let (owner, uid) = (tap_owner(tap), mail_uid(tap)?);
+    let (owner, uid) = (tap_owner(tap), jail_uid(VmRole::Mail, tap)?);
     anyhow::ensure!(
         owner == Some(uid),
         "{tap} belongs to {owner:?}, not to uid {uid}"
@@ -90,20 +79,21 @@ pub(crate) async fn assert_mail_fence(tap: &str) -> Result<bool> {
     mail_fence::put_up(octet(tap)?).await
 }
 
-/// The fence around any untrusted guest: isolated from every other port at L2, no IPv6, and pinned
-/// to its own MAC and address.
-async fn fence_as_tenant(tap_name: &str) -> Result<()> {
-    let exists = tokio::process::Command::new("ip")
-        .args(["link", "show", tap_name])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .await?
-        .success();
+/// Make `tap`, which only `uid` and who may configure the network can open.
+async fn make_tap(tap: &str, uid: u32) -> Result<()> {
+    let uid = uid.to_string();
+    let add = ["tuntap", "add", "dev", tap, "mode", "tap", "user", &uid];
+    run_cmd("ip", &add).await?;
+    info!(%tap, %uid, "tap device created");
+    Ok(())
+}
 
-    if !exists {
-        run_cmd("ip", &["tuntap", "add", "dev", tap_name, "mode", "tap"]).await?;
-        info!(tap_name, "tap device created");
+/// The fence around any untrusted guest: isolated from every other port at L2, no IPv6, and pinned
+/// to its own MAC and address. The TAP is made anew unless it is there and belongs to `owner`.
+async fn fence_as_tenant(tap_name: &str, owner: u32) -> Result<()> {
+    if tap_owner(tap_name) != Some(owner) {
+        teardown_tap(tap_name).await?;
+        make_tap(tap_name, owner).await?;
     }
 
     // (Re)assert master + isolation + IPv6-off UNCONDITIONALLY — not only on fresh
@@ -366,9 +356,7 @@ mod source_guard_tests {
     }
 
     #[test]
-    fn a_tap_made_for_nobody_has_no_owner() {
-        assert_eq!(super::parse_owner("-1\n"), None);
-        assert_eq!(super::parse_owner("200007\n"), Some(200_007));
+    fn a_slot_has_an_octet() {
         assert_eq!(super::octet("tap5").unwrap(), 7);
         assert!(super::octet("eth0").is_err());
     }
@@ -415,10 +403,10 @@ mod tests {
             .expect("a namespace of its own");
         let (_, mac) = tap_identity("tap0").unwrap();
         for tap in ["tap0", "tap1"] {
-            setup_tap(tap, VmRole::App).await.unwrap();
+            setup_tap(tap, VmRole::App, Kind::Current).await.unwrap();
         }
         assert_eq!(pinned_to(&mac).await, ["tap0"]);
-        setup_tap("tap0", VmRole::Db).await.unwrap();
+        setup_tap("tap0", VmRole::Db, Kind::Current).await.unwrap();
         assert_eq!(pinned_to(&mac).await, ["tap0"], "used again");
 
         let del = ["fdb", "del", &mac, "dev", "tap0", "master"];
@@ -431,7 +419,17 @@ mod tests {
         assert!(pinned_to(&mac).await.is_empty(), "it goes with the TAP");
         assert!(pin_survivor("tap0").await.is_err(), "no such TAP");
         assert!(pin_survivor("jktap0").await.is_err(), "no slot of ours");
-        setup_tap("tap0", VmRole::App).await.unwrap();
+        setup_tap("tap0", VmRole::App, Kind::Current).await.unwrap();
         assert_eq!(pinned_to(&mac).await, ["tap0"], "made anew");
+
+        // Whose it is goes with the VM's kind.
+        assert_eq!(tap_owner("tap0"), Some(210_002));
+        setup_tap("tap0", VmRole::App, Kind::Earlier).await.unwrap();
+        let own = Some(crate::vm_launch::earlier::known_ids().0);
+        assert_eq!(tap_owner("tap0"), own);
+        let of_nobody = ["tuntap", "add", "dev", "tap2", "mode", "tap"];
+        run_cmd("ip", &of_nobody).await.unwrap();
+        none_ownerless().await.unwrap();
+        assert!(teardown_tap("tap2").await.is_ok() && tap_owner("tap0") == own);
     }
 }

@@ -18,7 +18,7 @@ use tracing::error;
 
 /// The steps of [`put_path_right`]. A trait for the tests, which have no devices.
 pub(crate) trait Jail {
-    /// Whether there is, or may be, a node at all: not for a VM that is never jailed.
+    /// Whether there is, or may be, a node at all.
     fn is_jailed(&self) -> bool;
     /// The loop of its disk that the VM is on. `None` if it has none open, or isn't known.
     fn on(&mut self) -> Result<Option<PathBuf>>;
@@ -80,7 +80,8 @@ pub(crate) struct JailOf<'a> {
 
 impl Jail for JailOf<'_> {
     fn is_jailed(&self) -> bool {
-        Launcher::is_jailed(self.id)
+        // Without a VM there may still be a jail of one.
+        self.running.is_none_or(|r| r.drive.is_jailed())
     }
 
     fn on(&mut self) -> Result<Option<PathBuf>> {

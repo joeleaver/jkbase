@@ -172,6 +172,8 @@ pub(crate) struct PlatformState {
     pub(crate) vm_ends: VmEnds,
     pub(crate) store: Store,
     pub(crate) firecracker_bin: PathBuf,
+    /// The operator's switch `--earlier-launch` ([`crate::vm_launch::Launcher::starts_as`]).
+    pub(crate) earlier_launch: bool,
     pub(crate) kernel_path: PathBuf,
     /// The content-addressed base rootfs every VM boots from: `base-rootfs/<hash>.ext4`,
     /// an IMMUTABLE blob. A redeploy that ships a new agent mints a new hash/blob next to
@@ -241,6 +243,7 @@ impl PlatformState {
             wake_failures: HashMap::new(),
             store,
             firecracker_bin: PathBuf::from("/nonexistent/firecracker"),
+            earlier_launch: false,
             kernel_path: PathBuf::from("/nonexistent/vmlinux"),
             base_rootfs_path: PathBuf::from("/nonexistent/rootfs"),
             base_rootfs_hash: "c".repeat(64),

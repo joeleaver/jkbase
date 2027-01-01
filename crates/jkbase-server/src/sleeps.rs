@@ -19,6 +19,7 @@ use crate::handoff::{self, HandoffRecord};
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::routes::route_hosts;
 use crate::vm_identity;
+use crate::vm_launch::Kind;
 use crate::vm_lock::VmGuard;
 use anyhow::{Context, Result, bail};
 use jkbase_common::vm_paths;
@@ -114,6 +115,10 @@ pub(crate) struct Sleeps {
     /// Instead of the host's: whether there is room for a snapshot in RAM.
     #[cfg(test)]
     room_in_test: Option<bool>,
+    /// Instead of the VM's own: whether it is of the earlier kind. What stands in for a Firecracker can't
+    /// say.
+    #[cfg(test)]
+    pub(crate) earlier_in_test: Option<bool>,
     /// Instead of the disk's own: the copy every sleep finds on it.
     #[cfg(test)]
     pub(crate) copied_in_test: Option<Arc<dyn crate::disk_sleep::Copied>>,
@@ -145,6 +150,15 @@ impl Sleeps {
             return room.then(Room::unchecked);
         }
         Room::reserve(mem_mib)
+    }
+
+    /// Whether `vm` is one that an earlier release started, or that was started as it did.
+    pub(crate) fn is_of_earlier_kind(&self, vm: &VmInstance) -> bool {
+        #[cfg(test)]
+        if let Some(earlier) = self.earlier_in_test {
+            return earlier;
+        }
+        Kind::of(vm) == Kind::Earlier
     }
 
     /// The VM `id` is wanted. Nothing happens if it isn't falling asleep, or no longer has a choice.
@@ -334,10 +348,11 @@ pub(crate) async fn take_snapshot(
                 disk.switch(vm, calls).await?;
                 calls.check()?;
             }
-            // A jailed one can't open a file of ours.
-            let Some(room) = room.filter(|_| !vm.is_jailed()) else {
-                if !vm.is_jailed() {
-                    warn!(project = %vm.id, "too little free memory to snapshot into; writing to the disk");
+            let in_ram = vm.takes_ram_snapshot();
+            let Some(room) = room.filter(|_| in_ram) else {
+                // A mail VM's jail never has RAM for it.
+                if in_ram || vm_identity::split_vm_id(&vm.id).1 != vm_identity::VmRole::Mail {
+                    warn!(project = %vm.id, in_ram, "no free memory to snapshot into; writing to the disk");
                 }
                 vm.snapshot_into_dir(dir).await?;
                 return Ok(None);

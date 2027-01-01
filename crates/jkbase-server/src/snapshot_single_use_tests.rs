@@ -71,7 +71,7 @@ async fn a_wake_dropped_after_consuming_never_lets_the_snapshot_restore_again() 
 
     let next = plan(&store, &root, &cas);
     assert!(next.consumed.is_none());
-    assert_eq!((next.restore_hash, next.outcome), (None, "coldboot_fresh"));
+    assert_eq!((next.restore, next.outcome), (None, "coldboot_fresh"));
 }
 
 /// A cold boot consumes the record too: a snapshot that was not restorable this time (here the
@@ -84,10 +84,7 @@ async fn a_cold_boot_consumes_the_snapshot() {
 
     let grown = take_restore_plan(&store, "p", &root, Some(3), &cas, true).unwrap();
     assert!(grown.consumed.is_some());
-    assert_eq!(
-        (grown.restore_hash, grown.outcome),
-        (None, "skipped_disk_grown")
-    );
+    assert_eq!((grown.restore, grown.outcome), (None, "skipped_disk_grown"));
     assert_eq!(plan(&store, &root, &cas).outcome, "coldboot_fresh");
 }
 
@@ -184,7 +181,7 @@ async fn crash_after_resume_then_reconcile_cold_boots() {
     let plat = platform.lock().await;
     assert_eq!(plat.vm_states.get("p"), Some(&VmLifecycle::Hibernated));
     let next = plan(&plat.store, &root, &cas);
-    assert_eq!((next.restore_hash, next.outcome), (None, "coldboot_fresh"));
+    assert_eq!((next.restore, next.outcome), (None, "coldboot_fresh"));
 }
 
 /// Records an older binary wrote in the in-place layout are retired at boot (with their files):

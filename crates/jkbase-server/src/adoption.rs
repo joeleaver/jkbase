@@ -1,20 +1,39 @@
-//! VM re-adoption (zero-bounce §6b): on boot, verify every runtime Firecracker that survived the
-//! previous process, re-adopt the live ones (fresh disk fence, no detach, rebuilt routing) and reap
-//! the rest. A survivor is trusted only when its pid, start time and API-socket peer all agree.
+//! VM re-adoption (zero-bounce §6b): at a server's start, every VM that outlived the last one is taken
+//! over if it is allowed to run and provably ours (fresh disk fence, no detach, rebuilt routing), and
+//! ended otherwise. All roles and both kinds ([`crate::vm_launch::Kind`]) come through here, side by side.
+//!
+//! What is found says only which VMs to look at. Which process is the VM is in the host's own record of
+//! it, so one that merely calls itself a VM costs that VM nothing.
 
-use crate::agent_client::{agent_alive, agent_protocol_version};
+use crate::agent_client::{agent_answers, agent_protocol_version};
 use crate::ha_lease::DISK_LEASE_TTL;
+use crate::handoff::{self, HandoffRecord};
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::routes::register_routes;
-use crate::vm_launch::Launcher;
-use crate::{handoff, rootfs_cas, vm_identity};
+use crate::tap::{assert_mail_fence, pin_survivor};
+use crate::vm_end::{cut_off, end_vm};
+use crate::vm_identity::{self, VmRole, split_vm_id, vm_id};
+use crate::vm_launch::{Launcher, earlier};
+use crate::vm_lock::VmGuard;
+use crate::{mail_vm, rootfs_cas};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use futures_util::future::join_all;
+use jkbase_common::{AGENT_PROTOCOL_VERSION, vm_paths};
+use jkbase_control::store::Store;
+use jkbase_orch::vm::FcProcess;
 use jkbase_proxy::DomainMap;
-use jkbase_substrate::{DataDiskProvider, Lease, SubstrateError};
+use jkbase_substrate::SubstrateError;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
-use tracing::{info, warn};
+use tokio::task::JoinSet;
+use tracing::{error, info, warn};
+
+/// What a server's start gives those it ends, together. Only one that hangs takes longer, and is
+/// seen to beside everything else.
+const REAP_PATIENCE: Duration = Duration::from_secs(5);
 
 /// Process start time (jiffies since boot) from field 22 of `/proc/<pid>/stat`, or `None` if
 /// gone/unparseable. (Mirrors the substrate/orch helpers; main can't reach those privates.)
@@ -59,238 +78,221 @@ pub(crate) fn socket_peer_pid(socket_path: &Path) -> Option<u32> {
     Some(cred.pid as u32)
 }
 
-/// SIGKILL a non-survivor runtime Firecracker by exact pid and confirm its death (bounded).
-/// The holder record is deliberately LEFT in place so a later cold-boot's `attach_rwo` runs
-/// its fail-CLOSED preempt; deleting it would make `attach_rwo` fail-OPEN. The caller removes
-/// only `handoff.json`.
-///
-/// TOCTOU-guarded: only kills if `fc_pid` is STILL the firecracker serving `expected_sock` — the
-/// FC could have exited during the seconds of verification between enumeration and here, and its
-/// pid been recycled to an unrelated process; a bare-pid SIGKILL would then hit a bystander.
-pub(crate) async fn reap_runtime_fc(fc_pid: u32, expected_sock: &Path) {
-    let sock_bytes = expected_sock.to_string_lossy().into_owned().into_bytes();
-    let still_ours = std::fs::read(format!("/proc/{fc_pid}/cmdline"))
-        .map(|raw| {
-            raw.split(|b| *b == 0)
-                .any(|arg| arg == sock_bytes.as_slice())
-        })
-        .unwrap_or(false);
-    if !still_ours {
-        warn!(%fc_pid, sock = %expected_sock.display(),
-            "VM re-adoption: pid is no longer the FC for this api-sock (exited/recycled); not killing");
-        return;
-    }
-    warn!(%fc_pid, "VM re-adoption: reaping non-survivor runtime Firecracker");
-    let _ = std::process::Command::new("kill")
-        .arg("-KILL")
-        .arg(fc_pid.to_string())
-        .status();
-    // Confirm death so a slow exit can't still be mapping a data loop when a cold-boot reopens
-    // it. /proc-existence is enough here (a fresh-killed pid won't be recycled in this window).
-    for _ in 0..60 {
-        if !Path::new(&format!("/proc/{fc_pid}")).exists() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    warn!(%fc_pid, "reaped runtime FC did not exit within 3s");
-}
-
-/// Reap a survivor. A mail VM is reaped by whoever asked for its adoption, once this has said
-/// [`AdoptOutcome::Reaped`]: it may take long, and a server's start doesn't wait for it.
-async fn reap_survivor(id: &str, fc_pid: u32, sock: &Path) {
-    match vm_identity::split_vm_id(id).1 {
-        vm_identity::VmRole::App | vm_identity::VmRole::Db => reap_runtime_fc(fc_pid, sock).await,
-        vm_identity::VmRole::Mail => {}
-    }
-}
-
-/// Outcome of evaluating one surviving runtime Firecracker.
-pub(crate) enum AdoptOutcome {
+enum Outcome {
     Adopted,
-    Reaped,
-    /// A second live `jkbase-server` legitimately holds the disk (`LeaseHeld`) — we refuse this
-    /// project and leave the survivor UNTOUCHED (never kill a live peer's VM). Single-host: a
-    /// misconfiguration for an operator to resolve; we don't abort the whole startup over it.
-    SkippedPeerOwned,
+    /// A second live `jkbase-server` legitimately holds the disk (`LeaseHeld`): we refuse this project
+    /// and leave the survivor UNTOUCHED (never kill a live peer's VM). Single-host: a misconfiguration
+    /// for an operator to resolve; we don't abort the whole startup over it.
+    PeerOwned,
 }
 
-/// VM re-adoption (§4/§5/§6b): verify every runtime Firecracker that SURVIVED the prior
-/// `jkbase-server`, re-adopt the live ones (re-acquire the lease at a fresh epoch, re-fence the
-/// disk WITHOUT detaching, rebuild `vms`/`vm_states`/`routing`) and reap the rest. Runs ONCE at
-/// startup, AFTER `PlatformState` is built and BEFORE the proxy binds or any wake-capable loop
-/// (scheduler/idle/wake) runs. Replaces the old blunt `pkill -9 firecracker` boot reaper.
-pub(crate) async fn adopt_or_reap_runtime_vms(
+/// Runs ONCE at startup, AFTER `PlatformState` is built and BEFORE the proxy binds, a slot is freed or
+/// any wake-capable loop (scheduler/idle/wake) runs.
+pub(crate) async fn adopt_or_reap(
     platform: &Arc<Mutex<PlatformState>>,
     routing: &jkbase_proxy::RoutingTable,
     domain_map: &DomainMap,
 ) {
-    let (runtime_dir, data_disk, lease, host_id) = {
+    let (launcher, runtime_dir, store) = {
+        let plat = platform.lock().await;
+        let run = plat.data_dir.join("run");
+        (Launcher::of(&plat), run, plat.store.clone())
+    };
+    let mut vms = Vec::new();
+    for id in left_over(&launcher, &runtime_dir, &store).await {
+        match platform.lock().await.vm_locks.try_lock(&id) {
+            Some(vm) => vms.push(vm),
+            None => error!(vm = %id, "VM busy at the server's start; left to whoever has it"),
+        }
+    }
+    if vms.is_empty() {
+        return;
+    }
+    info!(
+        count = vms.len(),
+        "VM re-adoption: examining what the last server left"
+    );
+    // A guest that is gone is asked for seconds: all at once.
+    let examined = join_all(vms.into_iter().map(async |vm| {
+        let rec = examine(platform, vm.id()).await;
+        (vm, rec)
+    }));
+    let (mut adopted, mut skipped, mut ended) = (0usize, 0usize, JoinSet::new());
+    for (vm, rec) in examined.await {
+        let outcome = match rec {
+            Ok(rec) => finish_adoption(platform, routing, domain_map, vm.id(), rec).await,
+            Err(e) => Err(e),
+        };
+        match outcome {
+            Ok(Outcome::Adopted) => adopted += 1,
+            Ok(Outcome::PeerOwned) => skipped += 1,
+            Err(e) => {
+                warn!(vm = %vm.id(), why = %format!("{e:#}"), "VM not re-adopted; ending it, the next one boots cold");
+                let platform = platform.clone();
+                ended.spawn(async move { end(&platform, vm).await });
+            }
+        }
+    }
+    info!(
+        adopted,
+        ended = ended.len(),
+        skipped,
+        "VM re-adoption complete"
+    );
+    let all = async { while ended.join_next().await.is_some() {} };
+    if tokio::time::timeout(REAP_PATIENCE, all).await.is_err() {
+        warn!("a VM of the last server doesn't die; the start goes on");
+        ended.detach_all();
+    }
+}
+
+/// The VMs something is left of, of either kind: by their jails, and by the command lines.
+async fn left_over(launcher: &Launcher, runtime_dir: &Path, store: &Store) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    for role in VmRole::ALL {
+        match launcher.jails(*role) {
+            Ok(projects) => ids.extend(projects.iter().map(|p| vm_id(p, *role))),
+            // Each wake reaps before it boots, and an orphan's slot isn't freed before a reap.
+            // Till then one that survived must reach nothing: no record says it may run.
+            Err(e) => {
+                error!(?role, error = %e, "jails can't be listed; all VMs of the role are cut off");
+                cut_off_all(store, *role).await;
+            }
+        }
+    }
+    for (pid, sock) in rootfs_cas::list_runtime_firecrackers(runtime_dir) {
+        // One that can't be told is looked at, and then neither adopted nor taken for gone.
+        if !earlier::is_one(Path::new("/proc"), pid).unwrap_or(true) {
+            warn!(pid, "a process that calls itself a VM isn't one");
+            continue;
+        }
+        let id = sock.parent().and_then(|p| p.file_name());
+        ids.extend(id.map(|id| id.to_string_lossy().into_owned()));
+    }
+    ids
+}
+
+/// Every VM of `role` with a slot on record.
+async fn cut_off_all(store: &Store, role: VmRole) {
+    let slots = match store.list_vm_allocations() {
+        Ok(slots) => slots,
+        Err(e) => return error!(error = %e, "nor can their slots; such VMs may be running"),
+    };
+    for slot in slots {
+        if split_vm_id(&slot.project_id).1 == role {
+            cut_off(store, &slot.project_id).await;
+        }
+    }
+}
+
+/// End the one `vm` is the lock of.
+async fn end(platform: &Mutex<PlatformState>, vm: VmGuard) {
+    let id = vm.id();
+    note_recorded(platform, id).await;
+    let ended = match split_vm_id(id).1 {
+        VmRole::App | VmRole::Db => end_vm(platform, &vm, None).await,
+        VmRole::Mail => mail_vm::down(platform, &vm).await,
+    };
+    if let Err(e) = ended {
+        error!(vm = %id, error = %format!("{e:#}"), "a VM of the last server isn't over");
+    }
+}
+
+/// The process on record, if it still is the VM's, is one whose death has to be proven, whatever its
+/// command line says by now.
+async fn note_recorded(platform: &Mutex<PlatformState>, id: &str) {
+    let mut plat = platform.lock().await;
+    let Some(rec) = handoff::read_strict(&vm_paths::run(&plat.data_dir, id), id) else {
+        return;
+    };
+    let fc = FcProcess {
+        pid: rec.fc_pid,
+        starttime: rec.fc_starttime,
+    };
+    let is_its = matches!(Launcher::of(&plat).kind_of(id, fc.pid), Ok(Some(_)));
+    if is_its && proc_alive_at(fc.pid, fc.starttime) {
+        plat.fc_stopping.insert(id.to_string(), fc);
+    }
+}
+
+/// Everything that must hold before a survivor counts as this project's running VM, and its record. What
+/// it runs as, [`Launcher::adopt`] checks after this.
+async fn examine(platform: &Mutex<PlatformState>, id: &str) -> Result<HandoffRecord> {
+    let (project, role) = split_vm_id(id);
+    let (rec, slot) = {
+        let plat = platform.lock().await;
+        match role {
+            VmRole::App | VmRole::Db => {}
+            VmRole::Mail => mail_vm::may_run(&plat, project)?,
+        }
+        // None: a crash between spawn and record, or a VM that was being stopped.
+        let rec = handoff::read_strict(&vm_paths::run(&plat.data_dir, id), id)
+            .context("no valid record of it")?;
+        (rec, plat.store.get_vm_allocation(id)?)
+    };
+    let slot = slot.context("it has no slot")?;
+    ensure!(
+        (&slot.tap_device, &slot.ip) == (&rec.tap, &rec.ip),
+        "its slot is another one now"
+    );
+    ensure!(
+        proc_alive_at(rec.fc_pid, rec.fc_starttime),
+        "its process is gone"
+    );
+    match role {
+        VmRole::App | VmRole::Db => pin_survivor(&rec.tap).await.context("its MAC's pin")?,
+        VmRole::Mail => drop(assert_mail_fence(&rec.tap).await.context("its fence")?),
+    }
+    // The AGENT, not the API socket, which a *paused* Firecracker still answers.
+    ensure!(agent_answers(&rec.ip).await, "its agent doesn't answer");
+    let version = agent_protocol_version(&rec.ip).await;
+    let speaks_ours = match role {
+        // An agent without the header is older than it, and compatible.
+        VmRole::App | VmRole::Db => version.is_none_or(|v| v == AGENT_PROTOCOL_VERSION),
+        VmRole::Mail => version == Some(AGENT_PROTOCOL_VERSION),
+    };
+    ensure!(speaks_ours, "its agent is of another version");
+    Ok(rec)
+}
+
+/// Re-fence + commit a VERIFIED survivor. `Err`: it is to be ended, and a disk token it still has is in
+/// `disk_tokens`.
+async fn finish_adoption(
+    platform: &Arc<Mutex<PlatformState>>,
+    routing: &jkbase_proxy::RoutingTable,
+    domain_map: &DomainMap,
+    id: &str,
+    mut rec: HandoffRecord,
+) -> Result<Outcome> {
+    let (launcher, runtime_dir, data_disk, lease, host_id) = {
         let plat = platform.lock().await;
         (
-            plat.data_dir.join("run"),
+            Launcher::of(&plat),
+            vm_paths::run(&plat.data_dir, id),
             plat.data_disk.clone(),
             plat.lease.clone(),
             plat.host_id.clone(),
         )
     };
-    let fcs = rootfs_cas::list_runtime_firecrackers(&runtime_dir);
-    if fcs.is_empty() {
-        return;
-    }
-    info!(
-        count = fcs.len(),
-        "VM re-adoption: examining surviving runtime Firecrackers"
-    );
-    let (mut adopted, mut reaped, mut skipped) = (0usize, 0usize, 0usize);
-    for (fc_pid, sock) in fcs {
-        let Some(id) = sock
-            .parent()
-            .and_then(|p| p.file_name())
-            .map(|s| s.to_string_lossy().into_owned())
-        else {
-            warn!(%fc_pid, sock = %sock.display(), "re-adoption: cannot derive project id; reaping");
-            reap_runtime_fc(fc_pid, &sock).await;
-            reaped += 1;
-            continue;
-        };
-        match adopt_one_survivor(
-            platform,
-            routing,
-            domain_map,
-            &runtime_dir,
-            &data_disk,
-            &lease,
-            &host_id,
-            &id,
-            fc_pid,
-            &sock,
-        )
-        .await
-        {
-            AdoptOutcome::Adopted => adopted += 1,
-            AdoptOutcome::Reaped => reaped += 1,
-            AdoptOutcome::SkippedPeerOwned => skipped += 1,
-        }
-    }
-    info!(adopted, reaped, skipped, "VM re-adoption complete");
-}
-
-/// Evaluate + (re-)adopt or reap a single surviving runtime Firecracker `fc_pid` for `id`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn adopt_one_survivor(
-    platform: &Arc<Mutex<PlatformState>>,
-    routing: &jkbase_proxy::RoutingTable,
-    domain_map: &DomainMap,
-    runtime_dir: &Path,
-    data_disk: &Arc<dyn DataDiskProvider>,
-    lease: &Arc<dyn Lease>,
-    host_id: &str,
-    id: &str,
-    fc_pid: u32,
-    sock: &Path,
-) -> AdoptOutcome {
-    // (1) Strict handoff. No valid record ⇒ a true orphan (crash between spawn and
-    // handoff-write) ⇒ reap; delete only handoff.json (NOT the holder — leave the
-    // fail-closed preempt for a later attach_rwo).
-    let Some(rec) = handoff::read_strict(runtime_dir, id) else {
-        warn!(project = %id, %fc_pid, "re-adoption: no valid handoff (orphan); reaping");
-        reap_runtime_fc(fc_pid, sock).await;
-        handoff::remove(runtime_dir, id);
-        return AdoptOutcome::Reaped;
-    };
-
-    // (2) Verify SURVIVOR. Each check is fail-closed → reap on any miss.
-    let reap = |why: &'static str| {
-        warn!(project = %id, %fc_pid, reason = why, "re-adoption: not a survivor; reaping + cold-boot on next request");
-    };
-    if rec.fc_pid != fc_pid {
-        reap("handoff pid mismatch");
-    } else if !proc_alive_at(fc_pid, rec.fc_starttime) {
-        reap("pid not alive at recorded start time");
-    } else if socket_peer_pid(sock) != Some(fc_pid) {
-        reap("api-sock SO_PEERCRED peer != fc_pid");
-    } else if !agent_alive(&rec.ip).await {
-        // The AGENT HTTP layer — NOT the bare FC api-sock, which a *paused* FC still answers
-        // (the paused-FC-resurrection hole). A real survivor has a live, serving guest.
-        reap("agent HTTP layer not answering");
-    } else if matches!(agent_protocol_version(&rec.ip).await, Some(v) if v != jkbase_common::AGENT_PROTOCOL_VERSION)
-    {
-        // Agent-protocol skew: force-recycle (reap → cold-boot on the NEW agent) rather than
-        // keep talking the old wire format. Absent header ⇒ compatible (pre-versioning agent).
-        reap("agent protocol version skew");
-    } else if let Err(e) = crate::tap::pin_survivor(&rec.tap).await {
-        warn!(project = %id, tap = %rec.tap, error = %e, "re-adoption: MAC not pinned");
-        reap("its MAC can't be pinned to its bridge port");
-    } else {
-        // All checks passed — proceed to adopt below.
-        return finish_adoption(
-            platform,
-            routing,
-            domain_map,
-            runtime_dir,
-            data_disk,
-            lease,
-            host_id,
-            id,
-            fc_pid,
-            rec,
-        )
-        .await;
-    }
-    // Any verification miss fell through to here.
-    reap_runtime_fc(fc_pid, sock).await;
-    handoff::remove(runtime_dir, id);
-    AdoptOutcome::Reaped
-}
-
-/// Re-fence + commit a VERIFIED survivor. Split out so the verification arm stays readable.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn finish_adoption(
-    platform: &Arc<Mutex<PlatformState>>,
-    routing: &jkbase_proxy::RoutingTable,
-    domain_map: &DomainMap,
-    runtime_dir: &Path,
-    data_disk: &Arc<dyn DataDiskProvider>,
-    lease: &Arc<dyn Lease>,
-    host_id: &str,
-    id: &str,
-    fc_pid: u32,
-    mut rec: handoff::HandoffRecord,
-) -> AdoptOutcome {
-    let sock = runtime_dir.join(id).join("firecracker.sock");
-    let launcher = Launcher::of(&*platform.lock().await);
-    let vm = match launcher.adopt(id, &rec.tap, fc_pid, rec.fc_starttime) {
-        Ok(vm) => vm,
-        Err(e) => {
-            tracing::warn!(project = %id, error = %format!("{e:#}"), "re-adoption: refused; reaping");
-            reap_survivor(id, fc_pid, &sock).await;
-            handoff::remove(runtime_dir, id);
-            return AdoptOutcome::Reaped;
-        }
-    };
+    let fc_pid = rec.fc_pid;
+    let vm = launcher.adopt(id, &rec.tap, fc_pid, rec.fc_starttime)?;
     // (3) Re-fence the data disk WITHOUT detaching — only for projects that have one. The old
     // process's flock released on its exit, so acquire wins at a fresh (higher) epoch.
     let token = if let Some(recorded) = rec.loop_dev.clone() {
         let loop_dev = crate::disk_recovery::loop_of(data_disk.as_ref(), id, fc_pid, &recorded);
         rec.loop_dev = Some(loop_dev.clone());
-        let token = match lease.acquire(id, host_id, DISK_LEASE_TTL).await {
+        let token = match lease.acquire(id, &host_id, DISK_LEASE_TTL).await {
             Ok(t) => t,
             Err(SubstrateError::LeaseHeld { .. }) => {
                 // §5.1: a second live server owns the disk. Do NOT adopt and do NOT kill the
                 // survivor — refuse this project loudly and move on (never one instance "fixing"
                 // a misconfig by SIGKILLing the other's tenant VM).
-                tracing::error!(project = %id,
+                error!(project = %id,
                     "re-adoption: data-disk lease is HELD by another live jkbase-server — refusing \
                      this project and leaving its VM untouched (resolve the duplicate server)");
-                return AdoptOutcome::SkippedPeerOwned;
+                return Ok(Outcome::PeerOwned);
             }
-            Err(e) => {
-                tracing::warn!(project = %id, error = %e, "re-adoption: lease acquire failed; reaping");
-                reap_survivor(id, fc_pid, &sock).await;
-                handoff::remove(runtime_dir, id);
-                return AdoptOutcome::Reaped;
-            }
+            Err(e) => return Err(anyhow!(e).context("the lease on its disk")),
         };
         // adopt_writer re-pins the holder at the fresh epoch + verified writer, fail-closed
         // (fresh kernel loop-backing read + fc_pid fd proof + starttime pin). On ANY doubt,
@@ -300,12 +302,8 @@ pub(crate) async fn finish_adoption(
             .adopt_writer(id, &token, &loop_dev, fc_pid, rec.fc_starttime)
             .await
         {
-            tracing::warn!(project = %id, error = %e,
-                "re-adoption: adopt_writer failed; releasing lease + reaping for cold boot");
             let _ = lease.release(&token).await;
-            reap_survivor(id, fc_pid, &sock).await;
-            handoff::remove(runtime_dir, id);
-            return AdoptOutcome::Reaped;
+            return Err(anyhow!(e).context("its disk"));
         }
         Some(token)
     } else {
@@ -313,42 +311,25 @@ pub(crate) async fn finish_adoption(
     };
 
     // (4) Commit under the platform lock. Re-validate the project still exists (a delete could
-    // have landed via the control API). If gone: kill the FC + release/detach AWAITED, reap.
-    let (base_pid, vm_role) = vm_identity::split_vm_id(id);
+    // have landed via the control API).
+    let (base_pid, vm_role) = split_vm_id(id);
     let over_quota;
     let generation;
     {
         let mut plat = platform.lock().await;
+        if let Some(token) = &token {
+            plat.disk_tokens.insert(id.to_string(), token.clone());
+        }
         // A survivor's rendered id may be a DB VM (`{base}.db`): its BASE project is what every
         // store/quota/domain read is about (the DB VM has no project row of its own). Per-VM state
         // (maps, lease, disk) stays keyed by the rendered `id`.
         if plat.store.get_project(base_pid).ok().flatten().is_none() {
-            match vm_role {
-                vm_identity::VmRole::App | vm_identity::VmRole::Db => {}
-                vm_identity::VmRole::Mail => {
-                    // For whoever reaps it: [`reap_survivor`].
-                    plat.disk_tokens.extend(token.map(|t| (id.to_string(), t)));
-                    return AdoptOutcome::Reaped;
-                }
-            }
-            drop(plat);
-            let mut vm = vm;
-            let _ = vm.stop().await; // synchronous-to-death before detaching the disk
-            if let Some(token) = token {
-                let _ = data_disk.detach(id).await;
-                let _ = lease.release(&token).await;
-            }
-            handoff::remove(runtime_dir, id);
-            warn!(project = %id, "re-adoption: project was deleted; reaped");
-            return AdoptOutcome::Reaped;
+            bail!("its project was deleted");
         }
         over_quota = plat
             .store
             .bandwidth_block(base_pid, jkbase_control::auth::timestamp())
             .is_ok_and(|block| block.is_some());
-        if let Some(token) = &token {
-            plat.disk_tokens.insert(id.to_string(), token.clone());
-        }
         plat.vms.insert(id.to_string(), vm);
         plat.vm_states.insert(id.to_string(), VmLifecycle::Running);
         plat.vm_incarnations.commit(id);
@@ -362,7 +343,7 @@ pub(crate) async fn finish_adoption(
     // consistent with disk_tokens (pid/starttime unchanged — same FC; loop_dev is the loop found above).
     let mut rec2 = rec;
     rec2.lease_epoch = token.as_ref().map(|t| t.epoch);
-    let _ = handoff::write(runtime_dir, id, &rec2);
+    let _ = handoff::write(&runtime_dir, id, &rec2);
 
     // (5) Route — UNLESS its role is never proxy-routed (a DB VM; reached host-mediated) or the
     // project is over quota (§10): then leave it unrouted so it isn't served; the next
@@ -379,5 +360,5 @@ pub(crate) async fn finish_adoption(
         }
     }
     info!(project = %id, %fc_pid, ip = %rec2.ip, "VM re-adopted (no bounce)");
-    AdoptOutcome::Adopted
+    Ok(Outcome::Adopted)
 }

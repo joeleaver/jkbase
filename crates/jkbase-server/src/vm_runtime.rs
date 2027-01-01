@@ -1,8 +1,7 @@
 //! Steps shared by every path that commits a VM to Running (deploy, wake, adoption) or reaps one:
-//! the re-adoption handoff record, the bounded start, and the per-project FC reaper.
+//! the re-adoption handoff record, the bounded start, and when a process is gone.
 
 use crate::adoption::proc_starttime;
-use crate::vm_identity::VmRole;
 use crate::vm_launch::Launcher;
 use crate::{handoff, vm_identity};
 use jkbase_control::store::VmAllocation;
@@ -77,61 +76,6 @@ pub(crate) async fn started(
         return Err(e.context(alive));
     }
     Err(e)
-}
-
-/// Kill any Firecracker process still running for `project_id` and confirm it is gone. `Err`
-/// if `pkill` itself failed (bad pattern, no permission) or a matching process survived the
-/// wait — a caller about to free the VM's disk or IP must not treat the VM as dead then.
-pub(crate) async fn reap_firecracker(project_id: &str) -> Result<(), String> {
-    // A jailed one's command line has no such path, so it would be called gone while it runs.
-    match vm_identity::split_vm_id(project_id).1 {
-        VmRole::App | VmRole::Db => {}
-        VmRole::Mail => return Err(format!("{project_id} is jailed; reap its jail")),
-    }
-    // Anchor to the EXACT api-sock path segment (/<id>/firecracker.sock), not an unanchored
-    // `firecracker.*<id>` substring of the whole cmdline: project ids are user-chosen slugs
-    // ([a-z0-9-]), and every FC cmdline carries `--api-sock .../run/<id>/firecracker.sock`, so
-    // a short id like `a` matched as a substring would SIGKILL every tenant's FC host-wide
-    // (cross-tenant kill). `<id>` is a single path segment bounded by `/`, so `/a/` never
-    // matches `/ab/`. A rendered DB VM id (`{id}.db`) carries a `.` — itself an ERE
-    // metacharacter — so `fc_sock_pkill_pattern` escapes every `.` in the id (else `foo.db`
-    // would match `/fooadb/…` and cross-tenant-kill project `fooadb`).
-    let pattern = vm_identity::fc_sock_pkill_pattern(project_id);
-    // Gone means that its files are closed. An exiting process loses its command line first, so
-    // note the pids, and wait for those as well.
-    let listed = tokio::process::Command::new("pgrep")
-        .args(["-f", &pattern])
-        .output()
-        .await
-        .map_err(|e| format!("pgrep: {e}"))?;
-    let pids: Vec<u32> = String::from_utf8_lossy(&listed.stdout)
-        .lines()
-        .filter_map(|l| l.trim().parse().ok())
-        .collect();
-    let status = tokio::process::Command::new("pkill")
-        .args(["-KILL", "-f", &pattern])
-        .status()
-        .await
-        .map_err(|e| format!("pkill: {e}"))?;
-    // 0 = signalled, 1 = nothing matched; anything else is pkill's own failure.
-    if !matches!(status.code(), Some(0) | Some(1)) {
-        return Err(format!("pkill exited with {status}"));
-    }
-    // SIGKILL is asynchronous: wait (bounded) until no matching process remains.
-    for _ in 0..50 {
-        let alive = tokio::process::Command::new("pgrep")
-            .args(["-f", &pattern])
-            .stdout(std::process::Stdio::null())
-            .status()
-            .await
-            .map_err(|e| format!("pgrep: {e}"))?;
-        match alive.code() {
-            Some(1) if pids.iter().all(|p| exited(Path::new("/proc"), *p)) => return Ok(()),
-            Some(0 | 1) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
-            _ => return Err(format!("pgrep exited with {alive}")),
-        }
-    }
-    Err(format!("a Firecracker for {project_id} survived SIGKILL"))
 }
 
 /// Whether process `pid` has exited: it is gone, or a zombie with no other thread left. (A zombie

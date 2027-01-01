@@ -45,10 +45,12 @@ async fn mail_fence_onbox() {
     let tap = tap.as_str();
 
     // As a tenant's first: the mail VM must get a new TAP, not this one.
-    setup_tap(tap, VmRole::App).await.unwrap();
-    assert_eq!(tap_owner(tap), None);
-    setup_tap(tap, VmRole::Mail).await.unwrap();
-    assert_eq!(tap_owner(tap), Some(mail_uid(tap).unwrap()));
+    let current = async |role| {
+        setup_tap(tap, role, Kind::Current).await.unwrap();
+        assert_eq!(tap_owner(tap), Some(jail_uid(role, tap).unwrap()));
+    };
+    current(VmRole::App).await;
+    current(VmRole::Mail).await;
     assert!(up(tap).await);
     assert!(!assert_mail_fence(tap).await.unwrap(), "it stands as set");
 
@@ -119,9 +121,10 @@ async fn mail_fence_onbox() {
     }
 
     // The slot's next owner finds nothing of it.
-    setup_tap(tap, VmRole::App).await.unwrap();
-    assert_eq!(tap_owner(tap), None);
+    current(VmRole::App).await;
     assert!(assert_mail_fence(tap).await.is_err(), "not a mail VM's TAP");
+    setup_tap(tap, VmRole::Db, Kind::Earlier).await.unwrap();
+    assert_eq!(tap_owner(tap), Some(0));
     let out = |cmd: &str, args: &[&str]| {
         let out = std::process::Command::new(cmd).args(args).output().unwrap();
         String::from_utf8(out.stdout).unwrap()

@@ -5,8 +5,8 @@
 
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::vm_identity::{VmRole, split_vm_id, vm_id};
+use crate::vm_launch::Launcher;
 use crate::vm_lock::VmGuard;
-use crate::vm_runtime::reap_firecracker;
 use anyhow::Result;
 use jkbase_control::api::{DeployRefused, HostFull};
 use jkbase_control::store::{NoFreeSlot, VmAllocation};
@@ -82,7 +82,7 @@ impl NewSlots {
 /// Give up the slot of the VM `vm` is the lock of, unless there is a VM on it after all.
 async fn give_up_unused(vm: &VmGuard, platform: &Mutex<PlatformState>) {
     let id = vm.id();
-    {
+    let launcher = {
         let plat = platform.lock().await;
         // A visitor to a database that was there before may have woken it.
         // The app can't have been: its deploy has the lock, and a wake that deploys it (`Waking`)
@@ -95,8 +95,9 @@ async fn give_up_unused(vm: &VmGuard, platform: &Mutex<PlatformState>) {
         if woken || plat.vms.contains_key(id) {
             return;
         }
-    }
-    let freed = match reap_firecracker(id).await {
+        Launcher::of(&plat)
+    };
+    let freed = match launcher.reap(id).await {
         Ok(()) => platform.lock().await.store.remove_vm_allocation(id),
         Err(e) => Err(anyhow::anyhow!("firecracker: {e}")),
     };

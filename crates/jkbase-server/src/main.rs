@@ -72,6 +72,7 @@ mod snapshot_single_use;
 mod socket_activation;
 mod tap;
 mod teardown;
+mod vm_end;
 mod vm_identity;
 mod vm_launch;
 mod vm_lock;
@@ -81,10 +82,11 @@ mod vm_runtime;
 #[cfg(test)]
 mod vm_test_host;
 mod wake;
+mod wake_boot;
 mod wake_commit;
 mod wake_vm;
 
-use crate::adoption::adopt_or_reap_runtime_vms;
+use crate::adoption::adopt_or_reap;
 use crate::boot_reconcile::{
     backfill_domains, reconcile_baselayers_on_boot, reconcile_orphans_on_boot,
 };
@@ -322,6 +324,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
         firecracker_bin: args
             .fc_dir
             .join("release-v1.15.1-x86_64/firecracker-v1.15.1-x86_64"),
+        earlier_launch: args.earlier_launch,
         kernel_path: guest_kernel.clone(),
         base_rootfs_path,
         base_rootfs_hash,
@@ -460,15 +463,18 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
     let proxy_routes = routing_table.clone();
 
     // VM re-adoption §6b: BEFORE the proxy serves and BEFORE any wake-capable loop, verify every
-    // runtime Firecracker that survived the prior process, re-adopt the live ones (re-fence the
+    // Firecracker that survived the prior process, re-adopt the live ones (re-fence the
     // disk at a fresh epoch WITHOUT detaching, rebuild vms/vm_states/routing) and reap the rest.
     // Replaces the old blunt `pkill -9 firecracker` that would have SIGKILLed every survivor. Must
     // precede the reconcilers below so they see the adopted Running state (they are survivor-aware).
     // First of all, as a server killed during a disk copy leaves its VM paused or on the copy's device.
     // For any other VM that does nothing.
     disk_recovery::settle(&platform).await;
-    adopt_or_reap_runtime_vms(&platform, &routing_table, &domain_map).await;
-    mail_vm::adopt::adopt_or_reap(&platform, &routing_table, &domain_map).await;
+    adopt_or_reap(&platform, &routing_table, &domain_map).await;
+    // P0-TAP: what the last server left idle. Each start asks again.
+    if let Err(e) = tap::none_ownerless().await {
+        tracing::error!(error = %format!("{e:#}"), "a slot's TAP has no owner; no VM is launched until it has gone");
+    }
     tokio::spawn(disk_sweep::run(platform.clone()));
     // Every VM is known now, and what is left of copies is the sweep's.
     let offered = disk_copier::serve(db_backup_ctx.offsite.as_ref(), &platform).await;

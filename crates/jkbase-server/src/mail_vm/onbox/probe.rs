@@ -191,7 +191,9 @@ pub(super) fn what_the_guest_reaches(world: &World) {
             .join("console.log");
         let _ = std::fs::remove_file(&console);
         let said = rt.block_on(async {
-            setup_tap(&tap, role).await.unwrap();
+            setup_tap(&tap, role, launcher.starts_as(role))
+                .await
+                .unwrap();
             run(&format!(
                 "ebtables -t filter -F {}",
                 crate::tap::RUNTIME_SOURCE_GUARD_CHAIN
