@@ -138,7 +138,7 @@ async fn by_way_of_ram(vm: &mut VmInstance, leaf: &Path, to: &Path, sleep: bool)
     ensure!(limit(leaf, "memory.max")? == usual, "it stays raised");
     ensure!(std::fs::metadata(to.join("mem"))?.len() == 128 << 20);
     if sleep {
-        vm.end_paused().await?;
+        vm.end_paused(None, 128).await?;
     }
     Ok(())
 }
@@ -276,7 +276,7 @@ async fn smoke(assets: &Path, work: &Path, parent: &Path) -> Result<()> {
     let mut vm = adopt(&first, started)?;
     by_way_of_ram(&mut vm, &leaf, &work.join("called-off"), false).await?;
     println!("snapshotted into RAM, and went on");
-    vm.hibernate(&snap).await?;
+    vm.hibernate(&snap, 128).await?;
     ensure!(!leaf.exists(), "the cgroup is still there");
     ensure!(!chroot.exists(), "the chroot is still there");
     println!("adopted, then asleep");
@@ -300,7 +300,7 @@ async fn smoke(assets: &Path, work: &Path, parent: &Path) -> Result<()> {
         "awake on {other} as uid {}, cpu {before} -> {}",
         UIDS[1], after
     );
-    vm.hibernate(&snap).await?;
+    vm.hibernate(&snap, 128).await?;
     let mut vm =
         VmInstance::restore_jailed("smoke", &config(&other), &second, &runtime, &state, &mem)
             .await?;

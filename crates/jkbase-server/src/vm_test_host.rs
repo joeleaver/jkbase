@@ -7,6 +7,7 @@ use crate::ha_lease::DISK_LEASE_TTL;
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::routes::{drop_routes, route_of};
+use crate::vm_identity::{split_vm_id, vm_size_for};
 use crate::vm_lock::lock_vm;
 use crate::vm_ops::{deploy, drop_dedicated_db, teardown};
 use crate::wake::wake_project;
@@ -96,6 +97,7 @@ pub(crate) struct Guest {
     /// Requests whose path contains one of these wait for [`Guest::let_go`].
     held: Vec<&'static str>,
     pub(crate) go: Semaphore,
+    mem: u64,
     /// Firecracker refuses to start the guest.
     pub(crate) broken: AtomicBool,
     asked: std::sync::Mutex<Vec<String>>,
@@ -142,7 +144,7 @@ impl Guest {
             false => "200 OK",
         };
         if line.contains("/snapshot/create") {
-            write_snapshot(&head);
+            write_snapshot(&head, self.mem);
         }
         let answer = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\n\r\n");
         let _ = conn.write_all(answer.as_bytes()).await;
@@ -150,12 +152,23 @@ impl Guest {
     }
 }
 
-/// The files that `asked` names, as Firecracker leaves them: an empty one is no snapshot.
-fn write_snapshot(asked: &str) {
+/// The memory of a guest `id`, in bytes.
+pub(crate) fn guest_mem(id: &str) -> u64 {
+    u64::from(vm_size_for(split_vm_id(id).1).mem_size_mib) << 20
+}
+
+/// The files that `asked` names, as Firecracker leaves them: an empty one is no snapshot, and on the
+/// disk the memory is as long as the guest's. What goes into RAM is read, so there it is a byte.
+fn write_snapshot(asked: &str, guest_mem: u64) {
     let (_, body) = asked.split_once("\r\n\r\n").unwrap();
     let body: serde_json::Value = serde_json::from_str(body).unwrap();
     for file in ["snapshot_path", "mem_file_path"] {
-        std::fs::write(body[file].as_str().unwrap(), b"s").unwrap();
+        let path = body[file].as_str().unwrap();
+        std::fs::write(path, b"s").unwrap();
+        if file == "mem_file_path" && !path.starts_with("/proc/") {
+            let mem = std::fs::File::options().write(true).open(path).unwrap();
+            mem.set_len(guest_mem).unwrap();
+        }
     }
 }
 
@@ -278,6 +291,7 @@ impl Host {
         let guest = Arc::new(Guest {
             held: held.to_vec(),
             go: Semaphore::new(0),
+            mem: guest_mem(id),
             broken: AtomicBool::new(false),
             asked: Default::default(),
             agent: std::sync::Mutex::new(Some(agent)),

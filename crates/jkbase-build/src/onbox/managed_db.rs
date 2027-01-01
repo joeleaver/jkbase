@@ -163,7 +163,7 @@ async fn managed_db_loopback_roundtrip_survives_hibernate_and_reboot() {
     let wake = if cold.as_deref() == Some("users=alpha count=1") {
         let snap_dir = fx.data.join("dbpipe-snap");
         let (snap, mem) = vm
-            .hibernate(&snap_dir)
+            .hibernate(&snap_dir, config.mem_size_mib)
             .await
             .expect("hibernate the managed-DB VM");
         let mut woke =

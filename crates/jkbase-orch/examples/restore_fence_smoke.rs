@@ -91,7 +91,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::time::sleep(Duration::from_secs(6)).await; // let the guest come up
 
     // 3. Hibernate (pause + snapshot + kill FC).
-    let (snap, mem) = vm.hibernate(&work.join("snap")).await?;
+    let (snap, mem) = vm.hibernate(&work.join("snap"), 128).await?;
     println!("[snap] snapshot={} mem={}", snap.display(), mem.display());
 
     // 4. Bind the SAME image to a DIFFERENT loop device (a relocated host device):

@@ -197,3 +197,30 @@ fn a_drive_over_a_loop_is_known_by_its_device_too() {
     assert_eq!(name(true, 252, 4), None);
     assert_eq!(name(false, 252, 3), None);
 }
+
+/// Firecracker can write whatever it likes there until it is dead.
+#[test]
+fn what_firecracker_left_on_the_disk_has_to_be_as_long_as_a_whole_snapshot() {
+    for (state, mem, ok) in [
+        (1, 2 * MIB, true),
+        (BESIDES_GUEST, 2 * MIB, true),
+        (0, 2 * MIB, false),
+        (BESIDES_GUEST + 1, 2 * MIB, false),
+        (1, 0, false),
+        (1, 2 * MIB - 1, false),
+        (1, 2 * MIB + 1, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (state_path, mem_path) = files_in(dir.path());
+        for (path, len) in [(&state_path, state), (&mem_path, mem)] {
+            File::create(path).unwrap().set_len(len).unwrap();
+        }
+        let checked = ByFirecracker(dir.path().into()).check(2);
+        assert_eq!(checked.is_ok(), ok, "{state} {mem}: {checked:?}");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::rename(&mem_path, &elsewhere).unwrap();
+        assert!(ByFirecracker(dir.path().into()).check(2).is_err());
+        std::os::unix::fs::symlink(&elsewhere, &mem_path).unwrap();
+        assert!(ByFirecracker(dir.path().into()).check(2).is_err());
+    }
+}

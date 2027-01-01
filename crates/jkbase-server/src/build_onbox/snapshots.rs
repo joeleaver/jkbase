@@ -43,7 +43,7 @@ async fn cas_rootfs_survives_simulated_base_image_redeploy() {
         &Default::default(),
         None,
         None,
-        None /* l4_facts */,
+        None, /* l4_facts */
         &meta_img,
     )
     .expect("build the metadata image");
@@ -112,7 +112,7 @@ async fn cas_rootfs_survives_simulated_base_image_redeploy() {
 
     // --- Hibernate: the snapshot bakes rootfs path A.
     let snap_dir = fx.data.join("casredeploy-snap");
-    let (snap, mem) = vm.hibernate(&snap_dir).await.expect("hibernate");
+    let (snap, mem) = vm.hibernate(&snap_dir, 1024).await.expect("hibernate");
 
     // --- Simulate a base-image redeploy: a changed agent ⇒ different rootfs bytes ⇒ a NEW
     //     CAS blob "B" minted ALONGSIDE A. The OLD in-place rewrite would have clobbered the

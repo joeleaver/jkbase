@@ -290,52 +290,56 @@ async fn fall_asleep(
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("not done within {MUST_STOP_WITHIN:?}"))),
     };
-    if let Err(e) = taken {
-        // A hung one would keep whoever waits for this waiting, for nothing.
-        if let Some(calls) = &calls
-            && !e.is::<Hung>()
-        {
-            let up = GetUp {
-                vm,
-                platform,
-                routing,
-                incarnation,
-                record,
-                agent_ip: &agent_ip,
-                generation,
-                calls,
-                disk: disk.as_ref(),
-            };
-            match up.resume(&fc).await {
-                Ok(()) => match up.run_on(fc).await {
-                    Ok(()) => {
-                        info!(project = %project_id, reason = format!("{e:#}"), "VM kept awake");
-                        let _ = tokio::fs::remove_dir_all(&snapshot_dir).await;
-                        return;
+    let on_disk = match taken {
+        Ok(on_disk) => on_disk,
+        Err(e) => {
+            // A hung one would keep whoever waits for this waiting, for nothing.
+            if let Some(calls) = &calls
+                && !e.is::<Hung>()
+            {
+                let up = GetUp {
+                    vm,
+                    platform,
+                    routing,
+                    incarnation,
+                    record,
+                    agent_ip: &agent_ip,
+                    generation,
+                    calls,
+                    disk: disk.as_ref(),
+                };
+                match up.resume(&fc).await {
+                    Ok(()) => match up.run_on(fc).await {
+                        Ok(()) => {
+                            info!(project = %project_id, reason = format!("{e:#}"), "VM kept awake");
+                            let _ = tokio::fs::remove_dir_all(&snapshot_dir).await;
+                            return;
+                        }
+                        Err(given_back) => fc = given_back,
+                    },
+                    Err(e) => {
+                        tracing::error!(project = %project_id, error = format!("{e:#}"), "VM didn't resume");
                     }
-                    Err(given_back) => fc = given_back,
-                },
-                Err(e) => {
-                    tracing::error!(project = %project_id, error = format!("{e:#}"), "VM didn't resume");
                 }
             }
+            tracing::error!(project = %project_id, error = format!("{e:#}"), "hibernate failed, force-stopping");
+            end(vm, platform, fc, disk.as_ref()).await;
+            let _ = tokio::fs::remove_dir_all(&snapshot_dir).await;
+            return;
         }
-        tracing::error!(project = %project_id, error = format!("{e:#}"), "hibernate failed, force-stopping");
-        end(vm, platform, fc, disk.as_ref()).await;
-        let _ = tokio::fs::remove_dir_all(&snapshot_dir).await;
-        return;
-    }
+    };
     // From here on it sleeps: nothing calls this off any more. The snapshot is whole, on the disk
     // and nowhere recorded, so it can't be restored before the VM is dead.
     drop(writer);
     let disks = platform.lock().await.data_disk.clone();
     let ended = async {
-        fc.end_paused().await?;
+        fc.end_paused(on_disk, size.mem_size_mib).await?;
         close_pin(&disks, project_id).await
     };
     if let Err(e) = ended.await {
-        tracing::error!(project = %project_id, error = %e, "hibernate failed, force-stopping");
+        tracing::error!(project = %project_id, error = format!("{e:#}"), "hibernate failed, force-stopping");
         end(vm, platform, fc, disk.as_ref()).await;
+        let _ = tokio::fs::remove_dir_all(&snapshot_dir).await;
         return;
     }
     let (snapshot_path, mem_file_path) = files_in(&snapshot_dir);

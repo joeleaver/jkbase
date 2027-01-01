@@ -17,6 +17,9 @@ mod stand_in;
 #[path = "disk_sleep_tests.rs"]
 mod copied_disk;
 
+#[path = "sleeps_ends_tests.rs"]
+mod ends;
+
 const SOON: Duration = Duration::from_secs(8);
 /// To [`skip`] once somebody waits. The kill that follows is a real one, by the real clock.
 const MOST_GRACE: Duration = GRACE.saturating_sub(Duration::from_millis(100));

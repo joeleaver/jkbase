@@ -187,12 +187,9 @@ impl Raised {
     /// Descriptors of the state and the memory, and how long those have to be.
     pub(in crate::vm) fn to_read(&self) -> Result<(File, File, Sizes)> {
         let files = self.files();
-        let sizes = Sizes {
-            // The tmpfs was made that much larger than the guest.
-            mem: (files.size.checked_sub(BESIDES_GUEST))
-                .context("the jail's tmpfs is too small")?,
-            most_state: BESIDES_GUEST,
-        };
+        // The tmpfs was made that much larger than the guest.
+        let guest = files.size.checked_sub(BESIDES_GUEST);
+        let sizes = Sizes::of_guest(guest.context("the jail's tmpfs is too small")?);
         Ok((files.state.try_clone()?, files.mem.try_clone()?, sizes))
     }
 

@@ -24,7 +24,7 @@ use crate::vm_lock::VmGuard;
 use anyhow::{Context, Result, bail};
 use jkbase_common::vm_paths;
 use jkbase_orch::vm::VmInstance;
-use jkbase_orch::vm::snapshot::{Hung, Room, WriteFailed};
+use jkbase_orch::vm::snapshot::{ByFirecracker, Hung, Room, WriteFailed};
 use jkbase_substrate::SubstrateError;
 use jkbase_substrate::disk_copy::Doubt;
 use std::collections::HashMap;
@@ -329,6 +329,8 @@ fn flush(doubt: Option<&Doubt>, drives: &dyn Fn() -> Result<()>) -> Result<bool>
 ///
 /// `writer` is kept until nobody here writes any more, however this ends. Firecracker may still write
 /// into `dir` after an error: the caller keeps one until the VM is resumed or dead.
+///
+/// Returns what the VM's end still has to look at, if Firecracker wrote the snapshot to the disk itself.
 pub(crate) async fn take_snapshot(
     vm: &VmInstance,
     dir: &Path,
@@ -336,7 +338,7 @@ pub(crate) async fn take_snapshot(
     calls: &Calls,
     disk: Option<&Sleeper>,
     writer: Writer,
-) -> Result<()> {
+) -> Result<Option<ByFirecracker>> {
     calls.check()?;
     tokio::fs::create_dir_all(dir).await?;
     let staged = calls
@@ -354,15 +356,15 @@ pub(crate) async fn take_snapshot(
                 if in_ram || vm_identity::split_vm_id(&vm.id).1 != vm_identity::VmRole::Mail {
                     warn!(project = %vm.id, in_ram, "no free memory to snapshot into; writing to the disk");
                 }
-                vm.snapshot_into_dir(dir).await?;
-                return Ok(None);
+                return vm.snapshot_into_dir(dir).await.map(Err);
             };
-            vm.snapshot_into_ram(room).await.map(Some)
+            vm.snapshot_into_ram(room).await.map(Ok)
         })
         .await?;
     calls.check()?;
-    let Some(staged) = staged else {
-        return Ok(());
+    let staged = match staged {
+        Ok(staged) => staged,
+        Err(on_disk) => return Ok(Some(on_disk)),
     };
     let (_guard, stop) = StopOnDrop::new();
     let to = dir.to_path_buf();
@@ -383,7 +385,7 @@ pub(crate) async fn take_snapshot(
     tokio::select! {
         biased;
         () = calls.off.cancelled() => bail!("wanted again"),
-        r = calls.within_grace(copied) => r,
+        r = calls.within_grace(copied) => r.map(|()| None),
     }
 }
 

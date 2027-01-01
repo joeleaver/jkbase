@@ -8,6 +8,7 @@ use crate::hibernate::{Why, hibernate_if_free};
 use crate::log_shipper::LogShipper;
 use crate::mail_vm::HEALTH_NAME;
 use crate::vm_runtime::write_handoff_record;
+use crate::vm_test_host::guest_mem;
 use crate::wake::wake_project;
 use jkbase_control::logstore::LogStore;
 use jkbase_control::store::{Project, ProjectState, Store, VmAllocation};
@@ -22,8 +23,11 @@ use tokio::task::JoinHandle;
 /// What the stand-in for Firecracker makes of a snapshot.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Makes {
-    /// 8 MiB of memory, two bytes of them used.
+    /// 8 MiB of memory, two bytes of them used, as all of it is read. Straight to the disk it is the
+    /// whole guest's, which is looked at only for its length.
     Small,
+    /// One that lacks the last byte of its memory.
+    CutShort,
     /// More than any copy gets done in a test.
     Endless,
     /// An error, as when the disk is full.
@@ -172,6 +176,7 @@ impl Cpus {
 
 struct Api {
     makes: Makes,
+    guest_mem: u64,
     late: Option<(usize, usize)>,
     /// One thread does it all.
     thread: Mutex<()>,
@@ -219,8 +224,17 @@ impl Api {
         state.write_all_at(b"s", 0).unwrap();
         let mem = open("mem_file_path").unwrap();
         let endless = matches!(self.makes, Makes::Endless | Makes::ResumeHangs);
-        mem.set_len(if endless { 4 << 40 } else { 8 << 20 })
-            .unwrap();
+        let in_ram = body["mem_file_path"]
+            .as_str()
+            .unwrap()
+            .starts_with("/proc/");
+        mem.set_len(match in_ram {
+            _ if endless => 4 << 40,
+            _ if self.makes == Makes::CutShort => self.guest_mem - 1,
+            true => 8 << 20,
+            false => self.guest_mem,
+        })
+        .unwrap();
         for at in USED {
             mem.write_all_at(b"m", at).unwrap();
         }
@@ -325,6 +339,7 @@ impl Vm {
         let socket = UnixListener::bind(run.join(id).join("firecracker.sock")).unwrap();
         let api = Arc::new(Api {
             makes,
+            guest_mem: guest_mem(id),
             late,
             thread: Mutex::new(()),
             may_pause: Semaphore::new(0),
