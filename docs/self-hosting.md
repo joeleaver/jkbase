@@ -161,8 +161,10 @@ host one of these uids**, subordinate ids (`/etc/subuid`) of containers included
 100000–165535, has none of them; the one for the second, 165536–231071, does, so give that user another.
 
 The server puts the rules up when it starts, reads them back every 30 seconds and before it starts a VM in a jail, and
-puts back what is missing. Other rules are left alone. A server that can't put them up logs an error and starts no VM in a
-jail until it can. `sudo iptables -t mangle -vnL JKJAILOUT` shows them; the counts should be 0.
+puts back what is missing, also after a `ufw reload`. Other rules are left alone. If another program holds the
+firewall's lock it tries for up to 5 seconds. A server that can't put them up logs an error and runs, but starts no VM in
+a jail until it can. On a kernel without IPv6 (`ipv6.disable=1`) the IPv4 rules are enough.
+`sudo iptables -t mangle -vnL JKJAILOUT` shows them; the counts should be 0.
 
 They stay when the server stops, and do no harm to an earlier release. To remove them, stop the server first, or it puts
 them back:

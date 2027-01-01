@@ -132,3 +132,26 @@ async fn a_uid_without_a_rule_is_refused() {
         assert!(refused.to_string().contains("no firewall rule"), "{uid}");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_lock_held_for_a_moment_is_waited_for_and_a_hang_is_not() {
+    let busy = |times: u32| {
+        let mut left = times;
+        persist(move || {
+            let held = left > 0;
+            left = left.saturating_sub(1);
+            async move {
+                ensure!(!held, "holding the xtables lock");
+                Ok(())
+            }
+        })
+    };
+    busy(0).await.unwrap();
+    busy(TRIES - 1).await.unwrap();
+    let refused = busy(TRIES).await.unwrap_err();
+    assert!(refused.to_string().contains("xtables lock"), "{refused}");
+
+    let from = Instant::now();
+    persist(std::future::pending).await.unwrap_err();
+    assert!(from.elapsed() <= AT_MOST + Duration::from_millis(10));
+}
