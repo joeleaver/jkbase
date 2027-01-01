@@ -278,6 +278,7 @@ mod tests {
             base_rootfs_hash: hash,
             rootfs_hash_v2: None,
             deployment_version: ver,
+            unconfirmed: false,
         };
 
         // No snapshot at all → fresh cold boot.

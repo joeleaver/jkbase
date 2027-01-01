@@ -520,6 +520,7 @@ mod tests {
             base_rootfs_hash: None,
             rootfs_hash_v2: None,
             deployment_version: None,
+            unconfirmed: false,
         };
 
         // Nothing on disk, no snapshot → cannot wake.

@@ -38,6 +38,7 @@ async fn hibernate(store: &Store, root: &Path) -> SnapshotMeta {
         base_rootfs_hash: Some(HASH.to_string().repeat(64)),
         rootfs_hash_v2: None,
         deployment_version: Some(3),
+        unconfirmed: false,
     };
     assert!(publish_snapshot(store, root, &meta).await);
     meta

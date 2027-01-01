@@ -398,6 +398,7 @@ async fn fall_asleep(
         base_rootfs_hash,
         rootfs_hash_v2,
         deployment_version,
+        unconfirmed: false,
     };
     // Past this point the FC is dead and its disk released, so a store error must not strand the
     // id in `Hibernating` (wakes would time out on it): `publish_snapshot` fails OPEN — no snapshot

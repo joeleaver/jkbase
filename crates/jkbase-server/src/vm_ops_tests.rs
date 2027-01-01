@@ -286,6 +286,7 @@ async fn a_wake_that_must_deploy_outlives_its_visitor() {
             base_rootfs_hash: None,
             rootfs_hash_v2: None,
             deployment_version: None,
+            unconfirmed: false,
         };
         plat.store.save_snapshot_meta(&meta).unwrap();
     }

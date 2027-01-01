@@ -237,6 +237,7 @@ impl New {
             base_rootfs_hash: None,
             rootfs_hash_v2: None,
             deployment_version: None,
+            unconfirmed: false,
         };
         self.control().save_snapshot_meta(&meta).unwrap();
         dir

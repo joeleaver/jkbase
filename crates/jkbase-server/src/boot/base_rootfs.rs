@@ -94,6 +94,7 @@ mod tests {
             base_rootfs_hash: base,
             rootfs_hash_v2: v2,
             deployment_version: None,
+            unconfirmed: false,
         };
         let metas = [
             meta(Some(hash('a')), None),

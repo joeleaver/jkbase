@@ -136,6 +136,7 @@ mod tests {
                 base_rootfs_hash: Some(hash.clone()),
                 rootfs_hash_v2: None,
                 deployment_version: Some(3),
+                unconfirmed: false,
             })
             .unwrap();
         let plan = take_restore_plan(&store, "p", &snapshot_root, Some(3), &cas, false).unwrap();

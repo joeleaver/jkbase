@@ -48,7 +48,11 @@ pub struct SnapshotMeta {
     /// boot (which re-injects current secrets) and clears the stale snapshot. `None` = legacy.
     #[serde(default)]
     pub deployment_version: Option<u64>,
-    // NB: the three fields above are `#[serde(default)] Option` and the SNAPSHOTS table is encoded
+    /// The guest didn't confirm that it wrote its files out before this was taken. What it had not
+    /// written is only in here, and is lost if the next start is a cold one.
+    #[serde(default)]
+    pub unconfirmed: bool,
+    // NB: the fields above are `#[serde(default)]` and the SNAPSHOTS table is encoded
     // with serde_json (self-describing, no `deny_unknown_fields`) — so a legacy record reads back
     // as `None` AND an older binary ignores these unknown keys on rollback. That back/forward
     // compatibility is load-bearing: switching this table to bincode/postcard would silently
@@ -341,6 +345,7 @@ impl Store {
             project_owners::remove_in(&txn, &project)?;
             db_incarnation::forget_in(&txn, id)?;
             db_restores::forget_in(&txn, id)?;
+            earlier_vms::forget_in(&txn, id)?;
         }
         txn.open_table(SERVED_DEPLOYMENTS)?.remove(id)?;
         txn.commit()?;

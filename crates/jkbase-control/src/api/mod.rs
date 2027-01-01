@@ -49,6 +49,7 @@ mod disk_backup;
 mod dns;
 mod domain_routing;
 mod domains;
+mod earlier_vms;
 mod errors;
 pub(crate) mod git;
 mod l4;
@@ -100,6 +101,7 @@ pub use deploy::*;
 pub use dns::*;
 use domain_routing::*;
 pub use domains::*;
+pub use earlier_vms::{EarlierMoveError, EarlierVmsOnHost};
 pub use errors::*;
 use git::*;
 use l4::*;
@@ -344,6 +346,7 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
         .route("/mail/pause", post(admin_global_mail_pause))
         .route("/mail/digest", get(admin_mail_digest))
         .merge(static_edge::routes())
+        .merge(earlier_vms::routes())
         .route(
             "/slow-tier/stats",
             get(slow_tier_stats::admin_slow_tier_stats),

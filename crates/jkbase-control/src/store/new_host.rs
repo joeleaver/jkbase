@@ -43,7 +43,12 @@ pub(super) const OF_THE_OLD_HOST: &[TableDefinition<&str, &[u8]>] = &[
     ACCESS_MAPS,
     // Sends in flight.
     BACKUP_RESERVED,
+    // Of VMs that ran there.
+    EARLIER_VM_DEFERRALS,
 ];
+/// The same, of those that hold a number.
+const NUMBERS_OF_THE_OLD_HOST: &[TableDefinition<&str, u64>] =
+    &[EARLIER_VMS_SINCE, EARLIER_VM_TERMS];
 
 /// Tables every control store has had since it was first copied off-host: a file without them is
 /// something else.
@@ -196,7 +201,10 @@ pub struct MovedToNewHost {
     pub to_redeploy: Vec<String>,
 }
 
-fn clear(txn: &redb::WriteTransaction, def: TableDefinition<&str, &[u8]>) -> Result<()> {
+fn clear<V: redb::Value + 'static>(
+    txn: &redb::WriteTransaction,
+    def: TableDefinition<&str, V>,
+) -> Result<()> {
     txn.open_table(def)?.retain(|_, _| false)?;
     Ok(())
 }
@@ -261,6 +269,9 @@ pub(super) fn move_rows(txn: &redb::WriteTransaction) -> Result<Vec<String>> {
     let mut to_redeploy = Vec::new();
     keep_version_numbers(txn)?;
     for def in OF_THE_OLD_HOST {
+        clear(txn, *def)?;
+    }
+    for def in NUMBERS_OF_THE_OLD_HOST {
         clear(txn, *def)?;
     }
     let mut projects = Vec::new();

@@ -208,6 +208,7 @@ fn take_snapshot_meta_returns_the_record_once() {
         base_rootfs_hash: None,
         rootfs_hash_v2: None,
         deployment_version: Some(2),
+        unconfirmed: false,
     };
     store.save_snapshot_meta(&snap).unwrap();
     let taken = store.take_snapshot_meta("p").unwrap().expect("first take");
@@ -243,6 +244,7 @@ fn a_snapshot_record_is_read_across_versions() {
         base_rootfs_hash: None,
         rootfs_hash_v2: Some("a".repeat(64)),
         deployment_version: Some(2),
+        unconfirmed: false,
     };
     let read: Earlier = serde_json::from_slice(&serde_json::to_vec(&newer).unwrap()).unwrap();
     assert_eq!((read.base_rootfs_hash, read.deployment_version), (None, Some(2)));
