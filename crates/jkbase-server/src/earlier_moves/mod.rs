@@ -10,6 +10,7 @@ use crate::boot::Planes;
 use crate::hibernate::{Why, hibernate_project};
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::vm_identity::split_vm_id;
+use crate::vm_launch::Launcher;
 use crate::vm_lock::lock_vm;
 use crate::vm_ops::{DEPLOY_WAIT, to_the_end, wake_locked};
 use crate::wake::may_wake;
@@ -190,7 +191,17 @@ impl Mover {
         let _one = self.one.lock().await;
         let platform = &self.planes.platform;
         // Before it queues, as that calls off a sleep that would do the same.
-        may_replace(&*platform.lock().await, id, by)?;
+        let launcher = {
+            let plat = platform.lock().await;
+            may_replace(&plat, id, by)?;
+            Launcher::of(&plat)
+        };
+        // Or it would be stopped for a next one that no launch here can make.
+        if let Err(e) = launcher.can_launch(split_vm_id(id).1).await {
+            return Err(NotMoved::Refused(format!(
+                "this host can't start the next one: {e:#}"
+            )));
+        }
         let vm = match by {
             By::End => platform.lock().await.vm_locks.try_lock(id),
             By::Operator => lock_vm(platform, id, DEPLOY_WAIT).await,

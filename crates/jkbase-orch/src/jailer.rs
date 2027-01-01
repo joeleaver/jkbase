@@ -30,6 +30,14 @@ pub fn check_host_before_launch(check: HostCheck) {
     let _ = HOST_CHECK.set(check);
 }
 
+/// Ask that check now, for a jail of this uid.
+pub async fn host_is_ready(uid: u32) -> Result<()> {
+    match HOST_CHECK.get() {
+        Some(check) => check(uid).await.context("the host isn't ready for a jail"),
+        None => Ok(()),
+    }
+}
+
 /// Everything needed to build the jailer argv for one build VM. Pure data — no
 /// I/O happens in here.
 pub struct JailerConfig {
@@ -59,11 +67,7 @@ impl JailerConfig {
     /// The jailer, ready to be spawned. The only way to get it, so that none starts before the host's
     /// check passed or without P0-JAIL-6 ([`crate::own_sockets`]).
     pub(crate) async fn command(&self, layout: &JailerLayout) -> Result<Command> {
-        if let Some(check) = HOST_CHECK.get() {
-            check(self.uid)
-                .await
-                .context("the host isn't ready for a jail")?;
-        }
+        host_is_ready(self.uid).await?;
         let mut cmd = Command::new(&self.jailer_bin);
         cmd.args(self.argv(layout));
         crate::own_sockets::refuse_to(&mut cmd);

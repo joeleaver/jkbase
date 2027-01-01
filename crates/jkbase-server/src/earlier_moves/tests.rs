@@ -15,10 +15,16 @@ fn mover(h: &Host) -> Mover {
     }
 }
 
+/// What a launch in a jail looks for, and can't run.
+fn jailer(h: &Host) -> std::path::PathBuf {
+    h.dir.path().join("jailer-v1.15.1-x86_64")
+}
+
 /// A running VM of the earlier kind whose time is over, with the switch off. Its flush waits.
 async fn earlier(h: &Host, id: &str) -> Arc<crate::vm_test_host::Guest> {
     let (guest, _) = h.sleeping(id, &[SYNC]).await;
     h.wake(id).await.unwrap();
+    std::fs::write(jailer(h), "").unwrap();
     let mut plat = h.plat().await;
     plat.sleeps.earlier_in_test = Some(true);
     plat.earlier_launch = false;
@@ -111,6 +117,9 @@ async fn what_may_not_move_is_refused_untouched() {
     h.plat().await.closing = true;
     refused("stopping").await;
     h.plat().await.closing = false;
+    std::fs::remove_file(jailer(&h)).unwrap();
+    refused("can't start the next one").await;
+    std::fs::write(jailer(&h), "").unwrap();
     h.plat().await.sleeps.earlier_in_test = Some(false);
     refused("earlier release").await;
     assert!(refusal(m.move_now("moves-none").await).contains("no such VM"));

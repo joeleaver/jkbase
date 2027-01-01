@@ -116,6 +116,16 @@ impl Launcher {
         Ok(jail)
     }
 
+    /// What every launch in a jail needs of this host, asked without one.
+    pub(crate) async fn can_launch(&self, role: VmRole) -> Result<()> {
+        let jailer = self.firecracker_bin.with_file_name(roles::JAILER);
+        for bin in [&self.firecracker_bin, &jailer] {
+            ensure!(bin.is_file(), "{} is missing", bin.display());
+        }
+        jkbase_orch::jailer::host_is_ready(roles::any_uid(role)).await?;
+        crate::tap::none_ownerless().await
+    }
+
     pub(crate) async fn start(&self, id: &str, config: &VmConfig) -> Result<VmInstance> {
         let kind = self.starts_as(split_vm_id(id).1);
         let config = config_for(kind, config);

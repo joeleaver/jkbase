@@ -37,6 +37,12 @@ fn uid_base(role: VmRole) -> u32 {
     }
 }
 
+/// One of the uids that the VMs of `role` have, to ask about them all: the first slot's, as the base
+/// itself is no VM's.
+pub(super) fn any_uid(role: VmRole) -> u32 {
+    uid_base(role) + 2
+}
+
 /// The uid of the VM of `role` in the slot of `tap`; its TAP belongs to it.
 pub(crate) fn jail_uid(role: VmRole, tap: &str) -> Result<u32> {
     let octet = tap_identity(tap)
