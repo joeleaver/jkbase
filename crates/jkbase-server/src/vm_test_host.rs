@@ -141,9 +141,21 @@ impl Guest {
             true => "400 Bad Request",
             false => "200 OK",
         };
+        if line.contains("/snapshot/create") {
+            write_snapshot(&head);
+        }
         let answer = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\n\r\n");
         let _ = conn.write_all(answer.as_bytes()).await;
         while conn.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+    }
+}
+
+/// The files that `asked` names, as Firecracker leaves them: an empty one is no snapshot.
+fn write_snapshot(asked: &str) {
+    let (_, body) = asked.split_once("\r\n\r\n").unwrap();
+    let body: serde_json::Value = serde_json::from_str(body).unwrap();
+    for file in ["snapshot_path", "mem_file_path"] {
+        std::fs::write(body[file].as_str().unwrap(), b"s").unwrap();
     }
 }
 
