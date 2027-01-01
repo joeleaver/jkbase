@@ -41,15 +41,24 @@ pub(super) fn toolchain_candidates(kind_name: &str, language: Option<&str>) -> V
     candidates
 }
 
-/// Cheap host-side language sniff to pick the per-language BUILD IMAGE before the
-/// VM boots. The authoritative detect runs in-VM (jkbuild); this only chooses
-/// which toolchain image to boot, so it stays a shallow file check. An explicit
-/// `hint` (from jkbase.toml `language=`) always wins.
-pub fn detect_language(source_path: &Path, hint: Option<&str>) -> Option<String> {
+/// Cheap host-side language sniff, before the VM boots: it picks the per-language BUILD IMAGE
+/// and is the language the in-VM builders (jkbuild) are told, so it stays a shallow file check.
+/// An explicit `hint` (from jkbase.toml `language=`) always wins.
+///
+/// The guess must be a name the builders of this `kind` take: for a function that is `rust` or
+/// `javascript`, whatever package manager or server runtime its `package.json` suggests.
+pub fn detect_language(kind: TargetKind, source_path: &Path, hint: Option<&str>) -> Option<String> {
     if let Some(h) = hint.filter(|h| !h.is_empty()) {
         return Some(h.to_string());
     }
     let has = |f: &str| source_path.join(f).exists();
+    if kind == TargetKind::Function {
+        // Cargo.toml first, as the in-VM function builders rank them.
+        return [("Cargo.toml", "rust"), ("package.json", "javascript")]
+            .into_iter()
+            .find(|(manifest, _)| has(manifest))
+            .map(|(_, language)| language.to_string());
+    }
     // Bun first — its markers are specific (a bun project also carries package.json).
     if has("bun.lockb") || has("bun.lock") || has("bunfig.toml") {
         return Some("bun".to_string());
