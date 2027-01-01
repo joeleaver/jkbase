@@ -105,6 +105,25 @@ struct Going {
     must_stop: bool,
 }
 
+/// Where the room in host RAM for a snapshot comes from.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Rooms {
+    /// Instead of the host's: whether there is any.
+    #[cfg(test)]
+    in_test: Option<bool>,
+}
+
+impl Rooms {
+    /// Room for the snapshot of a VM with `mem_mib`, if there is.
+    fn reserve(self, mem_mib: u32) -> Option<Room> {
+        #[cfg(test)]
+        if let Some(room) = self.in_test {
+            return room.then(Room::unchecked);
+        }
+        Room::reserve(mem_mib)
+    }
+}
+
 /// The sleeps in progress that can be called off.
 #[derive(Default)]
 pub(crate) struct Sleeps {
@@ -112,9 +131,7 @@ pub(crate) struct Sleeps {
     closed: bool,
     /// Also of the VMs that must stop, whose sleep can't be called off and isn't in `going`.
     pub(crate) writing: Writing,
-    /// Instead of the host's: whether there is room for a snapshot in RAM.
-    #[cfg(test)]
-    room_in_test: Option<bool>,
+    pub(crate) rooms: Rooms,
     /// Instead of the VM's own: whether it is of the earlier kind. What stands in for a Firecracker can't
     /// say.
     #[cfg(test)]
@@ -141,15 +158,6 @@ impl Sleeps {
 
     pub(crate) fn end(&mut self, id: &str) {
         self.going.remove(id);
-    }
-
-    /// Room in host RAM for the snapshot of a VM with `mem_mib`, if there is.
-    pub(crate) fn room(&self, mem_mib: u32) -> Option<Room> {
-        #[cfg(test)]
-        if let Some(room) = self.room_in_test {
-            return room.then(Room::unchecked);
-        }
-        Room::reserve(mem_mib)
     }
 
     /// Whether `vm` is one that an earlier release started, or that was started as it did.
@@ -327,6 +335,9 @@ fn flush(doubt: Option<&Doubt>, drives: &dyn Fn() -> Result<()>) -> Result<bool>
 /// after an error, also when it was called off, perhaps still running. The error [`Hung`] means that
 /// it isn't to be resumed, only stopped.
 ///
+/// RAM for it, as much as a guest of `mem_mib` takes, is asked of `rooms` only when Firecracker is about to
+/// write: the pause and the disk may take long, and nobody else could have it meanwhile.
+///
 /// `writer` is kept until nobody here writes any more, however this ends. Firecracker may still write
 /// into `dir` after an error: the caller keeps one until the VM is resumed or dead.
 ///
@@ -334,7 +345,7 @@ fn flush(doubt: Option<&Doubt>, drives: &dyn Fn() -> Result<()>) -> Result<bool>
 pub(crate) async fn take_snapshot(
     vm: &VmInstance,
     dir: &Path,
-    room: Option<Room>,
+    (rooms, mem_mib): (Rooms, u32),
     calls: &Calls,
     disk: Option<&Sleeper>,
     writer: Writer,
@@ -351,7 +362,8 @@ pub(crate) async fn take_snapshot(
                 calls.check()?;
             }
             let in_ram = vm.takes_ram_snapshot();
-            let Some(room) = room.filter(|_| in_ram) else {
+            let room = in_ram.then(|| rooms.reserve(mem_mib)).flatten();
+            let Some(room) = room else {
                 // A mail VM's jail never has RAM for it.
                 if in_ram || vm_identity::split_vm_id(&vm.id).1 != vm_identity::VmRole::Mail {
                     warn!(project = %vm.id, in_ram, "no free memory to snapshot into; writing to the disk");

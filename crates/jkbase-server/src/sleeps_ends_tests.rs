@@ -12,7 +12,7 @@ async fn a_snapshot_straight_to_the_disk_is_kept_only_if_it_is_whole() {
         ("sleeps-short", Makes::CutShort, false),
     ] {
         let vm = Vm::running(id, makes).await;
-        vm.platform.lock().await.sleeps.room_in_test = Some(false);
+        vm.platform.lock().await.sleeps.rooms.in_test = Some(false);
         assert!(vm.sleep(false).await.unwrap());
         vm.assert_stopped().await;
         let plat = vm.platform.lock().await;

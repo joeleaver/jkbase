@@ -16,7 +16,8 @@ use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::Path;
-use tokio::sync::OwnedMutexGuard;
+use std::sync::Arc;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tracing::{error, warn};
 
 /// By their paths in the chroot: the VM's state and its memory.
@@ -38,6 +39,24 @@ pub(super) struct RamFiles {
     pub(super) size: u64,
     /// Of a snapshot whose end failed: until a later one's doesn't, or the VM is gone.
     pub(super) kept: Option<Room>,
+}
+
+/// The files of one VM, and what is known of them also while a snapshot has them.
+#[derive(Debug)]
+pub(super) struct Ram {
+    /// Whoever holds it is the only one who writes or reads a snapshot there.
+    pub(super) files: Arc<Mutex<RamFiles>>,
+    /// The guest's memory in bytes, as [`RamFiles::guest`] has it.
+    pub(super) guest: Option<u64>,
+}
+
+impl Ram {
+    pub(super) fn new(files: RamFiles) -> Self {
+        Self {
+            guest: files.guest(),
+            files: Arc::new(Mutex::new(files)),
+        }
+    }
 }
 
 impl RamFiles {
@@ -94,6 +113,11 @@ impl RamFiles {
             size,
             kept: None,
         }))
+    }
+
+    /// The guest's memory: the tmpfs was made larger than that by [`BESIDES_GUEST`]. `None` if it wasn't.
+    fn guest(&self) -> Option<u64> {
+        self.size.checked_sub(BESIDES_GUEST)
     }
 
     /// Give the RAM back. Blocks for as long as the kernel needs to free it.
@@ -187,9 +211,8 @@ impl Raised {
     /// Descriptors of the state and the memory, and how long those have to be.
     pub(in crate::vm) fn to_read(&self) -> Result<(File, File, Sizes)> {
         let files = self.files();
-        // The tmpfs was made that much larger than the guest.
-        let guest = files.size.checked_sub(BESIDES_GUEST);
-        let sizes = Sizes::of_guest(guest.context("the jail's tmpfs is too small")?);
+        let guest = files.guest().context("the jail's tmpfs is too small")?;
+        let sizes = Sizes::of_guest(guest);
         Ok((files.state.try_clone()?, files.mem.try_clone()?, sizes))
     }
 

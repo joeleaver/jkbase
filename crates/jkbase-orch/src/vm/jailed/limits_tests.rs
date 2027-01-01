@@ -1,3 +1,4 @@
+use super::super::ram::RamFiles;
 use super::super::ram::tests::files_in;
 use super::super::tests::{config, jail};
 use super::super::*;

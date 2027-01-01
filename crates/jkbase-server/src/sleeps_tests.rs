@@ -454,7 +454,7 @@ async fn nobody_waits_long_for_a_firecracker_that_doesnt_answer() {
     ];
     let waited_for = cases.map(|(id, makes, room, must_stop)| async move {
         let vm = Vm::running(id, makes).await;
-        vm.platform.lock().await.sleeps.room_in_test = Some(room);
+        vm.platform.lock().await.sleeps.rooms.in_test = Some(room);
         let sleep = vm.sleep(false);
         vm.asked_for(match makes {
             Makes::Hangs => "PUT /snapshot/create",

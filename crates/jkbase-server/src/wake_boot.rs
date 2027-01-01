@@ -111,6 +111,9 @@ impl WakeBoot<'_> {
         // The rootfs it was taken on, which may not be the current one any more.
         let config = VmConfig {
             rootfs_path: rootfs_cas::blob_path(self.cas_dir, &restore.rootfs_hash),
+            // And its size: by it the jail has room for the next one.
+            vcpu_count: snapshot.meta().vcpu_count,
+            mem_size_mib: snapshot.meta().mem_size_mib,
             ..self.config.clone()
         };
         let restored = async {

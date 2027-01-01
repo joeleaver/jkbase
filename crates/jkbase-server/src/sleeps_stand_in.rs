@@ -393,7 +393,7 @@ impl Vm {
         plat.vms.insert(id.into(), vm);
         plat.vm_states.insert(id.into(), VmLifecycle::Running);
         plat.vm_incarnations.commit(id);
-        plat.sleeps.room_in_test = Some(true);
+        plat.sleeps.rooms.in_test = Some(true);
         plat.sleeps.earlier_in_test = Some(false);
         let logs = dir.path().join("logs");
         let routing: jkbase_proxy::RoutingTable = Default::default();

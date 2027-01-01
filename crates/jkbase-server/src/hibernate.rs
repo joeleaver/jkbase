@@ -302,20 +302,18 @@ async fn fall_asleep(
         return;
     }
 
-    // Stamp the snapshot with THIS VM's role-derived size so the restore (which reads these
-    // fields back) maps the mem file at the identical geometry — an app VM at App sizing, a
-    // dedicated DB VM at DB sizing.
+    // The snapshot is as large as THIS VM, and is stamped so: its restore gives the next jail that size.
+    // The role's, where the VM can't say.
     let size = vm_identity::vm_size_for(vm_identity::split_vm_id(project_id).1);
-    let (room, writer) = {
+    let mem_size_mib = fc.mem_mib().unwrap_or(size.mem_size_mib);
+    let (rooms, writer) = {
         let sleeps = &platform.lock().await.sleeps;
-        (
-            sleeps.room(size.mem_size_mib),
-            sleeps.writing.begin(project_id),
-        )
+        (sleeps.rooms, sleeps.writing.begin(project_id))
     };
     let (snapshot, disk_of) = (&snapshot_dir, disk.as_ref());
     let take = async {
         sleeps?;
+        let room = (rooms, mem_size_mib);
         take_snapshot(&fc, snapshot, room, heard, disk_of, writer.clone()).await
     };
     let taken = match &calls {
@@ -368,7 +366,7 @@ async fn fall_asleep(
     drop(writer);
     let disks = platform.lock().await.data_disk.clone();
     let ended = async {
-        fc.end_paused(on_disk, size.mem_size_mib).await?;
+        fc.end_paused(on_disk, mem_size_mib).await?;
         close_pin(&disks, project_id).await
     };
     if let Err(e) = ended.await {
@@ -429,7 +427,7 @@ async fn fall_asleep(
             .unwrap()
             .as_secs(),
         vcpu_count: size.vcpu_count,
-        mem_size_mib: size.mem_size_mib,
+        mem_size_mib,
         base_rootfs_hash,
         rootfs_hash_v2,
         deployment_version,

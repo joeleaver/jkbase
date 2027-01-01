@@ -10,14 +10,21 @@ use std::sync::PoisonError;
 impl Jail {
     /// Whether a snapshot can go into RAM now: not while the last one's is still read or given back.
     pub(in crate::vm) fn ram_is_free(&self) -> bool {
-        self.ram.as_ref().is_some_and(|r| r.try_lock().is_ok())
+        self.ram
+            .as_ref()
+            .is_some_and(|r| r.files.try_lock().is_ok())
+    }
+
+    /// The guest's memory in bytes, if this jail has RAM for a snapshot of it.
+    pub(in crate::vm) fn guest_mem(&self) -> Option<u64> {
+        self.ram.as_ref()?.guest
     }
 
     /// Ready the RAM for a snapshot, and raise the limits for it.
     pub(in crate::vm) async fn raise(&self, room: Room) -> Result<Unfinished<'_>> {
-        let ram = self.ram.clone();
+        let ram = self.ram.as_ref();
         let ram = ram.context("this jail takes no snapshot in RAM")?;
-        let files = ram.try_lock_owned();
+        let files = ram.files.clone().try_lock_owned();
         let files = files.context("the RAM of the last snapshot is still in use")?;
         let leaf = self.layout.cgroup_dir.clone();
         let limits = [

@@ -25,15 +25,13 @@ use crate::fc_process::proc_alive_at;
 use crate::firecracker::FirecrackerClient;
 use crate::jailer::{JailerConfig, JailerLayout, chown_to, sanitize_id};
 use anyhow::{Context, Result, bail, ensure};
-use ram::RamFiles;
+use ram::Ram;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use tokio::process::{Child, Command};
 use tokio::runtime::{Handle, RuntimeFlavor};
-use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tracing::{info, warn};
 
@@ -69,8 +67,8 @@ pub(super) struct Jail {
     layout: JailerLayout,
     /// Where the next hibernate's files are, outside the chroot.
     next: (PathBuf, PathBuf),
-    /// Where one in RAM is written, if this jail has that. Whoever holds it is the only one who does.
-    ram: Option<Arc<Mutex<RamFiles>>>,
+    /// Where one in RAM is written, if this jail has that.
+    ram: Option<Ram>,
     /// A snapshot in RAM that ended for us without Firecracker's word: see [`Unfinished`].
     unfinished: std::sync::Mutex<Option<Raised>>,
 }

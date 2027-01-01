@@ -224,8 +224,7 @@ async fn restore_or_boot(
     let layer_paths = layer_plan::read_layer_paths(&metadata_image_path);
 
     // Size by ROLE: an app VM wakes at App sizing (unchanged), a dedicated DB VM (`{id}.db`) at
-    // the lean DB sizing. A restore reads the size back from `SnapshotMeta`, which was stamped at
-    // hibernate from this SAME `vm_size_for`, so the snapshot and restore sizes can't drift.
+    // the lean DB sizing. A restore takes the size from `SnapshotMeta` instead ([`WakeBoot`]).
     let vm_size = vm_identity::vm_size_for(vm_role);
     let mut config = VmConfig {
         firecracker_bin: plat.firecracker_bin.clone(),

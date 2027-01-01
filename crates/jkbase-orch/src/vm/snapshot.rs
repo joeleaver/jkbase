@@ -31,7 +31,9 @@ use tracing::{info, warn};
 const QUIET: Duration = Duration::from_secs(600);
 /// How long a snapshot into RAM may take in all, whatever its files do: they are the VMM's, which could
 /// make them look busy for ever and keep the [`Room`] from others. The flush of the drives may be as slow
-/// as [`QUIET`] allows; what follows only fills RAM.
+/// as [`QUIET`] allows; what follows only fills RAM, from RAM. Longer would help no VM: it stands still
+/// meanwhile, an idle one's memory was read in and its drives flushed before the pause, and whoever waits
+/// for one gives up far sooner. What ends here costs its VM one cold boot.
 const INTO_RAM: Duration = QUIET.saturating_add(Duration::from_secs(300));
 /// Host RAM that snapshots leave alone.
 const RAM_KEPT: u64 = 2 << 30;
@@ -451,6 +453,13 @@ impl VmInstance {
     /// called off is for a moment: [`snapshot_into_dir`](Self::snapshot_into_dir) always can.
     pub fn takes_ram_snapshot(&self) -> bool {
         self.jail.as_ref().is_none_or(|j| j.ram_is_free())
+    }
+
+    /// The guest's memory as it was started with, where its jail can tell: what a role has may be another
+    /// by now than when a VM was started that this process adopted.
+    pub fn mem_mib(&self) -> Option<u32> {
+        let bytes = self.jail.as_ref()?.guest_mem()?;
+        u32::try_from(bytes >> 20).ok()
     }
 
     /// Whether the VM can no longer be snapshotted, only run on or be stopped.
