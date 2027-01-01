@@ -114,14 +114,17 @@ fn one_that_only_looks_like_it_is_refused() {
     assert_eq!(h.of("a").unwrap(), [10]);
     let sock = h.at("data/run/a/firecracker.sock");
     let sock = sock.to_str().unwrap();
-    for args in [
-        &["tail", sock][..],
-        &["x", "--api-sock"],
-        &["x", "--api-sock", "data/run/a/firecracker.sock"],
+    // Where a relative one is can't be told. The others have no such socket, and no reap ends them.
+    for (args, refused) in [
+        (&["tail", sock][..], false),
+        (&["x", "--api-sock"], false),
+        (&["x", "--api-sock", "data/run/a/firecracker.sock"], true),
     ] {
         h.process(11, args);
-        let args = args.join(" ");
-        assert_eq!(h.of("a").is_err(), args.contains("/a/"), "{args}");
+        match h.of("a") {
+            Ok(own) => assert!(!refused && own == [10], "{args:?}: {own:?}"),
+            Err(e) => assert!(refused, "{args:?}: {e}"),
+        }
     }
     // The same directory by another name is the same VM.
     symlink(h.at("data"), h.at("link")).unwrap();

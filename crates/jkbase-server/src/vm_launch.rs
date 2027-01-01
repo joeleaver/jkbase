@@ -208,15 +208,14 @@ impl Launcher {
     }
 
     /// Kill whatever runs as `id`, of either kind. `Ok` only once both are proven gone; the one that
-    /// goes is ended whatever becomes of the other.
+    /// goes is ended whatever becomes of the other. The jail comes last, so that
+    /// what was still on its way into it when we looked is ended there.
     pub(crate) async fn reap(&self, id: &str) -> Result<(), String> {
-        let earlier = async {
-            match split_vm_id(id).1 {
-                VmRole::App | VmRole::Db => earlier::reap(id).await,
-                VmRole::Mail => Ok(()),
-            }
+        let earlier = match split_vm_id(id).1 {
+            VmRole::App | VmRole::Db => earlier::reap(id).await,
+            VmRole::Mail => Ok(()),
         };
-        match tokio::join!(earlier, self.reap_its_jail(id)) {
+        match (earlier, self.reap_its_jail(id).await) {
             (Ok(()), Ok(())) => Ok(()),
             (Err(e), Ok(())) | (Ok(()), Err(e)) => Err(e),
             (Err(a), Err(b)) => Err(format!("{a}; {b}")),

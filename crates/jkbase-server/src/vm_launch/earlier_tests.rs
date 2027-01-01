@@ -68,7 +68,8 @@ fn the_current_kind_is_told_by_the_first_directory_alone() {
 fn a_socket_is_a_whole_ids() {
     let line =
         |id: &str| format!("/fc\0--api-sock\0/data/run/{id}/firecracker.sock\0").into_bytes();
-    assert!(names_socket_of(&line("a"), "a") && names_socket_of(&line("shop.db"), "shop.db"));
+    let of = |line: &[u8], id: &str| socket_of(line, id).is_some();
+    assert!(of(&line("a"), "a") && of(&line("shop.db"), "shop.db"));
     for (other, id) in [
         ("ab", "a"),
         ("ba", "a"),
@@ -76,14 +77,20 @@ fn a_socket_is_a_whole_ids() {
         ("shop.db", "shop"),
         ("shop", "shop.db"),
     ] {
-        assert!(!names_socket_of(&line(other), id), "{other} for {id}");
+        assert!(!of(&line(other), id), "{other} for {id}");
     }
     // A path may be relative.
-    assert!(names_socket_of(
-        b"fc\0--api-sock\0run/a/firecracker.sock\0",
-        "a"
-    ));
-    assert!(!names_socket_of(b"", "a"));
+    assert!(of(b"fc\0--api-sock\0run/a/firecracker.sock\0", "a"));
+    // It is somebody else who looks at it, or there is none.
+    for none in [
+        &b""[..],
+        b"fc\0--api-sock\0",
+        b"tail\0-f\0/data/run/a/firecracker.sock\0",
+        b"fc\0--api-sock\0/b/firecracker.sock\0--log\0/data/run/a/firecracker.sock\0",
+        b"sh\0-c\0fc --api-sock /data/run/a/firecracker.sock\0",
+    ] {
+        assert!(!of(none, "a"), "{}", String::from_utf8_lossy(none));
+    }
 }
 
 /// A made-up `/proc`.

@@ -20,7 +20,6 @@ use std::time::{Duration, Instant};
 /// How long the VM's end may take, and then its loops' release. Both wait for the guest's pages to be
 /// written, on a slow disk for long; and nobody waits for us, while giving up leaves the app down.
 const LET_GO: Duration = Duration::from_secs(120);
-const SOCKET: &str = "firecracker.sock";
 
 pub(super) struct Machine {
     data: PathBuf,
@@ -46,10 +45,9 @@ impl Machine {
         Ok(all)
     }
 
-    /// Those of an earlier start that [`Launcher::reap`] would kill, told as it tells them ([`earlier`]):
-    /// by `/<id>/` whole in their command line, so never a longer id's or another role's.
+    /// Those of an earlier start that [`Launcher::reap`] would kill, told as it tells them: by
+    /// [`earlier::socket_of`] and [`earlier::is_one`].
     fn by_socket(&self, vm: &str) -> Result<BTreeSet<u32>> {
-        let segment = format!("/{vm}/{SOCKET}");
         let dir = vm_paths::run(&self.data, vm).join(vm);
         let mut found = BTreeSet::new();
         for pid in pids(&self.proc)? {
@@ -57,17 +55,13 @@ impl Machine {
             else {
                 continue;
             };
-            let line = String::from_utf8_lossy(&line);
-            // As `pgrep` joins them.
-            if !line.replace('\0', " ").contains(&segment) {
+            let Some(socket) = earlier::socket_of(&line, vm) else {
                 continue;
-            }
+            };
             if !earlier::is_one(&self.proc, pid).map_err(|e| anyhow!(e))? {
                 continue;
             }
-            let mut args = line.split('\0').skip_while(|a| *a != "--api-sock");
-            let at = args.nth(1).map(Path::new).filter(|p| p.is_absolute());
-            let at = at.filter(|p| p.ends_with(SOCKET)).and_then(Path::parent);
+            let at = socket.parent().filter(|at| at.is_absolute());
             let same = match at {
                 Some(at) => at
                     .canonicalize()
@@ -77,7 +71,8 @@ impl Machine {
             };
             ensure!(
                 same,
-                "process {pid} names {segment} in its command line and is no VM of {}",
+                "process {pid} has the socket {} and is no VM of {}",
+                socket.display(),
                 self.data.display()
             );
             found.insert(pid);

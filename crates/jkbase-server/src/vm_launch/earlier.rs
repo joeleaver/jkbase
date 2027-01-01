@@ -1,5 +1,5 @@
-//! The VMs of [`Kind::Earlier`](super::Kind::Earlier): one is found by its command line, which names
-//! the VM's API socket as `…/<vm id>/firecracker.sock`.
+//! The VMs of [`Kind::Earlier`](super::Kind::Earlier): one is found by its command line, which has the
+//! VM's API socket as `--api-sock …/<vm id>/firecracker.sock`.
 //!
 //! P0-KIND: a command line is the process's own to write, and every VM's names such a path. So a process
 //! counts only by what the kernel says of its ids and its cgroup, each of which has to fit. One that
@@ -9,8 +9,11 @@
 use super::roles::parent_cgroup;
 use crate::vm_identity::VmRole;
 use crate::vm_runtime::exited;
+use futures_util::future::join_all;
 use jkbase_orch::vm::FcProcess;
+use std::ffi::OsStr;
 use std::io::ErrorKind;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -72,11 +75,14 @@ fn command_line(proc: &Path, pid: u32) -> Result<Vec<u8>, String> {
     Ok(line.unwrap_or_default())
 }
 
-/// Whether the command line `line` names the socket of the VM `id`: a whole path segment, so that `a`
-/// is never taken for `ab`, nor `shop.db` for `shopxdb`.
-fn names_socket_of(line: &[u8], id: &str) -> bool {
-    let socket = format!("/{id}/firecracker.sock");
-    line.windows(socket.len()).any(|w| w == socket.as_bytes())
+/// The API socket in the command line `line`, if it is the VM `id`'s. Only the argument that says so
+/// counts: an editor or a `tail` may name the same path. Its last directory is the whole id, so that `a` is
+/// never taken for `ab`, nor `shop.db` for `shopxdb`. It may be relative, as a jailer's is.
+pub(crate) fn socket_of<'a>(line: &'a [u8], id: &str) -> Option<&'a Path> {
+    let mut args = line.split(|b| *b == 0).skip_while(|a| *a != b"--api-sock");
+    let socket = Path::new(OsStr::from_bytes(args.nth(1)?));
+    let own = Path::new(id).join("firecracker.sock");
+    socket.ends_with(own).then_some(socket)
 }
 
 /// Every process of this kind that runs as the VM `id`.
@@ -92,7 +98,7 @@ pub(crate) fn running(proc: &Path, id: &str) -> Result<Vec<FcProcess>, String> {
         let Some(starttime) = starttime(proc, pid) else {
             continue;
         };
-        if names_socket_of(&command_line(proc, pid)?, id) && is_one(proc, pid)? {
+        if socket_of(&command_line(proc, pid)?, id).is_some() && is_one(proc, pid)? {
             found.push(FcProcess { pid, starttime });
         }
     }
@@ -105,11 +111,14 @@ fn starttime(proc: &Path, pid: u32) -> Option<u64> {
     after.split_whitespace().nth(19)?.parse().ok()
 }
 
-/// Kill every process of this kind that runs as the VM `id`. `Ok` once none does.
+/// Kill every process of this kind that runs as the VM `id`, whatever becomes of the others. `Ok` once
+/// none does.
 pub(super) async fn reap(id: &str) -> Result<(), String> {
     let proc = Path::new("/proc");
-    for fc in running(proc, id)? {
-        ended(fc).await?;
+    let ends = join_all(running(proc, id)?.into_iter().map(ended)).await;
+    let alive: Vec<String> = ends.into_iter().filter_map(Result::err).collect();
+    if !alive.is_empty() {
+        return Err(alive.join("; "));
     }
     // One that was being started meanwhile.
     match running(proc, id)?.is_empty() {
