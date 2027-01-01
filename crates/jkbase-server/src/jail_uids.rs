@@ -3,8 +3,9 @@
 
 use std::ops::RangeInclusive;
 
-/// Every build VM.
-pub(crate) const BUILD: u32 = 100_000;
+/// Every build VM. Above the uids of users (`UID_MAX`, 60000) and below the subordinate ones
+/// (`SUB_UID_MIN`, 100000), where Ubuntu gives the first user 100000-165535 for containers.
+pub(crate) const BUILD: u32 = 90_000;
 /// A mail VM: this plus the last octet of its address, so no two live ones share a uid.
 pub(crate) const MAIL_BASE: u32 = 200_000;
 /// An app's or a database's VM that runs in a jail, likewise: their slots are of one kind, and never

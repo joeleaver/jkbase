@@ -51,7 +51,7 @@ fn the_rules_are_the_jails_uids_and_no_others() {
     assert_eq!(
         rules(),
         [
-            "-A JKJAILOUT -m owner --uid-owner 100000 -j DROP",
+            "-A JKJAILOUT -m owner --uid-owner 90000 -j DROP",
             "-A JKJAILOUT -m owner --uid-owner 200002-200254 -j DROP",
             "-A JKJAILOUT -m owner --uid-owner 210002-210254 -j DROP",
         ]

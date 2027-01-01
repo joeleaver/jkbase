@@ -55,8 +55,10 @@ async fn vmm_fence_onbox() {
     let net = |who: &str| std::fs::read_link(format!("/proc/{who}/ns/net")).unwrap();
     assert_ne!(net("self"), net("1"), "start it with tools/onbox-ns.sh");
 
-    let uids = [100_000, 200_002, 200_254, 210_002, 210_254];
-    let others = [0, 1000, 99_999, 100_001, 200_001, 200_255, 210_001, 210_255];
+    let uids = [90_000, 200_002, 200_254, 210_002, 210_254];
+    let others = [
+        0, 1000, 89_999, 90_001, 100_000, 200_001, 200_255, 210_001, 210_255,
+    ];
     for host in ["127.0.0.1", "::1"] {
         let tcp = TcpListener::bind((host, 0)).unwrap();
         let (port, udp) = (

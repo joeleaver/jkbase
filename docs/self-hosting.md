@@ -155,9 +155,10 @@ It bakes the build CA into the images, from `/var/jkbase/build-ca/ca.crt` (made 
 ## The firewall rule for VM processes
 
 A VM's process makes no connections of its own: what its guest sends comes by the VM's network device. The server says
-so to the firewall too. The chain `JKJAILOUT`, first in `OUTPUT` of the table `mangle`, for IPv4 and IPv6, drops every
-packet sent by a process with the uid of a jailed VM: 100000, 200002–200254 and 210002–210254. **Give no user or service
-of the host one of these uids**, subordinate ids (`/etc/subuid`) of containers included.
+so to the firewall too. The chain `JKJAILOUT`, first in `OUTPUT` of the table `mangle`, for IPv4 and IPv6, drops what
+processes with the uid of a jailed VM send: 90000, 200002–200254 and 210002–210254. **Give no user or service of the
+host one of these uids**, subordinate ids (`/etc/subuid`) of containers included. Ubuntu's range for the first user,
+100000–165535, has none of them; the one for the second, 165536–231071, does, so give that user another.
 
 The server puts the rules up when it starts, reads them back every 30 seconds and before it starts a VM in a jail, and
 puts back what is missing. Other rules are left alone. A server that can't put them up logs an error and starts no VM in a

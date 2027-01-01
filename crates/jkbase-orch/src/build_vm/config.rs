@@ -94,7 +94,7 @@ pub struct BuildVmConfig {
     pub chroot_base: PathBuf,
     /// cgroup-v2 mount, default `/sys/fs/cgroup`.
     pub cgroup_mount: PathBuf,
-    /// Dedicated non-root build uid/gid (default 100000).
+    /// Dedicated non-root build uid/gid.
     pub uid: u32,
     pub gid: u32,
     /// Root-owned parent cgroup whose ceilings the jailed uid cannot raise.
