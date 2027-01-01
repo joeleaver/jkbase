@@ -2,6 +2,7 @@
 //! made or asked for.
 
 use super::*;
+use crate::vm_launch::earlier::tests::stand_in;
 use std::os::unix::fs::symlink;
 
 struct Host {
@@ -185,21 +186,14 @@ async fn only_the_vm_ends() {
     let dir = tempfile::tempdir().unwrap();
     let m = Machine::new(dir.path());
     let id = format!("free{}", std::process::id());
-    let start = |vm: &str| {
-        let run = dir.path().join("run").join(vm);
-        std::fs::create_dir_all(&run).unwrap();
-        // It waits for a line that never comes.
-        std::process::Command::new("bash")
-            .args(["-c", "read -r", "firecracker", "--api-sock"])
-            .arg(run.join("firecracker.sock"))
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap()
-    };
+    let run = dir.path().join("run");
+    for vm in [&id, &format!("{id}.db"), &format!("{id}0")] {
+        std::fs::create_dir_all(run.join(vm)).unwrap();
+    }
     let (mut own, mut db, mut longer) = (
-        start(&id),
-        start(&format!("{id}.db")),
-        start(&format!("{id}0")),
+        stand_in(&run, &id).await,
+        stand_in(&run, &format!("{id}.db")).await,
+        stand_in(&run, &format!("{id}0")).await,
     );
     let is = |c: &std::process::Child| BTreeSet::from([c.id()]);
     // Until it is what it was started as.

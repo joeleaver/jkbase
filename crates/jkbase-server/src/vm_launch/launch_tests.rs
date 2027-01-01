@@ -71,11 +71,13 @@ async fn both_kinds_have_to_be_gone() {
     assert_eq!(l.kind_of(&id, pid).unwrap(), Some(Kind::Earlier));
     assert_eq!(Kind::of(&adopt().unwrap()), Kind::Earlier);
 
-    // What a crash may leave, with nothing in it, costs the VM nothing.
+    // What a crash may leave, with nothing in it, costs the VM nothing: an adoption asks just this. (A
+    // directory can't stand in for it there: the kernel's has a list of processes, and goes even so.)
     let leaf = dir.path().join("cg/jkbase-app").join(&id);
     std::fs::create_dir_all(&leaf).unwrap();
-    assert_eq!(Kind::of(&adopt().unwrap()), Kind::Earlier);
+    l.jail_is_clear(&id).unwrap();
     assert!(!leaf.exists());
+    assert_eq!(Kind::of(&adopt().unwrap()), Kind::Earlier);
     // One with a cgroup below it can't be removed, though no process is in the leaf itself.
     std::fs::create_dir_all(leaf.join("held")).unwrap();
     std::fs::write(leaf.join("cgroup.procs"), "").unwrap();

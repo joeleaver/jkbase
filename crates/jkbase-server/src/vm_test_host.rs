@@ -378,9 +378,16 @@ impl Host {
         if !held.contains(&ATTACH) {
             disk.go.add_permits(1000);
         }
-        // Waits to be killed, under a command line like the real one's.
+        // Waits to be killed, with the real one's arguments as its own and no child that could outlive
+        // it: a pipe it holds open itself never says anything.
         let fc = self.dir.path().join("fc");
-        let script = "#!/bin/bash\necho >> \"$0.starts\"\nexec -a \"firecracker $*\" sleep 600\n";
+        let script = "#!/bin/bash\necho >> \"$0.starts\"\nread -rt 600 <> \"$0.pipe\"\n";
+        let pipe = std::ffi::CString::new(format!("{}.pipe", fc.display())).unwrap();
+        // The host's VMs share it.
+        if !fc.exists() {
+            // SAFETY: a valid path that outlives the call.
+            assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        }
         std::fs::write(&fc, script).unwrap();
         std::fs::set_permissions(&fc, PermissionsExt::from_mode(0o755)).unwrap();
         let mut plat = self.plat().await;

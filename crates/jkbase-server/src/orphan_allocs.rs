@@ -177,6 +177,7 @@ mod onbox;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vm_launch::earlier::tests::stand_in;
     use jkbase_control::store::{Project, ProjectState, SnapshotMeta};
 
     struct Fx {
@@ -266,18 +267,15 @@ mod tests {
         slot.ip = "127.0.0.9".into(); // nobody listens there
         slot.tap_device = "jkbor9".into();
         f.store.save_vm_allocation(&slot).unwrap();
-        let sock = f.data.join("run/orphan-reap-test/firecracker.sock");
-        let name = format!("vmm --api-sock {}", sock.display());
-        let mut vmm = tokio::process::Command::new("bash")
-            .args(["-c", "exec -a \"$0\" sleep 60", &name])
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+        let mut vmm = stand_in(&f.data.join("run"), "orphan-reap-test").await;
         let plat = PlatformState::for_test(&f.data, f.store.clone());
         cleanup_orphans(&Arc::new(Mutex::new(plat))).await;
         assert!(f.store.list_vm_allocations().unwrap().is_empty());
-        let ended = tokio::time::timeout(Duration::from_secs(1), vmm.wait()).await;
-        assert!(ended.is_ok(), "it still runs");
+        // Killed by now, if at all: before the slot went.
+        let ended = vmm.try_wait().unwrap();
+        vmm.kill().unwrap();
+        vmm.wait().unwrap();
+        assert!(ended.is_some(), "it still runs");
     }
 
     fn alloc(id: &str, host: &str) -> VmAllocation {
