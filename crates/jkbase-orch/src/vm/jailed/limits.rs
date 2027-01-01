@@ -19,6 +19,7 @@ impl Jail {
     /// P0-JAIL-3: what the kernel says, not what we asked for.
     pub(super) fn verify(&self, pid: u32) -> Result<()> {
         self.verify_process(pid)?;
+        crate::own_sockets::verify(pid)?;
         self.verify_limits()
     }
 

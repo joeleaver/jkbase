@@ -18,12 +18,14 @@
 //!   A jailed VMM's command line has no host path, so nothing that searches for one finds it.
 //! - **P0-JAIL-5** What was opened to a VM's gid is root's alone again before the VM counts as gone
 //!   ([`clear`]): the gid is another VM's next.
+//! - **P0-JAIL-6** It makes no connections of its own ([`own_sockets`]).
 
 use super::data_drive::{self, DataDrive};
 use super::{FcHandle, VmConfig, VmInstance};
 use crate::fc_process::proc_alive_at;
 use crate::firecracker::FirecrackerClient;
 use crate::jailer::{JailerConfig, JailerLayout, chown_to, sanitize_id};
+use crate::own_sockets;
 use anyhow::{Context, Result, bail, ensure};
 use ram::RamFiles;
 use std::os::unix::fs::PermissionsExt;
@@ -31,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
@@ -142,12 +144,12 @@ impl Jail {
     async fn spawn(&self, config: &VmConfig, vm_dir: &Path) -> Result<(Child, FirecrackerClient)> {
         let log = crate::console_log::fresh(&vm_dir.join("console.log"))
             .context("failed to create VM console log")?;
-        let args = self
+        let mut jailer = self
             .jailer(&config.firecracker_bin, config.mem_size_mib)
-            .argv(&self.layout);
+            .command(&self.layout)
+            .await?;
         info!(jail = %self.config.id, uid = self.config.uid, "starting jailed Firecracker");
-        let mut process = Command::new(&self.config.jailer_bin)
-            .args(args)
+        let mut process = jailer
             .env_clear()
             .stdin(std::process::Stdio::null())
             .stderr(log.try_clone()?)
@@ -413,6 +415,12 @@ impl VmInstance {
             proc_alive_at(fc_pid, fc_starttime),
             "pid {fc_pid} is not the VM's any more"
         );
+        // It can't be put on a process that runs. The host's firewall counts for this one too.
+        match own_sockets::stands(fc_pid) {
+            Ok(true) => {}
+            Ok(false) => info!(id, "adopted without P0-JAIL-6's filter: its next start has it"),
+            Err(e) => warn!(id, error = %format!("{e:#}"), "can't tell an adopted VM's filters"),
+        }
         in_one_go(|| jail.settle())?;
         Ok(VmInstance {
             id: id.to_string(),
