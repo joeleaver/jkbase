@@ -415,10 +415,10 @@ impl VmInstance {
             proc_alive_at(fc_pid, fc_starttime),
             "pid {fc_pid} is not the VM's any more"
         );
-        // It can't be put on a process that runs. The host's firewall counts for this one too.
+        // For the log only: a filter can't be put on another process.
         match own_sockets::stands(fc_pid) {
             Ok(true) => {}
-            Ok(false) => info!(id, "adopted without P0-JAIL-6's filter: its next start has it"),
+            Ok(false) => info!(id, "the socket filter goes on at this VM's next start"),
             Err(e) => warn!(id, error = %format!("{e:#}"), "can't tell an adopted VM's filters"),
         }
         in_one_go(|| jail.settle())?;

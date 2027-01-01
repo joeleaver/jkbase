@@ -16,8 +16,8 @@
 //! the `Async` disk engine. Opening a TAP is an `open` and `ioctl`s. **Before the release is changed or
 //! one of these is used, look again.**
 //!
-//! The host's firewall says the same of the jails' uids (`vmm_fence` in `jkbase-server`), also for a VM
-//! that an earlier release started.
+//! The host's firewall has a rule to the same end, by the jails' uids (`vmm_fence` in `jkbase-server`).
+//! It doesn't see sockets the kernel makes for itself; here the calls that lead to them are refused.
 
 use anyhow::{Context, Result, ensure};
 use libc::{
@@ -161,8 +161,7 @@ pub(crate) fn verify(pid: u32) -> Result<()> {
     Ok(())
 }
 
-/// Whether the jailed process `pid`, whose guest runs, has ours beside Firecracker's own. Without: an
-/// earlier release started it.
+/// Whether the jailed process `pid`, whose guest runs, has ours beside Firecracker's own.
 pub(crate) fn stands(pid: u32) -> Result<bool> {
     Ok(more_than_ours(pid)? >= 2)
 }
