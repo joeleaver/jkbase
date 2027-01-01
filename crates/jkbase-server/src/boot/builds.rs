@@ -51,7 +51,7 @@ pub(crate) async fn prepare_build_net(
         &data_dir.join("bj"),
     ))
     .await;
-    let build_uid = 100_000u32;
+    let build_uid = crate::jail_uids::BUILD;
     // Bind the public-any (:3129) egress proxy listener BEFORE arming the firewall
     // scoping, so the per-VM :3129 grant is never opened toward a port nothing is
     // listening on (firewall posture stays consistent with the live service). OPT-IN:
