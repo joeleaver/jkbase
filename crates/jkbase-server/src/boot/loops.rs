@@ -6,6 +6,7 @@ use crate::cli::Args;
 use crate::db_backup_check;
 use crate::db_backup_loop::{db_backup_nightly_loop, db_backup_retry_loop};
 use crate::db_ops::DbBackupCtx;
+use crate::earlier_moves::{self, Mover};
 use crate::files_limits;
 use crate::idle::idle_detection_loop;
 use crate::keep_warm::held_awake;
@@ -35,7 +36,7 @@ pub(crate) fn spawn_loops(
     db_backup_ctx: &DbBackupCtx,
     live: Connections,
     sent: SentByProxy,
-) {
+) -> Mover {
     // What the operator set for single projects at the files address, told again every few
     // seconds.
     if let Some(files) = sent.files_address.clone() {
@@ -60,6 +61,15 @@ pub(crate) fn spawn_loops(
         error!(error = %e, "db backups are not checked: no thread");
     }
 
+    let (db, l4, mail) = (
+        live.db_relays.clone(),
+        live.l4_plane.clone(),
+        live.mail.clone(),
+    );
+    let held = move |vm_id: &str| held_awake(vm_id, Some(&db), Some(&l4), Some(&mail));
+    // Whether or not idle VMs are put to sleep.
+    let earlier = earlier_moves::start(planes, activity_tracker, Arc::new(held.clone()));
+
     // Spawn idle detection loop
     if args.idle_timeout_secs > 0 {
         let idle_timeout = Duration::from_secs(args.idle_timeout_secs);
@@ -67,12 +77,6 @@ pub(crate) fn spawn_loops(
             timeout_secs = args.idle_timeout_secs,
             "idle detection enabled"
         );
-        let (db, l4, mail) = (
-            live.db_relays.clone(),
-            live.l4_plane.clone(),
-            live.mail.clone(),
-        );
-        let held = move |vm_id: &str| held_awake(vm_id, Some(&db), Some(&l4), Some(&mail));
         tokio::spawn(idle_detection_loop(
             planes.platform.clone(),
             planes.routing.clone(),
@@ -105,6 +109,7 @@ pub(crate) fn spawn_loops(
         sent,
         live.mail,
     ));
+    earlier
 }
 
 /// How often a tombstoned project's failed cleanup is retried.

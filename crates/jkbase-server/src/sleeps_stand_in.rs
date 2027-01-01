@@ -15,6 +15,7 @@ use jkbase_control::store::{Project, ProjectState, Store, VmAllocation};
 use jkbase_proxy::WakeError;
 use std::collections::VecDeque;
 use std::os::unix::fs::FileExt;
+use std::sync::atomic::AtomicBool;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::Semaphore;
@@ -184,6 +185,7 @@ struct Api {
     cpus: std::sync::Mutex<Cpus>,
     /// The requests, also the agent's, in order.
     asked: std::sync::Mutex<Vec<String>>,
+    refuses_syncs: AtomicBool,
 }
 
 impl Api {
@@ -267,9 +269,11 @@ async fn answer(mut conn: impl AsyncRead + AsyncWrite + Unpin, api: Arc<Api>) {
     }
     let what = if got.contains("Paused") { "Paused" } else { "" };
     api.asked.lock().unwrap().push(format!("{line} {what}"));
-    if line.contains("/_jkbase/sync") && api.makes == Makes::SyncHangs {
+    let sync = line.contains("/_jkbase/sync");
+    if sync && api.makes == Makes::SyncHangs {
         std::future::pending::<()>().await;
     }
+    let refused = sync && api.refuses_syncs.load(SeqCst);
     if line.starts_with("PATCH /drives/data") {
         match api.makes {
             Makes::SwitchWaits => api.may_pause.acquire().await.unwrap().forget(),
@@ -278,7 +282,7 @@ async fn answer(mut conn: impl AsyncRead + AsyncWrite + Unpin, api: Arc<Api>) {
         }
     }
     let of_vm = line.starts_with("PATCH /vm ") || line.contains("/snapshot/create");
-    let status = if !of_vm || api.vm_request(&got).await {
+    let status = if !refused && (!of_vm || api.vm_request(&got).await) {
         "200 OK"
     } else {
         "400 Bad Request"
@@ -348,6 +352,7 @@ impl Vm {
                 ..Default::default()
             }),
             asked: Default::default(),
+            refuses_syncs: Default::default(),
         });
         let serving = api.clone();
         tokio::spawn(async move {
@@ -437,6 +442,11 @@ impl Vm {
             assert!(began.elapsed() < Duration::from_secs(20), "no {what}");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    /// Whether the agent says from now on that it couldn't write everything out.
+    pub(super) fn refuse_syncs(&self, refuse: bool) {
+        self.api.refuses_syncs.store(refuse, SeqCst);
     }
 
     /// How often.

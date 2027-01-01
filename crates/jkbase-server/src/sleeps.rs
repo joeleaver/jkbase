@@ -181,7 +181,7 @@ impl Sleeps {
         true
     }
 
-    fn may_run_on(&self, id: &str) -> bool {
+    pub(crate) fn may_run_on(&self, id: &str) -> bool {
         self.going.get(id).is_some_and(|g| !g.must_stop)
     }
 }

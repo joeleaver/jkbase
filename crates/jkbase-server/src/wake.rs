@@ -206,6 +206,11 @@ fn stamp_of(m: &SnapshotMeta) -> Option<(Kind, &str)> {
     }
 }
 
+/// Whether an earlier release took it, or it is of a VM that was started as that one did.
+pub(crate) fn is_of_earlier_kind(m: &SnapshotMeta) -> bool {
+    matches!(stamp_of(m), Some((Kind::Earlier, _)))
+}
+
 /// Decide whether a hibernation snapshot can be restored **byte-correct**, or whether the wake
 /// must fail OPEN to a clean cold boot from the current rootfs. Returns `(Some` to restore it so
 /// | `None` to cold-boot, a `wake_outcome` label`)`.

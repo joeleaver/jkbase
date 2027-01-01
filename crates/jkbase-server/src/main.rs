@@ -34,7 +34,9 @@ mod disk_sleep;
 mod disk_sweep;
 mod disk_sweep_jail;
 mod dns_forwarder;
+mod earlier_moves;
 mod files_limits;
+mod flush_tries;
 mod ha_lease;
 mod ha_placement;
 mod handoff;
@@ -318,6 +320,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
         fc_stopping: HashMap::new(),
         closing: false,
         sleeps: Default::default(),
+        flush_tries: Default::default(),
         deploying: Default::default(),
         vm_ends: vm_ends.clone(),
         store: store.clone(),
@@ -325,6 +328,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
             .fc_dir
             .join("release-v1.15.1-x86_64/firecracker-v1.15.1-x86_64"),
         earlier_launch: args.earlier_launch,
+        earlier_since: earlier_moves::since(&store),
         kernel_path: guest_kernel.clone(),
         base_rootfs_path,
         base_rootfs_hash,
@@ -570,13 +574,13 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
     // id stays tombstoned — unregistrable — until it does. After the reconcilers + adoption above,
     // so the teardown sees the settled platform state.
     tokio::spawn(jkbase_control::api::server_names_loop(state.clone()));
-    boot::loops::spawn_project_delete_retry_loop(state);
+    boot::loops::spawn_project_delete_retry_loop(state.clone());
 
     if let Some(edge) = &static_edge {
         boot::static_copies::start(edge, &data_dir, &store);
     }
 
-    boot::loops::spawn_loops(
+    let earlier = boot::loops::spawn_loops(
         &args,
         &planes,
         &activity_tracker,
@@ -592,6 +596,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
             storage_downloads,
         },
     );
+    let _ = state.earlier_vms.set(Arc::new(earlier)); // set nowhere else
 
     boot::egress_proxies::spawn_egress_proxies(&args, &data_dir, public_any_proxy, build_peers);
 

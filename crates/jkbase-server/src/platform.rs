@@ -2,6 +2,7 @@
 //! disk-lease token, plus the host facts each VM is booted from) and the small pure helpers that
 //! read or allocate from it.
 
+use crate::flush_tries::FlushTries;
 use crate::l4_ports::{
     L4_PORT_RANGE, l4_bind_probe, l4_port_candidates, next_agent_udp_port, validate_l4_port_range,
 };
@@ -144,6 +145,7 @@ pub(crate) struct PlatformState {
     pub(crate) vm_incarnations: Incarnations,
     /// The VMs falling asleep that can still be kept awake, see [`Sleeps`].
     pub(crate) sleeps: Sleeps,
+    pub(crate) flush_tries: FlushTries,
     /// The base-rootfs hash each RUNNING VM is ACTUALLY mapped against (cold boot ⇒ the current
     /// hash; a restored VM ⇒ the hash it restored from, which after a redeploy is the OLD blob,
     /// not `base_rootfs_hash`). Stamped into the snapshot at hibernate so the next restore + the
@@ -174,6 +176,8 @@ pub(crate) struct PlatformState {
     pub(crate) firecracker_bin: PathBuf,
     /// The operator's switch `--earlier-launch` ([`crate::vm_launch::Launcher::starts_as`]).
     pub(crate) earlier_launch: bool,
+    /// [`Store::earlier_vms_since`], if it could be read: see [`crate::earlier_moves`].
+    pub(crate) earlier_since: Option<u64>,
     pub(crate) kernel_path: PathBuf,
     /// The content-addressed base rootfs every VM boots from: `base-rootfs/<hash>.ext4`,
     /// an IMMUTABLE blob. A redeploy that ships a new agent mints a new hash/blob next to
@@ -237,6 +241,7 @@ impl PlatformState {
             fc_stopping: HashMap::new(),
             closing: false,
             sleeps: Sleeps::default(),
+            flush_tries: FlushTries::default(),
             deploying: Deploying::default(),
             vm_ends: VmEnds::default(),
             vm_rootfs_hashes: HashMap::new(),
@@ -244,6 +249,8 @@ impl PlatformState {
             store,
             firecracker_bin: PathBuf::from("/nonexistent/firecracker"),
             earlier_launch: false,
+            // Long ago.
+            earlier_since: Some(0),
             kernel_path: PathBuf::from("/nonexistent/vmlinux"),
             base_rootfs_path: PathBuf::from("/nonexistent/rootfs"),
             base_rootfs_hash: "c".repeat(64),

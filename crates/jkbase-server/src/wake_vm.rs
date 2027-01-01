@@ -23,7 +23,7 @@ use crate::vm_runtime::write_handoff_record;
 use crate::wake::snapshot_restore_decision;
 use crate::wake_boot::{Booted, WakeBoot};
 use crate::wake_commit::{abort_wake, persist_active, still_this_incarnation};
-use crate::{layer_plan, vm_identity};
+use crate::{earlier_moves, layer_plan, vm_identity};
 use anyhow::{Context, Result};
 use jkbase_common::vm_paths;
 use jkbase_control::api::DeployCommit;
@@ -353,6 +353,7 @@ async fn restore_or_boot(
         vm: fc,
         rootfs_hash: ran_hash,
         outcome,
+        of_earlier,
     } = match booted {
         Ok(booted) => booted,
         Err(e) => {
@@ -414,6 +415,9 @@ async fn restore_or_boot(
     if let Some(guard) = disk_guard {
         plat.disk_tokens
             .insert(project_id.to_string(), guard.disarm());
+    }
+    if of_earlier {
+        earlier_moves::restored(&plat, project_id);
     }
     plat.vms.insert(project_id.to_string(), fc);
     plat.vm_states

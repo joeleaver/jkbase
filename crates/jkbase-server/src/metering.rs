@@ -4,10 +4,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
+/// USER_HZ, as `/proc` counts a process's times: 100/s on x86_64 Linux (the prod target). If the host
+/// arch ever changes, switch to `libc::sysconf(_SC_CLK_TCK)`.
+pub(crate) const HZ: u64 = 100;
+
 /// Cumulative CPU jiffies (utime + stime) for `pid`, or `None` if unreadable.
-/// Values are USER_HZ jiffies — 100/s on x86_64 Linux (the prod target); the
-/// jiffies->seconds divide-by-100 is applied display-side. If the host arch ever
-/// changes, switch to `libc::sysconf(_SC_CLK_TCK)`.
+/// Values are jiffies of [`HZ`]; the division to seconds is applied display-side.
 pub fn read_cpu_jiffies(pid: u32) -> Option<u64> {
     let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // The "(comm)" field can contain spaces and parens; everything after the

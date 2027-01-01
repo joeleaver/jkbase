@@ -21,12 +21,12 @@ use crate::teardown::force_stop_and_cleanup;
 use crate::vm_identity::VmRole;
 use crate::vm_lock::VmGuard;
 use crate::vm_retire::{take_hold, take_running};
-use crate::{handoff, vm_identity};
+use crate::{earlier_moves, handoff, vm_identity};
 use jkbase_common::vm_paths;
 use jkbase_control::store::{ProjectState, SnapshotMeta};
 use jkbase_orch::vm::VmInstance;
 use jkbase_orch::vm::snapshot::{Hung, files_in};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tracing::info;
 
@@ -36,8 +36,8 @@ const LAST_WORDS: Duration = Duration::from_secs(3);
 /// Why a VM is put to sleep, which decides whether that can be called off.
 pub(crate) enum Why<'a> {
     /// Nobody uses it. Whoever wants it before it sleeps has it back, and so does everybody if the
-    /// snapshot fails. `held` says of a VM id whether something live but silent keeps it awake
-    /// ([`crate::keep_warm::held_awake`], §5/§3(d)).
+    /// snapshot fails. `held` says of a VM id whether it is in use after all: something live but silent
+    /// keeps it awake ([`crate::keep_warm::held_awake`], §5/§3(d)), or somebody used it just now.
     Idle {
         held: &'a (dyn Fn(&str) -> bool + Send + Sync),
     },
@@ -79,13 +79,41 @@ async fn end(
     force_stop_and_cleanup(vm, platform, None).await;
 }
 
-/// The last thing a VM of [`Kind::Earlier`](crate::vm_launch::Kind::Earlier) is asked when it is to
-/// sleep, and **the one place that decides how long it is waited for**. It is stopped next, as no
-/// snapshot is ever made of one: the VM that starts after it, launched as all are, couldn't load it.
-async fn flush_earlier_kind(id: &str, agent_ip: &str) {
-    if sync_agent(agent_ip, LAST_SYNC).await == Flush::NotConfirmed {
-        tracing::warn!(project = %id, "stopping a VM of an earlier start, though its last flush isn't confirmed");
+/// What becomes of a VM that was asked to write its files out. An error: it runs on for now, and why.
+///
+/// One that must stop goes whatever was said, and so does an idle one whose [tries](crate::flush_tries)
+/// have run out. `leaves_nothing`: it is stopped without a snapshot. A mail VM has rules of its own for
+/// when it may sleep ([`crate::mail_vm::may_snapshot`]).
+fn after_flush(
+    plat: &mut PlatformState,
+    id: &str,
+    incarnation: u64,
+    flush: Flush,
+    leaves_nothing: bool,
+    why: &Why<'_>,
+) -> anyhow::Result<()> {
+    let run_out = plat.flush_tries.run_out(id, incarnation, Instant::now());
+    if flush == Flush::Confirmed {
+        plat.flush_tries.forget(id);
     }
+    let Why::Idle { held } = why else {
+        return Ok(());
+    };
+    // Told so since it began to fall asleep.
+    if !plat.sleeps.may_run_on(id) {
+        return Ok(());
+    }
+    if flush == Flush::NotConfirmed && vm_identity::split_vm_id(id).1 != VmRole::Mail {
+        let (tries, running) = (&mut plat.flush_tries, &plat.vm_incarnations);
+        tries.failed(id, incarnation, Instant::now(), |id, of| {
+            running.is_current(id, of)
+        });
+        anyhow::ensure!(run_out, "its flush isn't confirmed; tried again later");
+        tracing::warn!(project = %id, leaves_nothing, "the VM goes to sleep, though it never confirmed a flush");
+    }
+    // Whoever uses one that leaves nothing loses it, and the flush may have taken a while.
+    anyhow::ensure!(!leaves_nothing || !held(id), "in use again");
+    Ok(())
 }
 
 /// [`hibernate_project`] for the loops that serve every app: they don't wait for a VM another
@@ -148,7 +176,7 @@ async fn fall_asleep(
         return;
     }
     let base = vm_identity::split_vm_id(project_id).0;
-    let calls = match why {
+    let calls = match &why {
         // Re-check under the platform lock what the idle loop read without it: a DB relay or mail
         // session may have appeared since (both are reserved before their wake, so a racing
         // connection is already counted here), or an L4 flow been promoted, and the VM would be
@@ -158,6 +186,10 @@ async fn fall_asleep(
         // Nor one that somebody queues for: they found no sleep yet to call off.
         Why::Idle { held } => {
             if held(project_id) || plat.deploying.contains(base) || vm.waited_for() {
+                return;
+            }
+            if let Some(why) = earlier_moves::kept_awake(&plat, project_id) {
+                info!(project = %project_id, %why, "idle, but not stopped yet");
                 return;
             }
             let Some(calls) = plat.sleeps.begin(project_id) else {
@@ -228,10 +260,10 @@ async fn fall_asleep(
         let plat = platform.lock().await;
         plat.sleeps.is_of_earlier_kind(&fc)
     };
-    // Never again a snapshot of this one, so it sleeps without: the next visitor boots it afresh.
-    // Stopping a healthy VM is right here because the alternative is to keep an idle one in memory
-    // for ever, and it comes when nobody uses the VM, its files written out. Somebody who wants it
-    // by now still has it back.
+    // No snapshot is ever made of an earlier kind: the VM that starts after it, launched as all are,
+    // couldn't load it. So it sleeps without, and the next visitor boots it afresh. Stopping a healthy VM
+    // is right here because the alternative is to keep an idle one in memory for ever, and it comes
+    // when nobody uses the VM, its files written out. Somebody who wants it by now still has it back.
     // The same for one that can't leave a copy's live device, as its guest is owed a write error: the
     // sync below still tells it.
     let no_snapshot = earlier
@@ -245,24 +277,27 @@ async fn fall_asleep(
     // block shutdown.
     let never = Calls::default();
     let heard = calls.as_ref().unwrap_or(&never);
-    let sync_wait = if no_snapshot { LAST_SYNC } else { LAST_WORDS };
+    // Nobody waits for an idle one's: whoever wants it calls the sleep off.
+    let sync_wait = match calls.is_none() && !no_snapshot {
+        true => LAST_WORDS,
+        false => LAST_SYNC,
+    };
     let last_words = async {
         let logs = tokio::time::timeout(LAST_WORDS, shipper.ship(project_id, &agent_ip));
-        let flush = async {
-            match earlier {
-                true => flush_earlier_kind(project_id, &agent_ip).await,
-                false => drop(sync_agent(&agent_ip, sync_wait).await),
-            }
-        };
-        let _ = tokio::join!(logs, flush);
+        tokio::join!(logs, sync_agent(&agent_ip, sync_wait)).1
     };
-    let unwanted = tokio::select! {
+    let (unconfirmed, sleeps) = tokio::select! {
         biased;
-        () = heard.wanted() => false,
-        () = last_words => true,
+        () = heard.wanted() => (true, Err(anyhow::anyhow!("wanted again"))),
+        flush = last_words => {
+            let plat = &mut *platform.lock().await;
+            let sleeps = after_flush(plat, project_id, incarnation, flush, no_snapshot, &why);
+            (flush == Flush::NotConfirmed, sleeps)
+        }
     };
-    if no_snapshot && unwanted {
-        tracing::warn!(project = %project_id, earlier, "the VM isn't to be snapshotted any more; stopping it");
+    if no_snapshot && sleeps.is_ok() {
+        // In full what is lost with it, if anything is.
+        tracing::warn!(project = %project_id, earlier, unconfirmed, "the VM isn't to be snapshotted any more; stopping it");
         end(vm, platform, fc, disk.as_ref()).await;
         return;
     }
@@ -280,7 +315,7 @@ async fn fall_asleep(
     };
     let (snapshot, disk_of) = (&snapshot_dir, disk.as_ref());
     let take = async {
-        anyhow::ensure!(!no_snapshot, "wanted again");
+        sleeps?;
         take_snapshot(&fc, snapshot, room, heard, disk_of, writer.clone()).await
     };
     let taken = match &calls {
@@ -398,7 +433,7 @@ async fn fall_asleep(
         base_rootfs_hash,
         rootfs_hash_v2,
         deployment_version,
-        unconfirmed: false,
+        unconfirmed,
     };
     // Past this point the FC is dead and its disk released, so a store error must not strand the
     // id in `Hibernating` (wakes would time out on it): `publish_snapshot` fails OPEN — no snapshot

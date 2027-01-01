@@ -36,6 +36,8 @@ pub(crate) struct Booted {
     /// Of the rootfs it ACTUALLY runs, for its next snapshot's stamp.
     pub(crate) rootfs_hash: String,
     pub(crate) outcome: &'static str,
+    /// It was restored from a snapshot of the earlier kind.
+    pub(crate) of_earlier: bool,
 }
 
 impl Booted {
@@ -56,6 +58,7 @@ impl WakeBoot<'_> {
                     vm,
                     rootfs_hash: restore.rootfs_hash.clone(),
                     outcome: RESTORED,
+                    of_earlier: restore.kind == Kind::Earlier,
                 },
                 Err(outcome) => {
                     // P0-DISK: its Firecracker may have resumed the guest. It must be dead before the
@@ -153,6 +156,7 @@ impl WakeBoot<'_> {
             vm,
             rootfs_hash: self.rootfs_hash.to_string(),
             outcome,
+            of_earlier: false,
         })
     }
 }
