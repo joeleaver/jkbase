@@ -45,6 +45,7 @@ pub(crate) fn run(command: &str) {
 fn rules() -> String {
     [
         "iptables-save",
+        "ip6tables-save",
         "ebtables -t filter -L",
         "ebtables -t nat -L",
     ]
@@ -264,13 +265,19 @@ fn quietly(command: &str) -> bool {
 /// Remove the chains of jkbase's and the hooks into them, on a machine that had none.
 pub(crate) fn clean_rules() {
     // Every hook into a chain of jkbase's, then the chains.
-    for (hook, chain) in [("INPUT", "JKMAILFW"), ("FORWARD", "JKMAILFWD")] {
-        while output(&format!("iptables -w -t mangle -C {hook} -j {chain}")).0 {
-            quietly(&format!("iptables -w -t mangle -D {hook} -j {chain}"));
+    for (cmd, hook, chain) in [
+        ("iptables", "INPUT", "JKMAILFW"),
+        ("iptables", "FORWARD", "JKMAILFWD"),
+        ("iptables", "OUTPUT", "JKJAILOUT"),
+        ("ip6tables", "OUTPUT", "JKJAILOUT"),
+    ] {
+        let mangle = format!("{cmd} -w -t mangle");
+        while output(&format!("{mangle} -C {hook} -j {chain}")).0 {
+            quietly(&format!("{mangle} -D {hook} -j {chain}"));
         }
-        if output(&format!("iptables -w -t mangle -S {chain}")).0 {
-            quietly(&format!("iptables -w -t mangle -F {chain}"));
-            quietly(&format!("iptables -w -t mangle -X {chain}"));
+        if output(&format!("{mangle} -S {chain}")).0 {
+            quietly(&format!("{mangle} -F {chain}"));
+            quietly(&format!("{mangle} -X {chain}"));
         }
     }
     let guard = crate::tap::RUNTIME_SOURCE_GUARD_CHAIN;

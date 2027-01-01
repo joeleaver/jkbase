@@ -54,7 +54,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 use tokio::sync::{Mutex, Notify};
 
 use tracing::{error, info, warn};
@@ -233,8 +233,9 @@ impl BuildVm {
 
         let jcfg = Self::jailer_config(id, config);
         info!(id, log = %log_path.display(), "spawning build microVM via jailer");
-        let mut process = Command::new(&config.jailer_bin)
-            .args(jcfg.argv(layout))
+        let mut process = jcfg
+            .command(layout)
+            .await?
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true) // panic backstop; teardown is the real guarantee
@@ -332,6 +333,8 @@ impl BuildVm {
         record: &SealRecord,
     ) -> Result<BuildOutcome> {
         wait_for_socket(&layout.host_socket, process).await?;
+        // P0-JAIL-6, by the kernel's word and before it hears of a guest.
+        crate::own_sockets::verify(process.id().context("the build VM is gone")?)?;
         // Host connects at the absolute socket path; firecracker's --api-sock
         // arg is the chroot-relative one — the two diverge under the jailer.
         let client = FirecrackerClient::new(&layout.host_socket);

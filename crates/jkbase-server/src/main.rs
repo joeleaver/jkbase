@@ -42,6 +42,7 @@ mod ha_placement;
 mod handoff;
 mod hibernate;
 mod idle;
+mod jail_uids;
 mod keep_warm;
 mod l4_ports;
 mod l4_runtime;
@@ -83,6 +84,7 @@ mod vm_retire;
 mod vm_runtime;
 #[cfg(test)]
 mod vm_test_host;
+mod vmm_fence;
 mod wake;
 mod wake_boot;
 mod wake_commit;
@@ -223,6 +225,7 @@ async fn async_main(env_secrets: secret_file::EnvSecrets) -> Result<()> {
 
     let store = Store::open(&db_path)?;
     boot::needs::enforce(&store, &data_dir)?;
+    vmm_fence::start().await; // before anything below can start or adopt a VM
     store.cdn_use_mark(&data_dir.join(CDN_MARK_FILE), jkbase_control::auth::timestamp())?;
     // Off-host backups and the slow tier's provider copies, if configured: checked now so a bad
     // config stops the boot early.

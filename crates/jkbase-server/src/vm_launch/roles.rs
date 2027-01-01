@@ -4,6 +4,7 @@
 //! role has chroots ([`vm_paths::jails`]) and a parent cgroup of its own.
 
 use super::Launcher;
+use crate::jail_uids::{MAIL_BASE, TENANT_BASE};
 use crate::tap::tap_identity;
 use crate::vm_identity::{VmRole, vm_id, vm_size_for};
 use anyhow::{Context, Result, ensure};
@@ -18,10 +19,6 @@ pub(super) const JAILER: &str = "jailer-v1.15.1-x86_64";
 pub(super) const ID_LEN: RangeInclusive<usize> = 1..=64;
 /// What the VMM needs beside the guest's memory.
 const VMM_MIB: u32 = 256;
-/// A VM runs as its role's base plus the last octet of its address, so no two live ones share a uid.
-const MAIL_UID_BASE: u32 = 200_000;
-/// An app's and a database's slots are of one kind, and never the same one.
-const TENANT_UID_BASE: u32 = 210_000;
 
 /// The parent cgroup of the jails of `role`, never below another's: a leaf is the bare project id. **Never
 /// change one while VMs may run under the old one**, they would look gone.
@@ -35,8 +32,8 @@ pub(super) fn parent_cgroup(role: VmRole) -> &'static str {
 
 fn uid_base(role: VmRole) -> u32 {
     match role {
-        VmRole::App | VmRole::Db => TENANT_UID_BASE,
-        VmRole::Mail => MAIL_UID_BASE,
+        VmRole::App | VmRole::Db => TENANT_BASE,
+        VmRole::Mail => MAIL_BASE,
     }
 }
 
@@ -50,7 +47,7 @@ pub(crate) fn jail_uid(role: VmRole, tap: &str) -> Result<u32> {
 
 /// Whether `uid` is one a mail VM runs as: a TAP that belongs to it was a mail VM's.
 pub(crate) fn is_mail_uid(uid: u32) -> bool {
-    (MAIL_UID_BASE..=MAIL_UID_BASE + u32::from(u8::MAX)).contains(&uid)
+    (MAIL_BASE..=MAIL_BASE + u32::from(u8::MAX)).contains(&uid)
 }
 
 impl Launcher {
