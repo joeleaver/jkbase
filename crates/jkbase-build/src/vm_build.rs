@@ -190,7 +190,7 @@ async fn build_target(
     } else {
         // Resolve the language: the explicit jkbase.toml hint, else a cheap host-side
         // sniff of the build subdir (the in-VM lifecycle does the authoritative detect).
-        let l = detect_language(&build_path, spec.language.as_deref());
+        let l = detect_language(spec.kind, &build_path, spec.language.as_deref());
         (l.clone(), l)
     };
     let toolchain = deps

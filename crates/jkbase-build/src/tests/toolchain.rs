@@ -76,13 +76,13 @@ fn detect_language_sniffs_bun_and_honours_hint() {
     std::fs::create_dir_all(&dir).unwrap();
 
     // An explicit hint always wins; an empty hint is ignored.
-    assert_eq!(detect_language(&dir, Some("rust")).as_deref(), Some("rust"));
-    assert_eq!(detect_language(&dir, Some("")), None);
+    assert_eq!(detect_language(TargetKind::Server, &dir, Some("rust")).as_deref(), Some("rust"));
+    assert_eq!(detect_language(TargetKind::Server, &dir, Some("")), None);
     // Bare dir → no detection.
-    assert_eq!(detect_language(&dir, None), None);
+    assert_eq!(detect_language(TargetKind::Server, &dir, None), None);
 
     std::fs::write(dir.join("bun.lock"), "").unwrap();
-    assert_eq!(detect_language(&dir, None).as_deref(), Some("bun"));
+    assert_eq!(detect_language(TargetKind::Server, &dir, None).as_deref(), Some("bun"));
     std::fs::remove_file(dir.join("bun.lock")).unwrap();
 
     // package.json declaring bun as the package manager also counts.
@@ -91,30 +91,56 @@ fn detect_language_sniffs_bun_and_honours_hint() {
         r#"{"packageManager":"bun@1.1.34"}"#,
     )
     .unwrap();
-    assert_eq!(detect_language(&dir, None).as_deref(), Some("bun"));
+    assert_eq!(detect_language(TargetKind::Server, &dir, None).as_deref(), Some("bun"));
 
     // A non-bun package.json sniffs as Node (npm/pnpm/yarn).
     std::fs::write(dir.join("package.json"), r#"{"name":"x"}"#).unwrap();
-    assert_eq!(detect_language(&dir, None).as_deref(), Some("node"));
+    assert_eq!(detect_language(TargetKind::Server, &dir, None).as_deref(), Some("node"));
     std::fs::remove_file(dir.join("package.json")).unwrap();
 
     // A Cargo.toml (no JS manifest) sniffs as Rust.
     std::fs::write(dir.join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
-    assert_eq!(detect_language(&dir, None).as_deref(), Some("rust"));
+    assert_eq!(detect_language(TargetKind::Server, &dir, None).as_deref(), Some("rust"));
     std::fs::remove_file(dir.join("Cargo.toml")).unwrap();
 
     // A go.mod (no manifest above) sniffs as Go; it wins over a stray Python
     // manifest (the compiled language owns a polyglot tree).
     std::fs::write(dir.join("go.mod"), "module x\n").unwrap();
     std::fs::write(dir.join("requirements.txt"), "flask\n").unwrap();
-    assert_eq!(detect_language(&dir, None).as_deref(), Some("go"));
+    assert_eq!(detect_language(TargetKind::Server, &dir, None).as_deref(), Some("go"));
     std::fs::remove_file(dir.join("go.mod")).unwrap();
 
     // A Python manifest alone (no go.mod / JS / Cargo) sniffs as Python.
-    assert_eq!(detect_language(&dir, None).as_deref(), Some("python"));
+    assert_eq!(detect_language(TargetKind::Server, &dir, None).as_deref(), Some("python"));
     std::fs::remove_file(dir.join("requirements.txt")).unwrap();
     std::fs::write(dir.join("pyproject.toml"), "[project]\nname='x'\n").unwrap();
-    assert_eq!(detect_language(&dir, None).as_deref(), Some("python"));
+    assert_eq!(detect_language(TargetKind::Server, &dir, None).as_deref(), Some("python"));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_function_is_given_a_language_its_builders_take() {
+    let cases: &[(&[(&str, &str)], Option<&str>)] = &[
+        (&[("package.json", r#"{"name":"x"}"#)], Some("javascript")),
+        (&[("package.json", r#"{"packageManager":"bun@1.1.34"}"#)], Some("javascript")),
+        (&[("package.json", "{}"), ("bun.lock", "")], Some("javascript")),
+        (&[("Cargo.toml", "")], Some("rust")),
+        (&[("Cargo.toml", ""), ("package.json", "{}")], Some("rust")),
+        // No builder takes these: left to the VM, which says so.
+        (&[("go.mod", "")], None),
+        (&[("requirements.txt", "")], None),
+        (&[], None),
+    ];
+    for (files, want) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, body) in *files {
+            std::fs::write(dir.path().join(name), body).unwrap();
+        }
+        let got = detect_language(TargetKind::Function, dir.path(), None);
+        assert_eq!(got.as_deref(), *want, "{files:?}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let named = detect_language(TargetKind::Function, dir.path(), Some("ts"));
+    assert_eq!(named.as_deref(), Some("ts"));
 }
