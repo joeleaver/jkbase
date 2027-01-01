@@ -249,12 +249,15 @@ impl Launcher {
         self.cgroup_mount.join(parent_cgroup(role)).join(project)
     }
 
-    /// `Ok` if no process can be in the jail of the VM `id`, as [`reap`](Self::reap) tells it, but
-    /// without a kill or a wait.
+    /// `Ok` if no process can be in the jail of the VM `id`, proven as [`reap`](Self::reap) proves it, by
+    /// removing its cgroup, which the kernel refuses while anything is in there or below; but without a
+    /// kill or a wait. So a leaf that a crash left empty is in nobody's way. Under the VM's lock, as a
+    /// jail that is being made has an empty one too.
     pub(crate) fn jail_is_clear(&self, id: &str) -> Result<()> {
-        let leaf = self.jail_cgroup(id);
-        ensure!(!leaf.try_exists()?, "its jail is still there");
-        Ok(())
+        match std::fs::remove_dir(self.jail_cgroup(id)) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(e).context("its jail is still there"),
+            _ => Ok(()),
+        }
     }
 
     /// What runs in the jail of the VM `id`, by its cgroup: that says the project, not the data dir.
