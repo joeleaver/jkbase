@@ -121,7 +121,9 @@ fn detect_language_sniffs_bun_and_honours_hint() {
 
 #[test]
 fn a_function_is_given_a_language_its_builders_take() {
-    let cases: &[(&[(&str, &str)], Option<&str>)] = &[
+    /// `(name, contents)` of each file in the function's folder.
+    type Files = &'static [(&'static str, &'static str)];
+    let cases: &[(Files, Option<&str>)] = &[
         (&[("package.json", r#"{"name":"x"}"#)], Some("javascript")),
         (&[("package.json", r#"{"packageManager":"bun@1.1.34"}"#)], Some("javascript")),
         (&[("package.json", "{}"), ("bun.lock", "")], Some("javascript")),
