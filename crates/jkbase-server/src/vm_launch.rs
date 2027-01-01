@@ -6,6 +6,7 @@
 //! P0-MBX-JAIL: no jail, no mail VM. Nothing here falls back to an unjailed start, and a reap that
 //! can't prove death is an error; its caller then frees neither disk nor slot.
 
+use crate::jail_uids::MAIL_BASE;
 use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT};
 use crate::tap::tap_identity;
 use crate::vm_identity::{VmRole, split_vm_id};
@@ -26,8 +27,6 @@ const FIRECRACKER: &str = "firecracker-v1.15.1-x86_64";
 /// The mail jails' own parent, never below the tenants' one: a leaf is the bare project id. Never
 /// change it while VMs may run under the old one, they would look gone.
 const MAIL_CGROUP: &str = "jkbase-mail";
-/// A mail VM runs as this plus the last octet of its address, so no two live ones share a uid.
-const MAIL_UID_BASE: u32 = 200_000;
 const MAIL_CPU_MAX: &str = "100000 100000";
 const MAIL_PIDS_MAX: u32 = 32;
 
@@ -36,7 +35,7 @@ pub(crate) fn mail_uid(tap: &str) -> Result<u32> {
     let octet = tap_identity(tap)
         .and_then(|(ip, _)| ip.rsplit_once('.')?.1.parse::<u8>().ok())
         .with_context(|| format!("{tap:?} is no VM slot's TAP"))?;
-    Ok(MAIL_UID_BASE + u32::from(octet))
+    Ok(MAIL_BASE + u32::from(octet))
 }
 
 /// Whether the disk of `id` may be let go after an attempt to stop its VM that ended so.
@@ -198,7 +197,7 @@ impl Launcher {
             VmRole::Mail => {
                 // A jail is found by its name; the uid isn't looked at.
                 let jail = self
-                    .jail(project, MAIL_UID_BASE)
+                    .jail(project, MAIL_BASE)
                     .map_err(|e| format!("{e:#}"))?;
                 reap_jail(project, &self.firecracker_bin, &jail, &self.run(id))
                     .await

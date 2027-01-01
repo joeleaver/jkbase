@@ -19,8 +19,8 @@ use std::pin::Pin;
 use std::sync::OnceLock;
 use tokio::process::Command;
 
-/// What the host must have in place for any jail: an error refuses the launch.
-pub type HostCheck = fn() -> Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+/// What the host must have in place for a jail of this uid: an error refuses the launch.
+pub type HostCheck = fn(u32) -> Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 static HOST_CHECK: OnceLock<HostCheck> = OnceLock::new();
 
 /// Have `check` pass before each launch of a jailer by this process, whichever VM it is for; the first
@@ -60,7 +60,9 @@ impl JailerConfig {
     /// check passed or without P0-JAIL-6 ([`crate::own_sockets`]).
     pub(crate) async fn command(&self, layout: &JailerLayout) -> Result<Command> {
         if let Some(check) = HOST_CHECK.get() {
-            check().await.context("the host isn't ready for a jail")?;
+            check(self.uid)
+                .await
+                .context("the host isn't ready for a jail")?;
         }
         let mut cmd = Command::new(&self.jailer_bin);
         cmd.args(self.argv(layout));
