@@ -192,6 +192,9 @@ pub(crate) async fn shutdown_signal(
         unsettled = outcome.unsettled,
         "shutdown hibernation out of time or a VM busy; leaving the rest running for re-adoption"
     );
+    for id in &outcome.left_running {
+        tracing::warn!(project = %id, "VM left running by the stop");
+    }
     // One of those may be on its way off a copy's live device: not left paused in the middle of it.
     crate::disk_moves::no_more_pauses().await;
     std::process::exit(0);
